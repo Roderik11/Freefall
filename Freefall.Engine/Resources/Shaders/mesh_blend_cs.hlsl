@@ -44,6 +44,7 @@ cbuffer PushConstants : register(b3)
     uint MaxPixels;             // a blend reaches at most this far from its seam on screen
     float PixelsPerMetre;       // on screen at 1 m of view depth: 0.5 × height × Projection[1][1]
     uint DebugView;             // DebugVizMode.MeshBlend: the weight painted red into the albedo (full red at a seam)
+    uint LinearDepthUAVIdx;     // RWTexture2D<float>: DepthGBuffer, view depth less SSDM's height bias; 0 = left alone
 };
 
 #include "common.fx"
@@ -53,6 +54,7 @@ cbuffer PushConstants : register(b3)
 #define BLEND_STEPS 4           // taps along a direction out to the reach
 #define BLEND_REFINE 5          // halvings between the last tap on the surface and the first off it
 #define BLEND_CANDIDATES 3      // directions refined, the nearest coarse hits first
+#define DEPTH_FOLLOWS 1         // the linear depth follows the blend (0: only the look, for comparing)
 #define TILE_LISTED 0x80000000u
 
 static const float2 Directions[BLEND_DIRECTIONS] =
@@ -340,6 +342,9 @@ void CSBlend(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float nearest = 1e30, share = 0.0;
     int2 across = px;
     bool acrossKept = false;
+    uint seamOther = 0u;        // the nearest seam's other surface, the direction to it and its first pixel across
+    float2 seamDir = 0;
+    int2 seamOut = px;
     [loop] for (uint c = 0; c < BLEND_CANDIDATES; c++)
     {
         uint pick = BLEND_DIRECTIONS, k = BLEND_STEPS + 1u;
@@ -379,6 +384,9 @@ void CSBlend(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             continue;
         nearest = distance;
         share = otherRadius > 0.0 ? 0.5 : 1.0;
+        seamOther = other;
+        seamDir = dir;
+        seamOut = s1;
         // Where this pixel's mirror image across the seam falls, while that is still the other surface; else just across
         int2 m = px + int2(round(dir * (lo + hi)));
         across = (any(m < 0) || any(m >= size) || ids.Load(int3(m, 0)) != other) ? s1 : m;
@@ -436,4 +444,40 @@ void CSBlend(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     albedoUav[px] = albedo;
     normalUav[px] = normal;
     dataUav[px] = data;
+
+    // The depth follows the blend: the linear depth that the screen-space shadows, GTAO and SSDM read goes toward the
+    // other surface's plane continued under this pixel by the same weight, so at the seam the two meet at one depth and
+    // one slope. Untouched, the shadows' trace found the crease's step there and drew a dashed line along every seam
+    // the colour had already joined (user, 2026-11-25). The plane: the other surface's view depth just across the seam
+    // and a little further on, 1 / depth being linear across the screen on a plane, followed back to this pixel. Kept
+    // within the radius of this one's own depth, as a change to what is stored (view depth less SSDM's height bias)
+    if (DEPTH_FOLLOWS && LinearDepthUAVIdx != 0)
+    {
+        float toSeam = length(float2(seamOut - px));
+        float stride = clamp(max(0.25 * toSeam, 0.1 * radius * PixelsPerMetre / viewDepth), 2.0, 32.0);
+        int2 further = seamOut + int2(round(seamDir * stride));
+        if (all(further >= 0) && all(further < size) && ids.Load(int3(further, 0)) == seamOther)
+        {
+            float d1, d2;
+            float inv1 = 1.0 / ViewDepthOf(PlaceAt(depthTex, seamOut, d1));
+            float inv2 = 1.0 / ViewDepthOf(PlaceAt(depthTex, further, d2));
+            float apart = max(length(float2(further - seamOut)), 1.0);
+            float invHere = inv1 + (inv1 - inv2) * (toSeam / apart);
+            if (d1 > 0.0 && d2 > 0.0 && invHere > 1e-5)
+            {
+                // What is stored is the view depth less a height bias (the terrain's up to 5 cm from its layers' heights,
+                // a mesh's from its height map): the seam must meet the other surface's stored depth, bias and all, or
+                // the shadows' trace still finds a step of a few centimetres there, dashed by the texture's heights. A
+                // surface without a radius is never written here, so its stored depth just across the seam is final;
+                // across a seam with one that blends too, this surface's own bias is kept
+                RWTexture2D<float> depthUav = ResourceDescriptorHeap[LinearDepthUAVIdx];
+                float stored = depthUav[px];
+                float bias = viewDepth - stored;
+                if (RadiusOf(seamOther) <= 0.0)
+                    bias = 1.0 / inv1 - depthUav[seamOut];
+                float plane = clamp(1.0 / invHere, viewDepth - radius, viewDepth + radius);
+                depthUav[px] = lerp(stored, plane - bias, w);
+            }
+        }
+    }
 }

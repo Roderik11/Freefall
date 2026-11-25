@@ -156,7 +156,8 @@ namespace Freefall.Graphics
 
             // Particles, trails and vfx write no motion vectors: where they are, and where the history still holds them,
             // it is told to count for less
-            var reactive = Engine.Settings.UpscaleReactiveMask ? _oit.ComposeReactive(list, Motion, _upscalerReset)?.Native : null;
+            var reactive = Engine.Settings.UpscaleReactiveMask
+                ? _oit.ComposeReactive(list, Motion, _upscalerReset, _underwater?.MoteMaskSrv ?? 0u)?.Native : null;
             bool done = _upscaler!.Dispatch(list, Composite.Native, Depth.Native, Motion.Native, _upscaleExposure.Native, reactive, target.Native,
                 RenderWidth, RenderHeight, DisplayWidth, DisplayHeight, JitterPixels, _upscalerReset,
                 camera.NearPlane, camera.FarPlane, camera.FieldOfView * (MathF.PI / 180f),
@@ -1999,7 +2000,7 @@ namespace Freefall.Graphics
              // The camera in the water: over the scene and the water just drawn (from below too), before the glass and
              // particles. Back to the forward targets after it (the pass binds compute state only)
              _underwater ??= new Underwater();
-             if (_underwater.Execute(list, camera, Composite, Depth, DepthGBuffer, Normals, BindSceneConstantsForCompute, ShaderRead))
+             if (_underwater.Execute(list, camera, Composite, Depth, DepthGBuffer, Normals, BindSceneConstantsForCompute, ShaderRead, ShadowMapIndex))
                  list.OMSetRenderTargets(new[] { Composite.RtvHandle, EntityIdBuffer.RtvHandle }, Depth.DsvHandle);
 
              // Glass, particles, trails and vfx without order, over the water just drawn (EngineSettings.Transparency).

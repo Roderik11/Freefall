@@ -84,6 +84,7 @@ namespace Freefall.Graphics
             list.ResourceBarrierTransition(renderer.Albedo.Native, ResourceStates.RenderTarget, ResourceStates.UnorderedAccess);
             list.ResourceBarrierTransition(renderer.Normals.Native, ResourceStates.RenderTarget, ResourceStates.UnorderedAccess);
             list.ResourceBarrierTransition(renderer.Data.Native, ResourceStates.RenderTarget, ResourceStates.UnorderedAccess);
+            list.ResourceBarrierTransition(renderer.DepthGBuffer.Native, ResourceStates.RenderTarget, ResourceStates.UnorderedAccess);
             list.ResourceBarrierTransition(renderer.EntityIdBuffer.Native, ResourceStates.RenderTarget, shaderRead);
             list.ResourceBarrierTransition(renderer.Depth.Native, ResourceStates.DepthWrite, shaderRead);
             list.ResourceBarrierTransition(renderer.Composite.Native, ResourceStates.NonPixelShaderResource, ResourceStates.UnorderedAccess);
@@ -107,6 +108,8 @@ namespace Freefall.Graphics
             cs.SetPushConstant("MaxPixels", (uint)Math.Clamp(Engine.Settings.MeshBlendMaxPixels, 8, 256));
             cs.SetParam("PixelsPerMetre", 0.5f * height * camera.Projection.M22);
             cs.SetPushConstant("DebugView", Engine.Settings.DebugVisualizationMode == DebugVizMode.MeshBlend ? 1u : 0u);
+            // The linear depth follows the blend (what the screen-space shadows, GTAO and SSDM read)
+            cs.SetPushConstant("LinearDepthUAV", renderer.DepthGBuffer.UavIndex);
 
             _reach.Transition(list, ResourceStates.UnorderedAccess);
             _args.Transition(list, ResourceStates.UnorderedAccess);
@@ -133,6 +136,7 @@ namespace Freefall.Graphics
             list.ResourceBarrierTransition(renderer.Albedo.Native, ResourceStates.UnorderedAccess, ResourceStates.RenderTarget);
             list.ResourceBarrierTransition(renderer.Normals.Native, ResourceStates.UnorderedAccess, ResourceStates.RenderTarget);
             list.ResourceBarrierTransition(renderer.Data.Native, ResourceStates.UnorderedAccess, ResourceStates.RenderTarget);
+            list.ResourceBarrierTransition(renderer.DepthGBuffer.Native, ResourceStates.UnorderedAccess, ResourceStates.RenderTarget);
             list.ResourceBarrierTransition(renderer.EntityIdBuffer.Native, shaderRead, ResourceStates.RenderTarget);
             list.ResourceBarrierTransition(renderer.Depth.Native, shaderRead, ResourceStates.DepthWrite);
             list.ResourceBarrierTransition(renderer.Composite.Native, ResourceStates.UnorderedAccess, ResourceStates.NonPixelShaderResource);

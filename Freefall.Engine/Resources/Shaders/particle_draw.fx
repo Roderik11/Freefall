@@ -85,6 +85,14 @@ struct VSOutput
     nointerpolation float2 Pyro : TEXCOORD7;       // a pyro bake: the fire's light at its brightest (pre-exposed) and its kelvin; x 0 = not pyro
     nointerpolation uint MotionIdx : TEXCOORD8;    // the flipbook's motion atlas, 0 = none
     nointerpolation float3 Motion : TEXCOORD9;     // its full-scale motion in atlas UV (x across, y down: a frame's size times the strength), z unused
+    // A bubble (PARTICLE_FLAG_BUBBLE, BubbleColor): the light round it as its mirror shows it, each seen through the water
+    // to it, and the water's light over the way there (per its alpha)
+    nointerpolation float4 BubbleAbove : TEXCOORD10;  // rgb: the surface's bright window above; w 1 = a bubble
+    nointerpolation float3 BubbleSide : TEXCOORD11;   // the water's glow sideways...
+    nointerpolation float3 BubbleBelow : TEXCOORD12;  // ...and from the depths
+    nointerpolation float3 BubbleSun : TEXCOORD13;    // the sun's glint
+    nointerpolation float3 BubbleSunDir : TEXCOORD14; // toward the sun, bent down into the water
+    nointerpolation float3 BubbleFog : TEXCOORD15;    // the water's light between the eye and the bubble
 };
 
 // The colour of a body at t kelvin, linear sRGB, its largest channel 1 (Planckian locus, Kim et al. 2002, 1000-15000 K)
@@ -129,6 +137,42 @@ float4 UnderwaterParticle(float3 position, float4 color, bool lit)
     return color * smoothstep(0.25, 0.7, dist);
 }
 
+// The light round a bubble at a place (BubbleColor): from above, the surface's window onto the sky with the sun's light
+// let down to its depth; sideways and from below the water's own glow; the sun's glint and the way it comes down. With
+// the eye under water each is seen through the water to the bubble, and the water's light over the way is added by the
+// share the bubble hides (as UnderwaterParticle fades a particle)
+void BubbleLight(float3 position, inout VSOutput o)
+{
+    float3 sky = SkyAmbient(float3(0.0, 1.0, 0.0));
+    o.BubbleAbove = float4(sky, 1.0);
+    o.BubbleSide = 0.4 * sky;
+    o.BubbleBelow = 0.15 * sky;
+    o.BubbleSun = 0;
+    o.BubbleSunDir = float3(0.0, 1.0, 0.0);
+    o.BubbleFog = 0;
+    if (UnderwaterFrameIdx == 0)
+        return;
+    StructuredBuffer<UnderwaterFrame> frames = ResourceDescriptorHeap[UnderwaterFrameIdx];
+    UnderwaterFrame f = frames[0];
+    float3 rel = position - CamPos;
+    float depth = max(f.SurfaceY + dot(f.Slope, rel.xz) - position.y, 0.0);
+    float eyeDepth = max(f.SurfaceY - CamPos.y, 0.0);
+    float dist = length(rel);
+    float3 dir = rel / max(dist, 1e-4);
+    float3 sunRadiance = f.SunColor * f.SunIntensity * SunLightScale;
+    float3 L = -normalize(f.SunDirection);
+    float3 daylight = WaterDaylightAt(depth, f.ShallowColor, f.Visibility);
+    float3 T = WaterTransmittance(dist, f.ShallowColor, f.Visibility);
+    float sunUp = smoothstep(0.02, 0.15, f.SunUp);
+    o.BubbleAbove.rgb = (sky + sunRadiance * (0.3 * sunUp)) * daylight * T;
+    o.BubbleSide = WaterInscatter(f.WaterColor, sunRadiance, f.SunUp, sky, depth, float3(0.0, 0.0, 1.0), f.ShallowColor, f.Visibility) * T;
+    o.BubbleBelow = WaterInscatter(f.WaterColor, sunRadiance, f.SunUp, sky, depth, float3(0.0, -1.0, 0.0), f.ShallowColor, f.Visibility) * T;
+    o.BubbleSun = sunRadiance * sunUp * daylight * T;
+    o.BubbleSunDir = -refract(-L, float3(0.0, 1.0, 0.0), 1.0 / 1.333);
+    float midDepth = 0.5 * (eyeDepth + depth);
+    o.BubbleFog = WaterInscatter(f.WaterColor, sunRadiance, f.SunUp, sky, midDepth, dir, f.ShallowColor, f.Visibility) * (1.0 - T);
+}
+
 #define DRAW_SORTED   0     // the Transparent and Forward passes
 #define DRAW_COVERAGE 1     // OITMoments: only what the particle hides, no light
 #define DRAW_OIT      2     // OIT: both modes lit as Forward-mode particles
@@ -161,6 +205,7 @@ VSOutput DrawVS(uint vertexID, uint instanceID, uint draw)
     // luminance (nits) pre-exposed as a light source. Transparent mode writes an albedo the composition lights
     // (LightScale 1).
     bool forward = e.RenderMode == PARTICLE_MODE_FORWARD || draw != DRAW_SORTED;
+    bool bubble = (e.Flags & PARTICLE_FLAG_BUBBLE) != 0;
     output.SkyVisible = forward ? SkyVisibility(core.Position, float3(0, 1, 0)) : 1.0;
     bool lit = (e.Flags & PARTICLE_FLAG_LIT) != 0 || e.RenderMode != PARTICLE_MODE_FORWARD;
     // A pyro bake's fire is light of its own, faded with the particle as its smoke is (Color.a)
@@ -168,7 +213,14 @@ VSOutput DrawVS(uint vertexID, uint instanceID, uint draw)
     if ((e.Flags & PARTICLE_FLAG_PYRO) != 0)
         output.Pyro = float2(draw == DRAW_COVERAGE ? 0.0 : e.PyroFire * EmissiveExposure * output.Color.a * (e.FadeInRate > 0.0 ? saturate(t * e.FadeInRate) : 1.0),
                              max(e.PyroTemperature, 1000.0));
-    if (draw != DRAW_COVERAGE && forward && lit)
+    if (bubble)
+    {
+        // Shaded as a ball of air in the pixel shader (BubbleColor): here only the light round it
+        if (draw != DRAW_COVERAGE)
+            BubbleLight(core.Position, output);
+        output.BubbleAbove.w = 1.0;
+    }
+    else if (draw != DRAW_COVERAGE && forward && lit)
     {
         float3 relPos = core.Position - CamPos;
         float3 toEye = normalize(-relPos);
@@ -193,8 +245,10 @@ VSOutput DrawVS(uint vertexID, uint instanceID, uint draw)
         output.Color *= lerp(0.3, 1.0, vis.Random);
     }
     // The eye under water: the water's light and fog on the way to it (the OIT draws come after the underwater pass)
-    if (UnderwaterFrameIdx != 0 && draw != DRAW_SORTED)
+    if (UnderwaterFrameIdx != 0 && draw != DRAW_SORTED && !bubble)
         output.Color = UnderwaterParticle(core.Position, output.Color, lit && forward);
+    if (bubble && UnderwaterFrameIdx != 0)
+        output.Color *= smoothstep(0.25, 0.7, length(core.Position - CamPos));   // out of focus right at the eye
     if (e.FadeInRate > 0.0)
         output.Color *= saturate(t * e.FadeInRate);
     // Volumetric: inside its range the near fog volume carries the particle (volumetric_fog_cs.hlsl CSFogInject), the
@@ -304,8 +358,15 @@ VSOutput DrawVS(uint vertexID, uint instanceID, uint draw)
     }
     else
     {
+        // A bubble over 2 mm across rises flattened, wider than tall, and wobbles: the more the larger
+        if (bubble)
+        {
+            float big = saturate((size - 0.002) / 0.012);
+            float wobble = 0.12 * big * sin(core.Age * (18.0 + 10.0 * vis.Random) + vis.Random * 6.283185);
+            corner *= float2(1.0 + 0.15 * big + wobble, 1.0 - 0.3 * big - wobble);
+        }
         // Rotation is a function of age, so the simulation never has to write it back
-        float rotation = vis.Rotation + vis.RotationSpeed * core.Age;
+        float rotation = bubble ? 0.0 : vis.Rotation + vis.RotationSpeed * core.Age;
         float cosR = cos(rotation);
         float sinR = sin(rotation);
         // Pivot: where the quad sits on its particle; (0, 0.5) stands it on its foot
@@ -368,8 +429,45 @@ VSOutput VS(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID) { retu
 VSOutput VS_Coverage(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID) { return DrawVS(vertexID, instanceID, DRAW_COVERAGE); }
 VSOutput VS_OIT(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID) { return DrawVS(vertexID, instanceID, DRAW_OIT); }
 
+// A ball of air in water (PARTICLE_FLAG_BUBBLE). The water's light meets its face from the water side: past the critical
+// angle (48.6°, the outer quarter of its disc) none gets into the air and the rim is a perfect mirror; toward the middle
+// it lets the background through but for a faint reflection (Fresnel, from the slower side). What the mirror shows: the
+// surface's bright window above (rays steeper than 48.6° from up), the water's glow sideways and its dark depths below,
+// and a glint where it catches the sun let down. So a bubble is a silver ring lit from above, clear inside
+float4 BubbleColor(VSOutput input)
+{
+    float2 q = input.TexCoord * 2.0 - 1.0;          // the disc; uv's y runs down
+    float r2 = dot(q, q);
+    if (r2 >= 1.0)
+        discard;
+    float cosI = sqrt(1.0 - r2);
+    float3 right = float3(View._11, View._21, View._31);
+    float3 up = float3(View._12, View._22, View._32);
+    float3 toEye = -float3(View._13, View._23, View._33);
+    float3 n = normalize(right * q.x - up * q.y + toEye * cosI);
+    float3 R = reflect(-toEye, n);
+    float sinT2 = 1.7769 * r2;                      // (1.333 sin θi)²: past 1 the light cannot get into the air
+    float F = sinT2 >= 1.0 ? 1.0 : 0.02 + 0.98 * pow(1.0 - sqrt(1.0 - sinT2), 5.0);
+    F = lerp(F, 1.0, smoothstep(0.5, 0.5625, r2));  // the critical ring drawn smooth over a pixel or two
+    float window = smoothstep(0.55, 0.75, R.y);     // cos 48.6° = 0.66: steeper the surface's window
+    float3 env = R.y > 0.0 ? lerp(input.BubbleSide, input.BubbleAbove.rgb, window)
+                           : lerp(input.BubbleSide, input.BubbleBelow, saturate(-R.y * 1.5));
+    float glint = pow(saturate(dot(R, input.BubbleSunDir)), 400.0) * 60.0;
+    float edge = 1.0 - smoothstep(0.85, 1.0, r2);   // the outline antialiased
+    float alpha = F * input.Color.a * edge;
+    float3 light = (env + input.BubbleSun * glint) * F * input.Color.rgb * edge;
+    return float4(light + input.BubbleFog * alpha, alpha);
+}
+
 float4 ParticleColor(VSOutput input, bool fogged)
 {
+    if (input.BubbleAbove.w > 0.0)
+    {
+        float4 b = BubbleColor(input);
+        if (max(b.a, max(b.r, max(b.g, b.b))) < 0.004) discard;
+        return b;
+    }
+
     // Emitters of one draw use different textures
     Texture2D ParticleTex = ResourceDescriptorHeap[NonUniformResourceIndex(input.TextureIdx)];
 

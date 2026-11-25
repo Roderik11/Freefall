@@ -105,14 +105,16 @@ namespace Freefall.Graphics
         /// glass included), with last frame's taken where this pixel's history is read from (oit_reactive_cs.hlsl), so
         /// what has moved on leaves no fading trail. Null when no pixel took the transparents through the accumulation
         /// (EngineSettings.Transparency Sorted). <paramref name="motion"/>: the Motion target, readable by compute;
-        /// <paramref name="reset"/>: the history starts over (a cut), last frame's mask is not taken.
+        /// <paramref name="reset"/>: the history starts over (a cut), last frame's mask is not taken. <paramref name="extra"/>:
+        /// another mask of this frame to take the larger of (Texture2D&lt;float&gt;, render size, readable by compute; 0 =
+        /// none): the specks the underwater pass draws (Underwater.MoteMaskSrv).
         /// </summary>
-        public RenderTexture2D? ComposeReactive(ID3D12GraphicsCommandList list, RenderTexture2D motion, bool reset)
+        public RenderTexture2D? ComposeReactive(ID3D12GraphicsCommandList list, RenderTexture2D motion, bool reset, uint extra = 0)
         {
-            if (!_reactiveDrawn || _reactiveMask == null) return null;
-            var now = _reactive[_reactiveNow]!;
+            if (_reactiveMask == null || (!_reactiveDrawn && extra == 0)) return null;
+            var now = _reactiveDrawn ? _reactive[_reactiveNow] : null;
             var prev = _reactive[_reactiveNow ^ 1];
-            bool hasPrev = !reset && prev != null && _prevDrawnTick == _drawnTick - 1
+            bool hasPrev = _reactiveDrawn && !reset && prev != null && _prevDrawnTick == _drawnTick - 1
                            && _reactiveState[_reactiveNow ^ 1] == ResourceStates.NonPixelShaderResource;
 
             PixMarker.Begin(list, "Reactive mask");
@@ -120,7 +122,8 @@ namespace Freefall.Graphics
             list.SetComputeRootSignature(Engine.Device.GlobalRootSignature);
             if (_maskState != ResourceStates.UnorderedAccess)
                 list.ResourceBarrierTransition(_reactiveMask.Native, _maskState, ResourceStates.UnorderedAccess);
-            _reactiveCS.SetPushConstant(_kReactive, "Now", now.BindlessIndex);
+            _reactiveCS.SetPushConstant(_kReactive, "Now", now?.BindlessIndex ?? 0u);
+            _reactiveCS.SetPushConstant(_kReactive, "Extra", extra);
             _reactiveCS.SetPushConstant(_kReactive, "Prev", hasPrev ? prev!.BindlessIndex : 0u);
             _reactiveCS.SetPushConstant(_kReactive, "Motion", motion.BindlessIndex);
             _reactiveCS.SetPushConstant(_kReactive, "OutUAV", _reactiveMask.UavIndex);

@@ -244,8 +244,9 @@ PSOutput PS(DSOutput input, bool front : SV_IsFrontFace)
             float2 bent = saturate(input.Position.xy * ocean.InvViewportSize - N.xz * 0.06);
             above = snapshot.SampleLevel(AtmosphereLinearClamp, bent, 0).rgb;
         }
+        float visibility = ocean.UnderwaterVisibility > 0.0 ? ocean.UnderwaterVisibility : ocean.ShoreFadeDepth;
         float3 seaLight = WaterInscatter(ocean.OceanColor, sunRadiance, saturate(L.y), input.SkyAmbient.rgb * skyVisible,
-                                         0.0, -V, ocean.ShallowColor, ocean.ShoreFadeDepth);
+                                         0.0, -V, ocean.ShallowColor, visibility);
         output.Color = float4(max(WaterUnderside(N, V, above, seaLight), 0.0), 1.0);
         return output;
     }

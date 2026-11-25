@@ -25,6 +25,7 @@ cbuffer PushConstants : register(b3)
     uint OutputUAVIdx;      // CSReactiveView: LdrOutput, display size
     uint DisplayWidth;
     uint DisplayHeight;
+    uint ExtraIdx;          // Texture2D<float>: another mask of this frame (the underwater pass's specks), 0 = none
 };
 
 [numthreads(8, 8, 1)]
@@ -33,8 +34,17 @@ void CSReactive(uint3 id : SV_DispatchThreadID)
     if (id.x >= RenderWidth || id.y >= RenderHeight)
         return;
 
-    Texture2D<float> nowTex = ResourceDescriptorHeap[NowIdx];
-    float r = nowTex.Load(int3(id.xy, 0));
+    float r = 0.0;
+    if (NowIdx != 0)
+    {
+        Texture2D<float> nowTex = ResourceDescriptorHeap[NowIdx];
+        r = nowTex.Load(int3(id.xy, 0));
+    }
+    if (ExtraIdx != 0)
+    {
+        Texture2D<float> extraTex = ResourceDescriptorHeap[ExtraIdx];
+        r = max(r, extraTex.Load(int3(id.xy, 0)));
+    }
 
     if (PrevIdx != 0)
     {

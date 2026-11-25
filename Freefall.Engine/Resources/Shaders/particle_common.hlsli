@@ -142,5 +142,6 @@ float ParticleMeshScale(ParticleEmitter e, ParticleVisual vis, float t)
 #define PARTICLE_FLAG_COVER          128   // StopUnderCover: dies (and is not born) where the sky is covered over it
 #define PARTICLE_FLAG_WATER          256   // Lit + Water: a drop shows the sky above it through itself (rain)
 #define PARTICLE_FLAG_PYRO           512   // the texture is a pyro bake: R fire, G smoke coverage, B smoke key light, A fire glow in the smoke
+#define PARTICLE_FLAG_BUBBLE        1024   // Lit + Bubbles: a ball of air in water, shaded as one (particle_draw.fx BubbleShade), no texture
 
 #endif

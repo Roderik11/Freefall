@@ -282,6 +282,13 @@ namespace Freefall.Components
                      "Diffuse-lit at 0.6 the rain vanished against dark walls")]
         public bool Water = false;
 
+        [Description("Lit: air bubbles in water. Each is drawn as a ball of air: past the critical angle its rim is a mirror " +
+                     "of the water round it (bright toward the surface above, dark toward the depths), its middle clear but " +
+                     "for a faint reflection, a glint where it catches the sun; the large ones flatten and wobble as they " +
+                     "rise. RGB × Intensity scales that light, alpha how much of the background the rim hides (~0.9). The " +
+                     "texture is not used")]
+        public bool Bubbles = false;
+
         [Description("Lit: how much of the sun's and moon's light the particles throw on along its way, so they glow with the " +
                      "light behind them and dim with it behind you (droplets: spray, mist, rain ~0.7; thin smoke ~0.3). " +
                      "0 = the same from every side")]

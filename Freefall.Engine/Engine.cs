@@ -1105,6 +1105,14 @@ namespace Freefall
          public float UnderwaterShafts { get; set; } = 1f;
 
          /// <summary>
+         /// Under water, the specks that float in it (underwater_cs.hlsl CSMotes): drawn by the underwater pass from a grid of
+         /// cells fixed in the world round the camera, carried by the waves and lit by the light under them. 0 = none.
+         /// </summary>
+         [ValueRange(0f, 3f)]
+         [System.ComponentModel.Description("Specks floating in the water round the eye under water: how many (0 = none). They sway with the waves and glint in the light shafts")]
+         public float UnderwaterMotes { get; set; } = 1f;
+
+         /// <summary>
          /// Ripples round the camera on lakes, rivers and the sea (Graphics.WaterRipples): what moves in the water stirs them
          /// (swimmers, waders), into rings and wakes. Off, the water takes no notice of what goes through it.
          /// </summary>
@@ -1141,10 +1149,14 @@ namespace Freefall
          [System.ComponentModel.Description("Soften where meshes cut into the ground and into each other: near the seam a mesh takes on the look of what it meets, as far as its material's Blend Radius (materials without one keep a hard cut)")]
          public bool MeshBlending { get; set; } = true;
 
-         /// <summary>A blend's reach from its seam on screen at most (pixels of the render size); up close it narrows past this.</summary>
+         /// <summary>
+         /// A blend's reach from its seam on screen at most (pixels of the render size); up close it narrows past this. At 96
+         /// the band was capped on screen from a few metres in, so it grew with the distance until it reached its radius;
+         /// at 256 a 0.2-0.3 m radius keeps its width in metres to about a metre from the camera (user, 2026-11-25).
+         /// </summary>
          [ValueRange(8, 256)]
-         [System.ComponentModel.Description("How far from its seam a blend reaches on screen at most, in pixels: up close a blend narrows to this whatever its material's radius")]
-         public int MeshBlendMaxPixels { get; set; } = 96;
+         [System.ComponentModel.Description("How far from its seam a blend reaches on screen at most, in pixels: closer than where the radius fills this much of the screen, the band narrows to it")]
+         public int MeshBlendMaxPixels { get; set; } = 256;
 
          [Category("Fog")]
          public bool Fog { get; set; } = true;                              // Aerial perspective: the atmosphere and its ground fog between camera and scene (Graphics.Atmosphere)

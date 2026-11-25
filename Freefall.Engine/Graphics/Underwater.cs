@@ -22,7 +22,7 @@ namespace Freefall.Graphics
     /// </summary>
     public sealed class Underwater : IDisposable
     {
-        /// <summary>This frame's water at the camera. Must match UnderwaterFrame in underwater_cs.hlsl (112 bytes).</summary>
+        /// <summary>This frame's water at the camera. Must match UnderwaterFrame in underwater.hlsli (144 bytes).</summary>
         [StructLayout(LayoutKind.Sequential, Pack = 4)]
         private struct Frame
         {
@@ -34,12 +34,16 @@ namespace Freefall.Graphics
             public uint DepthSrv, NormalsSrv, ProbeCount, OceanData;
             public uint LinearDepthSrv;                                            // the opaque scene's view depth: what is not water
             public float Shafts;                                                   // EngineSettings.UnderwaterShafts
-            public uint Pad1, Pad2;
+            public uint LightSrv; public float LightTexel;                         // the light under the waves (WaterCaustics); 0 = none
+            public Vector2 LightOrigin; public Vector2 SunShear;
+            public float LightPlaneY, LightSpan, LightMips;
+            public float Motes;                                                    // EngineSettings.UnderwaterMotes
         }
 
         private const int FrameCount = 3;
+        private const int MoteCells = 32;   // the motes' grid a side (MOTE_CELLS in underwater_cs.hlsl)
         private readonly ComputeShader _shader;
-        private readonly int _kWater, _kProbe;
+        private readonly int _kWater, _kProbe, _kMotes, _kMoteClear, _kShafts;
         private readonly GraphicsBuffer[] _frames = new GraphicsBuffer[FrameCount];
         private readonly GraphicsBuffer[] _places = new GraphicsBuffer[FrameCount];   // the probe's places (xz, as float4)
         private readonly GraphicsBuffer _probe;                                       // its answers: height, slope x, slope z, 1
@@ -50,6 +54,13 @@ namespace Freefall.Graphics
         private readonly Vector4[] _got = new Vector4[Water.SeaProbes + 1];
         private readonly Vector2[] _watched = new Vector2[Water.SeaProbes];
         private DirectionalLight? _sun;
+        private WaterCaustics? _caustics;
+        // Where the specks were drawn (CSMotes), render size: their share of the temporal upscaler's reactive mask
+        private RenderTexture2D? _moteMask;
+        private ResourceStates _moteMaskState;
+        // The shafts at half the resolution (CSShafts), added by CSUnderwater
+        private RenderTexture2D? _shafts;
+        private ResourceStates _shaftsState;
 
         /// <summary>
         /// The camera's eye was under the water when the last frame was drawn (its near point at the middle of the picture):
@@ -63,11 +74,21 @@ namespace Freefall.Graphics
         /// </summary>
         public static uint FrameSrv { get; private set; }
 
+        /// <summary>
+        /// Where this frame's specks were drawn (Texture2D&lt;float&gt;, render size, NonPixelShaderResource), for the
+        /// temporal upscaler's reactive mask (OrderIndependentTransparency.ComposeReactive); 0 when none were. Specks
+        /// smaller than a pixel carry no motion vectors of their own: without it FSR averaged nearly all of them away.
+        /// </summary>
+        public uint MoteMaskSrv { get; private set; }
+
         public Underwater()
         {
             _shader = new ComputeShader("underwater_cs.hlsl");
             _kWater = _shader.FindKernel("CSUnderwater");
             _kProbe = _shader.FindKernel("CSProbe");
+            _kMotes = _shader.FindKernel("CSMotes");
+            _kMoteClear = _shader.FindKernel("CSMoteClear");
+            _kShafts = _shader.FindKernel("CSShafts");
             _probe = GraphicsBuffer.CreateStructured<Vector4>(Water.SeaProbes + 1, srv: true, uav: true);
             for (int i = 0; i < FrameCount; i++)
             {
@@ -84,7 +105,7 @@ namespace Freefall.Graphics
         /// </summary>
         public unsafe bool Execute(ID3D12GraphicsCommandList list, Camera camera, RenderTexture2D composite, DepthTexture2D depth,
             RenderTexture2D linearDepth, RenderTexture2D normals, Action<ID3D12GraphicsCommandList> bindSceneConstants,
-            ResourceStates depthRead)
+            ResourceStates depthRead, uint shadowMap)
         {
             int slot = Engine.FrameIndex % FrameCount;
 
@@ -109,6 +130,7 @@ namespace Freefall.Graphics
                 : eye.Y < surface.Height + 0.3f);
             CameraUnder = near && eye.Y < surface.Height;
             FrameSrv = 0;
+            MoteMaskSrv = 0;
 
             // The world's sounds as through water while the eye is under (Engine.Muffled), eased over about a tenth of a second
             float muffled = Engine.Muffled + ((CameraUnder ? 1f : 0f) - Engine.Muffled) * MathF.Min(1f, Base.Time.SmoothDelta * 10f);
@@ -148,13 +170,32 @@ namespace Freefall.Graphics
             {
                 shallow = new Vector3(sea.ShallowColor.R, sea.ShallowColor.G, sea.ShallowColor.B);
                 colour = new Vector3(sea.OceanColor.R, sea.OceanColor.G, sea.OceanColor.B);
-                visibility = sea.ShoreFadeDepth;
+                visibility = sea.UnderwaterVisibility;
             }
             else
             {
                 shallow = new Vector3(0.45f, 0.7f, 0.55f);
                 colour = new Vector3(0.004f, 0.02f, 0.018f);
                 visibility = 3.5f;
+            }
+
+            // The light under the waves, from the surface's own waves (WaterCaustics): while the eye is under the sea and
+            // the sun is up
+            var toSun = -sunDir;
+            bool lit = CameraUnder && toSun.Y > 0.02f
+                && (Engine.Settings.UnderwaterCaustics > 0f || Engine.Settings.UnderwaterShafts > 0f);
+            var waves = default(WaterCaustics.Surface);
+            bool hasWaves = false;
+            if (lit && seaEye && ocean != null && ocean.SurfDataSrv != 0)
+            {
+                waves.OceanData = ocean.SurfDataSrv;
+                waves.PlaneY = ocean.Transform.WorldPosition.Y;
+                hasWaves = true;
+            }
+            else if (lit && surface.Body is { } lake && lake.CausticSurface(out waves))
+            {
+                waves.PlaneY = surface.Height;
+                hasWaves = true;
             }
 
             *_frames[slot].WritePtr<Frame>() = new Frame
@@ -176,6 +217,13 @@ namespace Freefall.Graphics
                 OceanData = ocean?.SurfDataSrv ?? 0u,
                 LinearDepthSrv = linearDepth.BindlessIndex,
                 Shafts = Engine.Settings.UnderwaterShafts,
+                LightSrv = 0,
+                LightTexel = WaterCaustics.Texel,
+                SunShear = WaterCaustics.SunShear(toSun),
+                LightPlaneY = waves.PlaneY,
+                LightSpan = WaterCaustics.Span,
+                LightMips = WaterCaustics.Mips,
+                Motes = Engine.Settings.UnderwaterMotes,
             };
             if (CameraUnder) FrameSrv = _frames[slot].SrvIndex;
 
@@ -188,6 +236,14 @@ namespace Freefall.Graphics
             _shader.SetPushConstant("CompositeUAV", composite.UavIndex);
 
             PixMarker.Begin(list, "Underwater");
+            if (hasWaves)
+            {
+                _caustics ??= new WaterCaustics();
+                _caustics.Execute(list, waves, eye, waves.PlaneY - eye.Y, toSun, shadowMap);
+                var frame = _frames[slot].WritePtr<Frame>();
+                frame->LightSrv = _caustics.Srv;
+                frame->LightOrigin = _caustics.Origin;
+            }
             if (probes > 0)
             {
                 _probe.Transition(list, ResourceStates.UnorderedAccess);
@@ -200,7 +256,45 @@ namespace Freefall.Graphics
                 list.ResourceBarrierTransition(depth.Native, ResourceStates.DepthWrite, depthRead);
                 list.ResourceBarrierTransition(composite.Native, ResourceStates.RenderTarget, ResourceStates.UnorderedAccess);
                 var desc = composite.Native.Description;
+                // The shafts at half the resolution first, while the light under the waves is there to march through
+                _shader.SetPushConstant("Shafts", 0u);
+                if (hasWaves && Engine.Settings.UnderwaterShafts > 0f)
+                {
+                    int hw = ((int)desc.Width + 1) / 2, hh = ((int)desc.Height + 1) / 2;
+                    if (_shafts == null || _shafts.Native.Description.Width != (ulong)hw || _shafts.Native.Description.Height != (uint)hh)
+                    {
+                        if (_shafts != null) Engine.Device.DeferDispose(new DeferredTexture(_shafts));
+                        _shafts = new RenderTexture2D(Engine.Device, hw, hh, Vortice.DXGI.Format.R16G16B16A16_Float, randomWrite: true, renderTarget: false);
+                        _shaftsState = ResourceStates.Common;
+                    }
+                    list.ResourceBarrierTransition(_shafts.Native, _shaftsState, ResourceStates.UnorderedAccess);
+                    _shader.SetPushConstant("ShaftsUAV", _shafts.UavIndex);
+                    _shader.Dispatch(_kShafts, list, (uint)(hw + 7) / 8, (uint)(hh + 7) / 8);
+                    list.ResourceBarrierTransition(_shafts.Native, ResourceStates.UnorderedAccess, ResourceStates.NonPixelShaderResource);
+                    _shaftsState = ResourceStates.NonPixelShaderResource;
+                    _shader.SetPushConstant("Shafts", _shafts.BindlessIndex);
+                }
                 _shader.Dispatch(_kWater, list, (uint)(desc.Width + 7) / 8, (uint)(desc.Height + 7) / 8);
+                // The specks floating in the water, over what the pass just made (one thread a cell of the grid round the camera)
+                if (CameraUnder && Engine.Settings.UnderwaterMotes > 0f)
+                {
+                    int w = (int)desc.Width, h = (int)desc.Height;
+                    if (_moteMask == null || _moteMask.Native.Description.Width != (ulong)w || _moteMask.Native.Description.Height != (uint)h)
+                    {
+                        if (_moteMask != null) Engine.Device.DeferDispose(new DeferredTexture(_moteMask));
+                        _moteMask = new RenderTexture2D(Engine.Device, w, h, Vortice.DXGI.Format.R8_UNorm, randomWrite: true, renderTarget: false);
+                        _moteMaskState = ResourceStates.Common;
+                    }
+                    list.ResourceBarrierTransition(_moteMask.Native, _moteMaskState, ResourceStates.UnorderedAccess);
+                    _shader.SetPushConstant("MoteMaskUAV", _moteMask.UavIndex);
+                    _shader.Dispatch(_kMoteClear, list, (uint)(w + 7) / 8, (uint)(h + 7) / 8);
+                    list.ResourceBarrier(new ResourceBarrier(new ResourceUnorderedAccessViewBarrier(composite.Native)));
+                    list.ResourceBarrier(new ResourceBarrier(new ResourceUnorderedAccessViewBarrier(_moteMask.Native)));
+                    _shader.Dispatch(_kMotes, list, MoteCells * MoteCells * MoteCells / 64);
+                    list.ResourceBarrierTransition(_moteMask.Native, ResourceStates.UnorderedAccess, ResourceStates.NonPixelShaderResource);
+                    _moteMaskState = ResourceStates.NonPixelShaderResource;
+                    MoteMaskSrv = _moteMask.BindlessIndex;
+                }
                 list.ResourceBarrierTransition(composite.Native, ResourceStates.UnorderedAccess, ResourceStates.RenderTarget);
                 list.ResourceBarrierTransition(depth.Native, depthRead, ResourceStates.DepthWrite);
             }
@@ -214,12 +308,21 @@ namespace Freefall.Graphics
             return near;
         }
 
+        // RenderTexture2D.Dispose hides Texture.Dispose: wrapped, DeferDispose releases its descriptors too
+        private sealed class DeferredTexture(RenderTexture2D texture) : IDisposable
+        {
+            public void Dispose() => texture.Dispose();
+        }
+
         public void Dispose()
         {
             foreach (var f in _frames) f?.Dispose();
             foreach (var p in _places) p?.Dispose();
             foreach (var r in _readback) r?.Dispose();
             _probe.Dispose();
+            _caustics?.Dispose();
+            _moteMask?.Dispose();
+            _shafts?.Dispose();
             _shader.Dispose();
         }
     }

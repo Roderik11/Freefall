@@ -56,7 +56,23 @@ float3 WaterUnderside(float3 N, float3 V, float3 above, float3 water)
     return lerp(above, water, F);
 }
 
-// This frame's water at the camera (Graphics/Underwater.cs Frame, 112 bytes): the underwater pass's, and the particles'
+// The light under the waves (Graphics/WaterCaustics.cs, water_caustics_cs.hlsl): the sunlight the surface's real waves
+// let down, in slices at fixed depths under its mean level, close together near it where the light focuses fast and
+// further apart down where it has spread. C#: WaterCaustics.Slices
+#define WATER_LIGHT_SLICES 12
+#define WATER_LIGHT_FIRST 0.3       // the first slice's depth (m)
+#define WATER_LIGHT_POWER 1.8       // slice s at FIRST (s + 1)^POWER: 0.3, 1.0, 2.2, 3.6, 5.4, 7.6, 10, 12.8, 15.8, 19, 22.6, 26.4 m
+float WaterLightDepth(float s)
+{
+    return WATER_LIGHT_FIRST * pow(s + 1.0, WATER_LIGHT_POWER);
+}
+// The slice (fractional) at a depth: −1 at the surface, where the light is a flat surface's everywhere
+float WaterLightSlice(float depth)
+{
+    return pow(max(depth, 0.0) / WATER_LIGHT_FIRST, 1.0 / WATER_LIGHT_POWER) - 1.0;
+}
+
+// This frame's water at the camera (Graphics/Underwater.cs Frame, 144 bytes): the underwater pass's, and the particles'
 // while the eye is under (Underwater.FrameSrv, particle_draw.fx UnderwaterParticle)
 struct UnderwaterFrame
 {
@@ -77,7 +93,14 @@ struct UnderwaterFrame
     uint OceanData;         // StructuredBuffer<OceanData> of this frame (OceanRenderer.SurfDataSrv); 0 = no sea
     uint LinearDepthSrv;    // the opaque scene's view depth (0 = sky): where the full depth is nearer, the water was drawn
     float Shafts;           // EngineSettings.UnderwaterShafts
-    uint2 _pad;
+    uint LightSrv;          // the light under the waves (WaterCaustics: Texture2DArray<float>, WATER_LIGHT_SLICES, mips); 0 = none
+    float LightTexel;       // metres a texel of its mip 0
+    float2 LightOrigin;     // its window's corner (world xz)
+    float2 SunShear;        // how far sunlight entering a flat surface goes sideways per metre down (xz)
+    float LightPlaneY;      // the level its depths count from (world: the sea's mean, a lake's level)
+    float LightSpan;        // metres its window spans
+    float LightMips;
+    float Motes;            // EngineSettings.UnderwaterMotes: the specks floating in the water (CSMotes), 0 = none
 };
 
 #endif

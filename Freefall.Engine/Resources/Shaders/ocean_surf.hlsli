@@ -65,7 +65,7 @@ struct OceanData
     uint LipMapSRV;             // where the lips stand round the camera (C# LipMap, LipMapAt): amount, k, age; 0 = no lips
     float2 LipMapOrigin;        // its corner (world xz)
     uint LipSurfaceSRV;         // the smooth swell's displacement over the same texels (LipSurfaceAt): xyz, w 1 = written
-    float _lipPad;
+    float UnderwaterVisibility; // how far one sees in the sea with the eye under it (m, OceanRenderer.UnderwaterVisibility). Was padding: an older build writes 0
     uint RipplesSRV;            // Graphics.WaterRipples: the ripples round the camera (water_ripples.hlsli); 0 = still
     float2 RipplesOrigin;       // the ripple grid's corner (world xz)
     float RipplesSpan;          // metres it spans

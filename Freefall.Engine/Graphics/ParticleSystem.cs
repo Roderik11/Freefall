@@ -47,6 +47,7 @@ namespace Freefall.Graphics
         private const uint FlagCover = 128;         // = PARTICLE_FLAG_COVER
         private const uint FlagWater = 256;         // = PARTICLE_FLAG_WATER
         private const uint FlagPyro = 512;          // = PARTICLE_FLAG_PYRO
+        private const uint FlagBubble = 1024;       // = PARTICLE_FLAG_BUBBLE
 
         /// <summary>
         /// The weather's wind (world space), set by <see cref="EnvironmentController"/>. Emitters take
@@ -818,6 +819,7 @@ namespace Freefall.Graphics
                         | (e.SurfMist ? FlagSurfMist : 0u)
                         | (e.Volumetric && e.Lit ? FlagVolume : 0u)
                         | (e.Water && e.Lit ? FlagWater : 0u)
+                        | (e.Bubbles && e.Lit ? FlagBubble : 0u)
                         | (e.Pyro ? FlagPyro | FlagLit : 0u)),
                 Intensity = MathF.Max(0f, e.Intensity),
                 FadeInRate = e.FadeIn > 0f ? 1f / MathF.Min(e.FadeIn, 1f) : 0f,

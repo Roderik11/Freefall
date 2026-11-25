@@ -1456,16 +1456,7 @@ namespace Freefall.Components
 
             // Ripples: the two finest bands of the ocean simulation
             var fft = _ocean?.FFT;
-            int bandCount = _ocean?.Bands.Count ?? 0;
-            uint bandA = 0, bandB = 0;
-            float tileA = 0f, tileB = 0f;
-            if (fft != null && bandCount > 0)
-            {
-                bandB = (uint)(bandCount - 1);
-                bandA = (uint)Math.Max(0, bandCount - 2);
-                tileA = 1.0f / _ocean!.Bands[(int)bandA].LengthScale;
-                tileB = 1.0f / _ocean.Bands[(int)bandB].LengthScale;
-            }
+            RippleBands(out uint bandA, out uint bandB, out float tileA, out float tileB);
 
             var depth = DeferredRenderer.Current?.DepthGBuffer;
             // The scene in the water (water.fx WaterScreenReflection): the renderer makes what it reads on frames a water
@@ -1525,6 +1516,43 @@ namespace Freefall.Components
             });
 
             CommandBuffer.Enqueue(mesh, _material, _params, Transform.TransformSlot);
+        }
+
+        // The two finest bands of the ocean simulation, which water.fx ripples the surface with, and their 1 / tile (m)
+        private void RippleBands(out uint bandA, out uint bandB, out float tileA, out float tileB)
+        {
+            bandA = bandB = 0;
+            tileA = tileB = 0f;
+            int bandCount = _ocean?.Bands.Count ?? 0;
+            if (_ocean?.FFT == null || bandCount == 0) return;
+            bandB = (uint)(bandCount - 1);
+            bandA = (uint)Math.Max(0, bandCount - 2);
+            tileA = 1.0f / _ocean.Bands[(int)bandA].LengthScale;
+            tileB = 1.0f / _ocean.Bands[(int)bandB].LengthScale;
+        }
+
+        /// <summary>
+        /// The surface water.fx draws, for the light under it (Graphics.WaterCaustics): the ripple bands over a lake's level
+        /// in world space. False for a river (its ripples run in the strip's own space, scrolled down it), for water mostly
+        /// frozen (the light through ice is diffuse) and without an ocean simulation to take the bands from.
+        /// </summary>
+        internal bool CausticSurface(out Graphics.WaterCaustics.Surface surface)
+        {
+            surface = default;
+            _ocean ??= EntityManager.FindComponent<OceanRenderer>();
+            _spline ??= Entity.GetComponent<Spline>();
+            if ((_spline != null && !_spline.Closed) || Ice > 0.3f) return false;
+            RippleBands(out uint bandA, out uint bandB, out float tileA, out float tileB);
+            var fft = _ocean?.FFT;
+            if (fft == null || fft.SlopeSRV == 0) return false;
+            float size = MathF.Max(0.05f, RippleSize);
+            surface.SlopeSrv = fft.SlopeSRV;
+            surface.BandA = bandA;
+            surface.BandB = bandB;
+            surface.TileScaleA = tileA / size;
+            surface.TileScaleB = tileB / size;
+            surface.RippleStrength = RippleStrength;
+            return true;
         }
 
         // The main camera's frustum, made once a frame for every water (as ClothSystem culls)

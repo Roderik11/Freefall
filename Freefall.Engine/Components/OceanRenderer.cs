@@ -237,6 +237,11 @@ namespace Freefall.Components
          At this much water the seabed is tinted by ShallowColor and mostly faded out")]
         public float ShoreFadeDepth = 8f;
 
+        [ValueRange(2f, 60f)]
+        [Description(@"How far one sees in the sea with the eye under its surface (m): at this much water what one looks at
+         has mostly faded into the sea's own light. Shore Fade Depth is the surface's look into its shallows from above")]
+        public float UnderwaterVisibility = 20f;
+
         [ValueRange(0f, 0.1f)]
         [Description(@"Refraction distortion strength for terrain show-through.
          How much the wave normal bends the view of the seabed")]
@@ -463,7 +468,7 @@ namespace Freefall.Components
             public uint LipMapSRV;       // where the lips stand round the camera (LipMap): amount, k, age; 0 = no lips
             public Vector2 LipMapOrigin; // its corner (world xz)
             public uint LipSurfaceSRV;   // the smooth swell's displacement over the same texels (LipMap): xyz, w 1 = written
-            public float _lipPad;
+            public float UnderwaterVisibility;   // UnderwaterVisibility (m). Was padding
             public uint RipplesSRV;      // Graphics.WaterRipples: the ripples round the camera (0 = still)
             public float RipplesOriginX; // the ripple grid's corner (world xz) and the metres it spans
             public float RipplesOriginZ;
@@ -1202,6 +1207,7 @@ namespace Freefall.Components
                 LipMapSRV = lips ? _lipMap.Srv : 0,
                 LipMapOrigin = lipMapOrigin,
                 LipSurfaceSRV = lips ? _lipMap.SurfaceSrv : 0,
+                UnderwaterVisibility = UnderwaterVisibility,
                 RipplesSRV = WaterRipples.Srv,
                 RipplesOriginX = WaterRipples.Origin.X,
                 RipplesOriginZ = WaterRipples.Origin.Y,
