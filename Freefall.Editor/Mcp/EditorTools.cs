@@ -16,7 +16,8 @@ namespace Freefall.Editor.Mcp
         [McpServerTool(Name = "editor_status", Title = "Editor status", ReadOnly = true, OpenWorld = false)]
         [Description("Whether a project is open, which project and scene, plus fps/entity count. Call this first to check the editor is reachable and ready. " +
                      "While a project is opening, 'opening' says which step it is on and how far along it is (projectOpen is false until it is done); " +
-                     "while a job with the progress popup runs (Publish, a build profile's Scan, texture caps), 'job' does the same.")]
+                     "while a job with the progress popup runs (Publish, a build profile's Scan, texture caps), 'job' does the same. " +
+                     "'pcg' says whether PCG regeneration is paused (pcg_pause) and how many components wait to regenerate.")]
         public static async Task<CallToolResult> Status()
         {
             var server = EditorCommandServer.Instance;
@@ -32,6 +33,12 @@ namespace Freefall.Editor.Mcp
                 ["sceneGuid"] = Program.EditorUI?.CurrentScene?.Guid,
                 // What Save Changed Assets would write (a terrain after a height stamp edit, a baked navmesh)
                 ["changedAssets"] = new JsonArray(AssetCreator.ChangedAssets.Select(a => (JsonNode?)$"{a.GetType().Name} {a.Name}").ToArray()),
+                // PCG paused for a bulk edit (pcg_pause), and the components waiting to regenerate
+                ["pcg"] = new JsonObject
+                {
+                    ["paused"] = Freefall.PCG.PCGScheduler.Paused,
+                    ["pending"] = Freefall.PCG.PCGScheduler.PendingCount,
+                },
             });
 
             if (ProjectOpening.Current is { } opening)

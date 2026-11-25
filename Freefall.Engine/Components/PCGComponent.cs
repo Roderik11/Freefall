@@ -110,7 +110,8 @@ namespace Freefall.Components
 
             // While terrain heights are on their way, and while a scene loads (its Generating step runs the queue in
             // order: a script asking for a run while the scene wakes, TimberKit.RerunPcg, gets it there)
-            if (PCGScheduler.TerrainHeightsPending || PCGScheduler.DeferringForLoad)
+            // and while PCG is paused for a bulk edit (it runs once on the resume)
+            if (PCGScheduler.TerrainHeightsPending || PCGScheduler.DeferringForLoad || PCGScheduler.DeferringForPause)
             {
                 Invalidate();
                 return;

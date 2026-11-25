@@ -44,6 +44,59 @@ namespace Freefall.PCG
         /// <summary>Components waiting to regenerate.</summary>
         public static int PendingCount => _dirty.Count;
 
+        private static bool _paused;
+        private static int _explicitRuns;
+
+        /// <summary>
+        /// PCG regeneration paused editor-wide (MCP <c>pcg_pause</c>), for bulk edits such as placing hundreds of terrain
+        /// stamps: every change still queues the components it touches, but nothing runs, not even a direct
+        /// <see cref="PCGComponent.Execute"/>, until it is set back to false. Then the queue runs once, in order, as after
+        /// any edit. A scene load (a new scene, play and stop included) resumes it, and its own Generating step ignores it.
+        /// </summary>
+        public static bool Paused
+        {
+            get => _paused;
+            set
+            {
+                if (_paused == value) return;
+                _paused = value;
+                if (value)
+                    Debug.LogAlways("[PCG] Regeneration paused: changes queue the components they touch until it is resumed.");
+                else
+                {
+                    Debug.LogAlways($"[PCG] Regeneration resumed: {_dirty.Count} queued component(s) regenerate.");
+                    _lastRequest = 0;   // no quiet time to wait: the edits are over
+                }
+            }
+        }
+
+        /// <summary>A run asked for now is queued instead: paused, outside a load's own Generating step and an explicit run.</summary>
+        internal static bool DeferringForPause => _paused && _explicitRuns == 0 && !_loadRunning;
+
+        /// <summary>
+        /// Run <paramref name="run"/> with the pause lifted for its own direct <see cref="PCGComponent.Execute"/> calls (the
+        /// <c>pcg_execute</c> command: a run asked for by name). What those runs queue still waits for the resume.
+        /// </summary>
+        public static void RunExplicitly(Action run)
+        {
+            _explicitRuns++;
+            try { run(); }
+            finally { _explicitRuns--; }
+        }
+
+        static PCGScheduler()
+        {
+            // A pause belongs to the edits in one scene: the next scene (or play mode, or Stop) generates as usual
+            SceneManager.LoadStarted += _ =>
+            {
+                if (_paused)
+                {
+                    Debug.LogAlways("[PCG] Scene load: regeneration resumed.");
+                    _paused = false;
+                }
+            };
+        }
+
         public static void Request(PCGComponent component)
         {
             if (!_dirty.Contains(component))
@@ -97,7 +150,7 @@ namespace Freefall.PCG
                 _terrainGaveUp = false;
             }
 
-            if (_dirty.Count == 0) return;
+            if (_dirty.Count == 0 || _paused) return;
             if (_holdConditions.Count > 0 || Volatile.Read(ref _holds) > 0) return;
             if (System.Diagnostics.Stopwatch.GetElapsedTime(_lastRequest).TotalSeconds < QuietSeconds) return;
 
@@ -118,7 +171,7 @@ namespace Freefall.PCG
         /// </summary>
         public static void Flush()
         {
-            if (_dirty.Count == 0) return;
+            if (_dirty.Count == 0 || DeferringForPause) return;
             using var _ = _flushMarker.Auto(_dirty.Count);
 
             // A run queues the later components around it; those are picked up below, in order. A component

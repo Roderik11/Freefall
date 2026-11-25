@@ -54,6 +54,9 @@ namespace Freefall.Editor.Mcp
               Key nodes: SplineSampler (Area / PerEdge + EdgeInset/OrientOutward), TerrainProjection, HeightFilter, SlopeFilter,
               DensityNoise(Scale)+DensityFilter, ExcludeStamps (roads/fields), ExcludeObstacles (buildings/props), TranformPoints,
               SelfPruning, SpawnPrefab. pcg_execute reports spawn counts.
+            - Bulk stamp or spline work (tens or hundreds of HeightStamps/SplatStamps placed, edited, moved or deleted): call
+              pcg_pause paused=true first and pcg_pause paused=false when done. Paused, each change only queues the PCG
+              components it touches; the resume regenerates each of them once. A scene load resumes it; editor_status shows it.
             - prefab_inspect before placing buildings/lights: door sides + ground-level flag, working lights/emitters, problems.
             - prefab_measure gives prefab sizes without placing them; scene_query / entities_delete work on many entities at once.
             - Hand-placed assemblies (a building from modular kit pieces, a market stall set) go in with ONE entity_instantiate_batch

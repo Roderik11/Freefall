@@ -399,27 +399,66 @@ namespace Freefall.Editor.Commands
                 runs.Add(new { id = e.Id, uid = e.UID.ToString(), name = e.Name, graph = pcg.Graph?.Name, spawned = AuthoringHelpers.CountSpawned(e), ms = Math.Round(ms, 1) });
             }
 
-            if (id.HasValue)
+            // A run asked for by name goes ahead while PCG is paused; what it queues waits for the resume
+            Freefall.PCG.PCGScheduler.RunExplicitly(() =>
             {
-                var entity = CommandHelpers.FindEntityById(id.Value) ?? throw new InvalidOperationException($"Entity {id} not found");
-                var sw = System.Diagnostics.Stopwatch.StartNew();
-                foreach (var pcg in entity.Components.OfType<PCGComponent>())
+                if (id.HasValue)
                 {
-                    var t0 = sw.Elapsed.TotalMilliseconds;
-                    pcg.Execute();
-                    Report(pcg, sw.Elapsed.TotalMilliseconds - t0);
+                    var entity = CommandHelpers.FindEntityById(id.Value) ?? throw new InvalidOperationException($"Entity {id} not found");
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    foreach (var pcg in entity.Components.OfType<PCGComponent>())
+                    {
+                        var t0 = sw.Elapsed.TotalMilliseconds;
+                        pcg.Execute();
+                        Report(pcg, sw.Elapsed.TotalMilliseconds - t0);
+                    }
                 }
-            }
-            else
-            {
-                // All of them, in the scheduler's order: every component runs once, after what it depends on
-                Freefall.PCG.PCGScheduler.ExecuteAll(Report);
-            }
+                else
+                {
+                    // All of them, in the scheduler's order: every component runs once, after what it depends on
+                    Freefall.PCG.PCGScheduler.ExecuteAll(Report);
+                }
+            });
 
             if (runs.Count == 0) return CommandResult.NotFound("No PCGComponent found");
 
             // A run can queue later components that kept clear of the old output; they regenerate next frame
-            return CommandResult.Json(new { count = runs.Count, pending = Freefall.PCG.PCGScheduler.PendingCount, runs });
+            return CommandResult.Json(new { count = runs.Count, pending = Freefall.PCG.PCGScheduler.PendingCount, paused = Freefall.PCG.PCGScheduler.Paused, runs });
+        }
+    }
+
+    /// <summary>
+    /// POST /api/pcg/pause {"paused":true|false} — pause PCG regeneration editor-wide for a bulk edit (changes only queue
+    /// the components they touch), or resume it (everything queued regenerates once, in order). No "paused": report only.
+    /// </summary>
+    [CommandRoute("POST", "/api/pcg/pause")]
+    public class PcgPauseCommand : EditorCommand
+    {
+        public override CommandResult Execute(CommandContext context)
+        {
+            bool wasPaused = Freefall.PCG.PCGScheduler.Paused;
+            if (!string.IsNullOrEmpty(context.Body))
+            {
+                using var doc = context.ParseBody();
+                if (doc.RootElement.TryGetProperty("paused", out var p) && (p.ValueKind == JsonValueKind.True || p.ValueKind == JsonValueKind.False))
+                {
+                    if (p.GetBoolean() && SceneManager.IsLoading)
+                        return CommandResult.Error(409, "A scene is loading; pause PCG once it is done (a load resumes it anyway)");
+                    Freefall.PCG.PCGScheduler.Paused = p.GetBoolean();
+                }
+            }
+
+            bool paused = Freefall.PCG.PCGScheduler.Paused;
+            int pending = Freefall.PCG.PCGScheduler.PendingCount;
+            return CommandResult.Json(new
+            {
+                paused,
+                pending,
+                note = paused
+                    ? "Paused: changes only queue the PCG components they touch. Resume with paused=false."
+                    : wasPaused ? $"Resumed: {pending} queued component(s) regenerate once, in order, once the terrain heights are there."
+                    : null,
+            });
         }
     }
 

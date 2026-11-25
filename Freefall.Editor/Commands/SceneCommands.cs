@@ -175,7 +175,11 @@ namespace Freefall.Editor.Commands
                     status = "saved",
                     guid = scene.Guid,
                     path = Program.EditorUI.CurrentScenePath,
-                    entityCount = EntityManager.Entities.Count
+                    entityCount = EntityManager.Entities.Count,
+                    // Saving while paused is fine (PCG output is never saved), but what shows is not what the scene generates
+                    pcgPaused = Freefall.PCG.PCGScheduler.Paused
+                        ? $"PCG is paused with {Freefall.PCG.PCGScheduler.PendingCount} component(s) waiting: their output is never saved, but resume (pcg_pause paused=false) to see it"
+                        : null,
                 });
             }
             catch (Exception ex)

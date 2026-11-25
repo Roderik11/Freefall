@@ -61,6 +61,16 @@ namespace Freefall.Editor.Mcp
             return err ?? await McpBridge.Post("/api/pcg/execute", new { id = rid });
         }
 
+        [McpServerTool(Name = "pcg_pause", Title = "Pause PCG", OpenWorld = false)]
+        [Description("Pause or resume PCG regeneration editor-wide. Pause before bulk terrain or spline work (placing or editing many " +
+                     "HeightStamps/SplatStamps, moving splines, deleting stamps): while paused every change only queues the PCG components " +
+                     "it touches and nothing regenerates, graph_edit's re-run included. Resume when done: each queued component regenerates once, " +
+                     "in the usual order, after the terrain heights have arrived. pcg_execute still runs what it names while paused. A scene load " +
+                     "(scene_load, scene_new, play and stop) resumes it. Saving while paused is fine: PCG output is never saved. " +
+                     "editor_status shows pcg.paused and pcg.pending. Omit 'paused' to only report.")]
+        public static Task<CallToolResult> PausePcg([Description("true = pause, false = resume; omit to only report")] bool? paused = null)
+            => McpBridge.Post("/api/pcg/pause", paused.HasValue ? new JsonObject { ["paused"] = paused.Value }.ToJsonString() : "{}");
+
         // --- Materials ---
 
         [McpServerTool(Name = "material_set_textures", Title = "Set material textures", Destructive = true, OpenWorld = false)]
