@@ -567,6 +567,10 @@ namespace Freefall.Editor.Commands
 
             var clone = new Entity(cloneName);
 
+            // A sibling of the source, so the local transform copied below means the same place (a copy left at the root
+            // scattered 683 world map placeholders over the hierarchy, 2026-11-25)
+            clone.Transform.Parent = source.Transform.Parent;
+
             // Copy transform
             clone.Transform.Position = source.Transform.Position + offset;
             clone.Transform.Rotation = source.Transform.Rotation;
