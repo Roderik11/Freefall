@@ -304,20 +304,21 @@ namespace Freefall.Player
             var cmd = target.CommandList;
             var size = new Squid.Point(target.Width, target.Height);
 
-            // Squid's input: the window's mouse unless the game holds it (locked: nothing of the UI follows it)
+            // The desktop over the whole window, in the game UI's units (GameUI.Scale)
+            GameUI.Place(new Squid.Point(0, 0), size);
+
+            // Squid's input: the window's mouse in those units unless the game holds it (locked: nothing of the UI follows it)
             Squid.Gui.TimeElapsed = Time.DeltaMilliseconds;
             var mouse = form.PointToClient(Cursor.Position);
+            var at = GameUI.ToUnits(new Squid.Point(mouse.X, mouse.Y));
             if (Input.IsMouseLocked) Squid.Gui.SetMouse(-100000, -100000, 0);
-            else Squid.Gui.SetMouse(mouse.X, mouse.Y, -Input.MouseWheelDelta);
+            else Squid.Gui.SetMouse(at.x, at.y, -Input.MouseWheelDelta);
             Squid.Gui.SetButtons((Control.MouseButtons & MouseButtons.Left) != 0, (Control.MouseButtons & MouseButtons.Right) != 0,
                                  (Control.MouseButtons & MouseButtons.Middle) != 0);
             keyboard.Feed();
 
             GameUI.Update();
-            var desktop = GameUI.Desktop;
-            desktop.Position = new Squid.Point(0, 0);
-            desktop.Size = size;
-            desktop.Update();
+            GameUI.Desktop.Update();
 
             cmd.SetRenderTargets(target.BackBufferTarget, target.DepthBufferTarget);
             cmd.SetViewport(new Viewport(0, 0, target.Width, target.Height, 0.0f, 1.0f));
@@ -325,7 +326,7 @@ namespace Freefall.Player
             ui.SetContext(cmd.Native, target.Width, target.Height);
 
             // One desktop, one batch: the game UI's desktop draws the overlay's marks and the frame rate under its controls
-            GameUI.Desktop.Draw();
+            GameUI.Draw();
         }
 
         /// <summary>

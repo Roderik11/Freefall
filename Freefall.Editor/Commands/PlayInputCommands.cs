@@ -214,6 +214,14 @@ namespace Freefall.Editor.Commands
             var origin = desktop.Position;
             var found = new List<object>();
 
+            // The desktop is in the game UI's units (GameUI.CurrentScale); a rect goes out in pixels of the picture,
+            // each edge rounded as the renderer rounds it
+            int[] Pixels(Point at, Point size)
+            {
+                int x0 = GameUI.ToPixels(at.x - origin.x), y0 = GameUI.ToPixels(at.y - origin.y);
+                return new[] { x0, y0, GameUI.ToPixels(at.x - origin.x + size.x) - x0, GameUI.ToPixels(at.y - origin.y + size.y) - y0 };
+            }
+
             void Walk(Control control, string path, int depth)
             {
                 if (control == null || depth > 24) return;
@@ -239,7 +247,7 @@ namespace Freefall.Editor.Commands
                             style = string.IsNullOrEmpty(control.Style) ? null : control.Style,
                             text = string.IsNullOrEmpty(text) ? null : text,
                             tag,
-                            rect = new[] { at.x - origin.x, at.y - origin.y, control.Size.x, control.Size.y },
+                            rect = Pixels(at, control.Size),
                             visible = control.Visible ? (bool?)null : false,
                             hot = desktop.HotControl == control ? true : (bool?)null,
                             selected = control is Button { Checked: true } || control is Label { Selected: true } ? true : (bool?)null,
@@ -258,7 +266,8 @@ namespace Freefall.Editor.Commands
             Walk(desktop, string.Empty, 0);
             return CommandResult.Json(new
             {
-                picture = new[] { desktop.Size.x, desktop.Size.y },
+                picture = new[] { GameUI.ToPixels(desktop.Size.x), GameUI.ToPixels(desktop.Size.y) },
+                scale = GameUI.CurrentScale,
                 menuOpen = GameUI.MenuOpen,
                 count = found.Count,
                 controls = found,

@@ -7,13 +7,14 @@ namespace Freefall.Graphics
     /// Flat marks over the picture for one frame: a crosshair, a line of text. Game code calls
     /// <see cref="Box"/> and <see cref="Text"/> from its update, in every frame it wants them
     /// shown; whoever presents the picture draws them over it, and they are gone with the next
-    /// frame. A position is an anchor in the picture (0..1 across and down) plus an offset in
-    /// pixels, so a mark keeps its size and its place whatever the size of the view.
+    /// frame. A position is an anchor in the picture (0..1 across and down) plus an offset in the
+    /// game UI's units (pixels at GameUI.Scale 1), so a mark keeps its place whatever the size of the
+    /// view and grows with the UI's scale.
     ///
-    /// This is not a UI: nothing here can be clicked or laid out. Whoever presents the picture calls
-    /// <see cref="Draw"/>: the editor's viewport over the view the main camera renders to, the player
-    /// over its window. Text is drawn in the game UI skin's Font (UISkin.MarkFontSize): a game's text
-    /// comes from its assets.
+    /// This is not a UI: nothing here can be clicked or laid out. The game UI's desktop draws the marks
+    /// as its bottom layer, so they come out in its units, over the editor's viewport or the player's
+    /// window. Text is drawn in the game UI skin's Font (UISkin.MarkFontSize): a game's text comes from
+    /// its assets.
     /// </summary>
     public static class Overlay
     {
@@ -22,7 +23,7 @@ namespace Freefall.Graphics
 
         /// <summary>
         /// Draw this frame's marks with a Squid renderer (inside its batch, as a control's draw is) over a
-        /// picture at <paramref name="at"/> of <paramref name="size"/> pixels.
+        /// picture at <paramref name="at"/> of <paramref name="size"/>, in the units the renderer draws in.
         /// </summary>
         public static void Draw(Squid.ISquidRenderer renderer, Squid.Point at, Squid.Point size, float opacity = 1f)
         {
@@ -67,10 +68,10 @@ namespace Freefall.Graphics
             /// <summary>Where in the picture, 0..1 across and down.</summary>
             public Vector2 Anchor;
 
-            /// <summary>Pixels from there: to the top left corner of a box, to the top middle of a text.</summary>
+            /// <summary>UI units from there: to the top left corner of a box, to the top middle of a text.</summary>
             public Vector2 Offset;
 
-            /// <summary>A box's size in pixels. Unused for text.</summary>
+            /// <summary>A box's size in UI units. Unused for text.</summary>
             public Vector2 Size;
 
             /// <summary>Red, green, blue, alpha, 0..1.</summary>

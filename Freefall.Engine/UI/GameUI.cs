@@ -20,6 +20,21 @@ namespace Freefall.UI
 
         /// <summary>Text drawn with style font <paramref name="name"/> comes from this face at this pixel height.</summary>
         void RegisterFont(string name, Typeface face, int pixelSize);
+
+        /// <summary>
+        /// Pixels per unit of the game's UI (<see cref="GameUI.CurrentScale"/>). The fonts given with
+        /// <see cref="RegisterFont"/> are rasterized at their size times this and measured in units, wherever they are used.
+        /// </summary>
+        float Scale { get; set; }
+
+        /// <summary>
+        /// From here to <see cref="EndGameUI"/>, what is drawn is in the game UI's units: scaled by <see cref="Scale"/>
+        /// from <paramref name="origin"/> (pixels), and clipped to the picture of <paramref name="size"/> pixels there.
+        /// </summary>
+        void BeginGameUI(Point origin, Point size);
+
+        /// <summary>Back to drawing in pixels.</summary>
+        void EndGameUI();
     }
 
     /// <summary>
@@ -35,6 +50,13 @@ namespace Freefall.UI
     /// The desktop's bottom layer draws <see cref="Overlay"/>'s marks (crosshair, prompts) and, with
     /// <see cref="ShowFps"/>, the frame rate: one desktop and one batch for everything over the
     /// picture. (Two batches a frame garbled each other: the sprite batch holds a frame's sprites.)
+    ///
+    /// The desktop is laid out in units, <see cref="CurrentScale"/> pixels each (<see cref="Scale"/>, or
+    /// Auto by the picture's height): the host places it with <see cref="Place"/>, gives Squid the mouse
+    /// through <see cref="ToUnits"/> and draws it with <see cref="Draw"/> / <see cref="DrawNested"/>, and
+    /// the renderer maps every rect to pixels and draws the skin's fonts rasterized at their size times
+    /// the scale. Positions, sizes, <c>Gui.MousePosition</c> and text sizes all agree in units, so game
+    /// code never sees the scale.
     /// </summary>
     public static class GameUI
     {
@@ -93,6 +115,76 @@ namespace Freefall.UI
 
         /// <summary>Frames per second and milliseconds per frame in the top right corner (the host or game code turns it on).</summary>
         public static bool ShowFps { get; set; }
+
+        /// <summary>
+        /// How big the UI draws: pixels per unit, so 1.5 draws every control, font and mark half as big again. Game code
+        /// sets it from its options; 0 (the default, and again after <see cref="Reset"/>) is Auto, see
+        /// <see cref="AutoScaleHeight"/>. The desktop is laid out in units, so nothing of the game's own changes with it.
+        /// </summary>
+        public static float Scale { get; set; }
+
+        /// <summary>
+        /// The picture height the UI was made for. Auto keeps a scale of 1 up to it and grows with taller pictures in
+        /// quarter steps: 1.5 on a 2160 picture against 1440.
+        /// </summary>
+        public static int AutoScaleHeight { get; set; } = 1440;
+
+        /// <summary>The scale the desktop has this frame: <see cref="Scale"/>, or Auto's for the picture.</summary>
+        public static float CurrentScale { get; private set; } = 1f;
+
+        /// <summary>Where the picture is in the host's window, in pixels (the desktop's unit 0, 0).</summary>
+        public static Point Origin { get; private set; }
+
+        // The picture's size in pixels, which the desktop is clipped to
+        private static Point _pixels = new(1280, 720);
+
+        /// <summary>Auto's scale for a picture this many pixels high.</summary>
+        public static float AutoScale(int pictureHeight)
+        {
+            if (AutoScaleHeight <= 0 || pictureHeight <= AutoScaleHeight) return 1f;
+            return MathF.Round(pictureHeight / (float)AutoScaleHeight * 4f) / 4f;
+        }
+
+        /// <summary>
+        /// Once per frame by the host, before the desktop updates: where the picture is in its window and how big, in
+        /// pixels. The desktop gets the picture's size in units (rounded up: it covers the picture to the last pixel).
+        /// </summary>
+        public static void Place(Point origin, Point pixels)
+        {
+            float scale = Scale > 0f ? Math.Clamp(Scale, 0.25f, 8f) : AutoScale(pixels.y);
+            CurrentScale = scale;
+            Origin = origin;
+            _pixels = pixels;
+            if (Gui.Renderer is IGameUIRenderer renderer) renderer.Scale = scale;
+
+            Desktop.Position = new Point();
+            Desktop.Size = new Point((int)MathF.Ceiling(pixels.x / scale - 0.001f), (int)MathF.Ceiling(pixels.y / scale - 0.001f));
+        }
+
+        /// <summary>A point in the host's window (pixels) in the desktop's units: the mouse, for <c>Gui.SetMouse</c>.</summary>
+        public static Point ToUnits(Point pixel)
+            => new((int)MathF.Floor((pixel.x - Origin.x) / CurrentScale), (int)MathF.Floor((pixel.y - Origin.y) / CurrentScale));
+
+        /// <summary>A length or a place in the desktop's units in pixels of the picture (from its top left corner).</summary>
+        public static int ToPixels(int units) => (int)MathF.Floor(units * CurrentScale + 0.5f);
+
+        /// <summary>The host draws the desktop with this: its own batch, scaled from <see cref="Origin"/>.</summary>
+        public static void Draw()
+        {
+            var renderer = Gui.Renderer as IGameUIRenderer;
+            renderer?.BeginGameUI(Origin, _pixels);
+            try { Desktop.Draw(); }
+            finally { renderer?.EndGameUI(); }
+        }
+
+        /// <summary>The host draws the desktop with this inside its own desktop's draw (the editor's viewport).</summary>
+        public static void DrawNested()
+        {
+            var renderer = Gui.Renderer as IGameUIRenderer;
+            renderer?.BeginGameUI(Origin, _pixels);
+            try { Desktop.DrawNested(); }
+            finally { renderer?.EndGameUI(); }
+        }
 
         private static UISkin _skin;
         private static bool _menuOpen;
@@ -183,6 +275,7 @@ namespace Freefall.UI
             _menuOpen = false;
             _menuAlwaysOpen = false;
             _skin = null;
+            Scale = 0f;
             Desktop = NewDesktop(null);
             Running = false;
             Input.IsMouseLocked = false;
