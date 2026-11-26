@@ -144,6 +144,7 @@ namespace Freefall.Graphics
             _steppedTick = Engine.TickCount;
             // The hulls nearest the camera keep the water out (WaterHulls): measured from here
             WaterHulls.Eye = camera;
+            RiverMouths.Eye = camera;
             float dt = MathF.Min(Base.Time.SmoothDelta, 0.1f);
             int count = 0;
             bool live = Engine.Settings.WaterRipples;

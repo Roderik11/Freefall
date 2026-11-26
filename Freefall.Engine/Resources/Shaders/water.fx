@@ -41,6 +41,7 @@ cbuffer PushConstants : register(b3)
 #include "water_ripples.hlsli"
 #include "water_hulls.hlsli"
 #include "water_screen_reflection.hlsli"
+#include "river_ripples.hlsli"
 // @RenderState(RenderTargets=1, CullMode=None)
 
 // Must match WaterBody.WaterData (C#)
@@ -329,9 +330,12 @@ PSOutput PS(VSOutput input, bool front : SV_IsFrontFace)
         ice = WaterIceThickness(water.Ice + jag * 0.09, shore, speed);
     }
 
-    // Pattern space: lakes sample in world space; rivers in strip space (u along the flow, v across),
-    // scrolled downstream. Strip space bends with the river, so the scroll never shears.
-    float2 patternPos = flowing ? float2(input.UV.x - water.FlowSpeed * t, input.UV.y) : worldPos.xz;
+    // Pattern space: world space for lakes and rivers alike. A river's is drifted down the current in two phases a half
+    // period apart, each cross-faded out while it jumps back (a flow map), so the ripples move with the water however the
+    // river bends or widens. Until 2026-11-25 rivers sampled the ribbon's own space (u along, v across): on a wide river in
+    // a bend the inside squeezed it and the outside stretched it, which drew chevrons across 150 m rivers.
+    // (river_ripples.hlsli: the sea draws the same ripples where a river meets it, river_mouths.hlsli)
+    RiverFlow flow = RiverFlowAt(flowDir, steep, water.FlowSpeed, t, flowing);
 
     // ── Ripple normal and roughness: two ocean bands' slope moments (water_common.fx WaterSlopes) ──
     WaterSlopes slopes = (WaterSlopes)0;
@@ -340,24 +344,12 @@ PSOutput PS(VSOutput input, bool front : SV_IsFrontFace)
     if (water.SlopeSRV != 0)
     {
         Texture2DArray<float4> slopeTex = ResourceDescriptorHeap[water.SlopeSRV];
-        float2 p = patternPos / max(0.05, water.RippleSize);
-        float scale = water.RippleStrength * (1.0 + steep * 4.0);
-        float3 coordA = float3(p * water.TileScaleA, water.BandA);
-        float3 coordB = float3(p * water.TileScaleB + 0.37, water.BandB);
-        float4 a = slopeTex.Sample(WaterSampler, coordA);
-        float4 b = slopeTex.Sample(WaterSampler, coordB);
-        float4 a2 = slopeTex.SampleBias(WaterSampler, coordA, WATER_LOOKUP_BIAS);
-        float4 b2 = slopeTex.SampleBias(WaterSampler, coordB, WATER_LOOKUP_BIAS);
-
-        // Strip space → world (a rotation: the variance stays)
-        float2 meanA = flowing ? flowDir * a.x + acrossDir * a.y : a.xy;
-        float2 meanB = flowing ? flowDir * b.x + acrossDir * b.y : b.xy;
-        AddWaterBand(slopes, a, meanA, scale);
-        AddWaterBand(slopes, b, meanB, scale);
-        AddWaterBand(calm, a2, flowing ? flowDir * a2.x + acrossDir * a2.y : a2.xy, scale);
-        AddWaterBand(calm, b2, flowing ? flowDir * b2.x + acrossDir * b2.y : b2.xy, scale);
-        resolvedTotal = WaterBandTotalVariance(slopeTex, WaterSampler, water.BandA, scale)
-                      + WaterBandTotalVariance(slopeTex, WaterSampler, water.BandB, scale);
+        RiverRipples ripples = SampleRiverRipples(slopeTex, WaterSampler, worldPos.xz, ddx(worldPos.xz), ddy(worldPos.xz),
+            flow, flowing, steep, water.RippleStrength, water.RippleSize, water.TileScaleA, water.TileScaleB,
+            water.BandA, water.BandB, WATER_LOOKUP_BIAS);
+        slopes = ripples.slopes;
+        calm = ripples.look;
+        resolvedTotal = ripples.resolvedTotal;
     }
     // What moves in the water round the camera ripples it (WaterRipples): rings, wakes, the steps of a wader
     float rippleHeight, rippleFoam;
@@ -402,8 +394,7 @@ PSOutput PS(VSOutput input, bool front : SV_IsFrontFace)
     }
 
     // ── Deep water color (same model as the ocean, without the wave-height term) ──
-    float3 scatter = (0.1 * NdotV * NdotV + 0.08 * NdotL) * water.WaterColor * sunRadiance
-                   + water.WaterColor * skyAmbient * 0.15;
+    float3 scatter = RiverScatter(water.WaterColor, NdotV, NdotL, sunRadiance, skyAmbient);
 
     // ── Shared water shading ──
     float F = WaterSpecularReflectance(NdotV, alpha);
@@ -447,9 +438,8 @@ PSOutput PS(VSOutput input, bool front : SV_IsFrontFace)
         water.RefractionStrength, scatter, water.ShallowColor, clarity, 1.0);
 
     // Light scattered back from a bright shallow bed
-    float shallow = exp(-max(column.bufDepth, 0.0) / max(0.01, water.Visibility)) * saturate(column.pathLen);
-    float3 body = column.body
-                + water.ShallowColor * (sunRadiance * saturate(L.y) + skyAmbient) * 0.06 * shallow;
+    float3 body = column.body + RiverShallowLight(water.ShallowColor, water.Visibility, column.bufDepth, column.pathLen,
+                                                  sunRadiance, saturate(L.y), skyAmbient);
 
     float3 color = (1.0 - F) * body + (specular + F * reflectColor) * column.edgeFade;
     color = max(0.0, color);
@@ -472,22 +462,9 @@ PSOutput PS(VSOutput input, bool front : SV_IsFrontFace)
     coverage += rippleFoam;
     coverage = saturate(coverage);
 
-    float foamTex = 0.5;
-    if (water.NoiseSRV != 0 && coverage > 0.001)
-    {
-        Texture2D<float4> noiseTex = ResourceDescriptorHeap[water.NoiseSRV];
-
-        // Foam rides the current, faster where it is steep (bounded extra speed keeps it from shearing)
-        float2 foamPos = flowing
-            ? float2(input.UV.x - water.FlowSpeed * 1.6 * t, input.UV.y)
-            : worldPos.xz + t * float2(0.01, 0.006);
-        float cells1 = noiseTex.SampleLevel(WaterSampler, foamPos * 0.23, 0).g;
-        float cells2 = noiseTex.SampleLevel(WaterSampler, foamPos * 0.83 + 0.5, 0).g;
-        foamTex = saturate((cells1 * 0.6 + cells2 * 0.4 - 0.15) / 0.6);
-        foamTex = lerp(foamTex, 0.5, saturate(dist / 150.0));   // no mips on the noise texture
-    }
-
-    float foam = saturate((coverage * 1.25 - (1.0 - foamTex)) * 3.0);
+    // Foam rides the current in world space, on the ripples' two phases (river_ripples.hlsli RiverFoam)
+    float foamTex;
+    float foam = RiverFoam(water.NoiseSRV, WaterSampler, worldPos.xz, flow, flowing, t, coverage, dist, foamTex);
     foam *= smoothstep(0.0, 0.025, column.pathLen);     // never end on the hard edge at the bank
     if (foam > 0.001)
     {

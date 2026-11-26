@@ -103,6 +103,20 @@ namespace Freefall.Components
         [Description(@"White water on steep stretches (open splines only)")]
         public float RapidsFoam = 1f;
 
+        [Category("Sea")]
+        [Description(@"River: its last point is where it meets the sea. The surface comes down to the sea's level there and
+         ends in a line across the channel. The sea is cut at that line, lies down flat toward it and takes on the river's
+         look, so the two are one water: no bar, no step, neither drawn over the other, and a ship sails from one into
+         the other. The river's bed may lie under the sea's level (the sea does not come up the river); shape it so
+         the banks hold the river as far as its last point")]
+        public bool MeetsSea = false;
+
+        [ValueRange(0f, 400f)]
+        [Description(@"River that meets the sea: how far from its mouth the sea is the open sea again, in meters. Over that
+         distance the waves, the surf and the foam die away and the sea's colour becomes the river's.
+         0 = three times the river's width at its mouth, at least 30 m")]
+        public float SeaBlend = 0f;
+
         private Material _material = null!;
         private readonly MaterialBlock _params = new MaterialBlock();
         private Mesh? _mesh;
@@ -122,6 +136,11 @@ namespace Freefall.Components
         private const float ChunkSize = 32f;
         private OceanRenderer? _ocean;
         private DirectionalLight? _sunLight;
+
+        // Where it meets the sea (MeetsSea): the mouth the sea is cut and calmed at (Graphics.RiverMouths), published
+        // with the surface; _builtMouth is what the surface just built ends in (BuildRiver), null for none
+        private RiverMouth? _mouth;
+        private RiverMouth? _builtMouth;
 
         // The surface as built (mesh-local), for the ice collider: its points, how steep the river falls at each, its
         // triangles (a lake's are the outline's: a few big ones)
@@ -263,11 +282,29 @@ namespace Freefall.Components
             _spline = Entity.GetComponent<Spline>();
             _sunLight = EntityManager.FindComponent<DirectionalLight>();
             MessageDispatcher.AddListener(EngineMsg.SplineChanged, OnSplineChanged);
+            RiverMouths.SeaLevelChanged += OnSeaLevelChanged;
+            Transform?.OnChanged += OnSeaLevelChanged;   // moved: its mouth is somewhere else
+        }
+
+        // A river that meets the sea ends at the sea's level: at a new one its surface is built again
+        private void OnSeaLevelChanged()
+        {
+            if (MeetsSea) _meshDirty = true;
+        }
+
+        // Disabled, it draws no river: the sea is whole again at its mouth
+        protected override void OnEnabledChanged()
+        {
+            if (Enabled) _meshDirty = true;
+            else PublishMouth(null);
         }
 
         public override void Destroy()
         {
             MessageDispatcher.RemoveListener(EngineMsg.SplineChanged, OnSplineChanged);
+            RiverMouths.SeaLevelChanged -= OnSeaLevelChanged;
+            Transform?.OnChanged -= OnSeaLevelChanged;
+            PublishMouth(null);
             ReleaseIce();
             // A cook still running keeps its cooking object until it is done
             if (_iceCook != null && _iceCooking != null)
@@ -673,20 +710,53 @@ namespace Freefall.Components
             _surfaceSteep = Array.Empty<float>();
             _surfaceFlow = Array.Empty<Vector2>();
             _surfaceTriangles = Array.Empty<int>();
+            _builtMouth = null;
 
             if (_spline == null || _spline.Points.Count < 2)
             {
                 Interlocked.Increment(ref _lookupVersion);
                 Volatile.Write(ref _lookup, null);
+                PublishMouth(null);
                 return;
             }
             _mesh = _spline.Closed ? BuildLake(_spline) : BuildRiver(_spline);
+            PublishMouth(Enabled ? _builtMouth : null);
             var world = Transform.WorldMatrix;
             float heights = 0f;
             foreach (var p in _surfacePoints) heights += Vector3.Transform(p, world).Y;
             _iceHeight = _surfacePoints.Length > 0 ? heights / _surfacePoints.Length : Transform.WorldPosition.Y;
             StartShoreField();
             StartLookup(world);
+        }
+
+        /// <summary>
+        /// Tells the sea where this river meets it now (Graphics.RiverMouths), or that it no longer does. The mouth's line
+        /// and course are told only when they changed: the sea mask is flooded anew for them, and a new colour or ripple
+        /// (which rebuild the surface too) is no reason for that.
+        /// </summary>
+        private void PublishMouth(RiverMouth? built)
+        {
+            if (built == null)
+            {
+                if (_mouth != null) RiverMouths.Remove(_mouth);
+                _mouth = null;
+                return;
+            }
+            bool moved = _mouth == null || _mouth.Centre != built.Centre || _mouth.Seaward != built.Seaward
+                         || _mouth.HalfWidth != built.HalfWidth || !_mouth.Course.AsSpan().SequenceEqual(built.Course)
+                         || !_mouth.HalfWidths.AsSpan().SequenceEqual(built.HalfWidths);
+            var mouth = _mouth ??= built;
+            (mouth.Centre, mouth.Seaward, mouth.HalfWidth, mouth.Blend) = (built.Centre, built.Seaward, built.HalfWidth, built.Blend);
+            if (moved) (mouth.Course, mouth.HalfWidths) = (built.Course, built.HalfWidths);
+            mouth.FlowSpeed = FlowSpeed;
+            mouth.RippleStrength = RippleStrength;
+            mouth.RippleSize = RippleSize;
+            mouth.Visibility = Visibility;
+            mouth.RefractionStrength = RefractionStrength;
+            mouth.EdgeFoam = EdgeFoam;
+            mouth.WaterColor = new Vector3(WaterColor.R, WaterColor.G, WaterColor.B);
+            mouth.ShallowColor = new Vector3(ShallowColor.R, ShallowColor.G, ShallowColor.B);
+            if (moved) RiverMouths.Publish(mouth);
         }
 
         // The lookup of the surface just built, on a worker (the arrays are replaced with each surface, never written). A
@@ -868,6 +938,25 @@ namespace Freefall.Components
             for (int i = 0; i < n; i++)
                 depths[i] = DepthAt(strip.HalfWidths[i] * 2f / MathF.Max(Width, 1e-3f));
 
+            // Where it meets the sea (MeetsSea) its last cross-section lies at the sea's level, to the bit: the sea is
+            // drawn from that line on, flat there (river_mouths.hlsli). Whatever the spline's end lacks to it is taken up
+            // over the last two widths (the spline should come down to the sea itself; this only closes the rest)
+            var world = Transform.WorldMatrix;
+            float seaLevel = RiverMouths.SeaLevel;
+            bool meets = MeetsSea && !float.IsNaN(seaLevel) && n >= 2;
+            if (meets)
+            {
+                float length = strip.ArcLengths[n - 1];
+                float end = Vector3.Transform(strip.Points[n - 1] + new Vector3(0f, depths[n - 1], 0f), world).Y;
+                float lift = (seaLevel - end) / (MathF.Abs(world.M22) > 1e-4f ? world.M22 : 1f);
+                float over = MathF.Max(strip.HalfWidths[n - 1] * 4f, 16f);
+                for (int i = 0; i < n; i++)
+                {
+                    float t = Math.Clamp(1f - (length - strip.ArcLengths[i]) / over, 0f, 1f);
+                    depths[i] += lift * t * t * (3f - 2f * t);
+                }
+            }
+
             for (int i = 0; i < n; i++)
             {
                 // Fall of the surface's centre line across the two neighbouring cross-sections (not the bed's: where the
@@ -877,6 +966,7 @@ namespace Freefall.Components
                 run.Y += depths[b] - depths[a];
                 float ground = MathF.Sqrt(run.X * run.X + run.Z * run.Z);
                 float steep = ground > 1e-4f ? MathF.Abs(run.Y) / ground : 0f;
+                if (meets && i == n - 1) steep = 0f;   // level where the sea takes over, which draws it so
 
                 var fwd = strip.Tangents[i];
                 var dir = new Vector2(fwd.X, fwd.Z);
@@ -933,6 +1023,38 @@ namespace Freefall.Components
                 _surfaceFlow[i] = new Vector2(flow[i].X, flow[i].Z);
             }
             _surfaceTriangles = ToInts(indices);
+
+            if (meets)
+            {
+                // The mouth: the last cross-section's line in the world, and the course up from it for the sea mask
+                var left = Vector3.Transform(strip.Left(n - 1), world);
+                var right = Vector3.Transform(strip.Right(n - 1), world);
+                var out3 = Vector3.TransformNormal(strip.Tangents[n - 1], world);
+                var seaward = new Vector2(out3.X, out3.Z);
+                var line = new Vector2(right.X - left.X, right.Z - left.Z);
+                if (seaward.LengthSquared() > 1e-10f && line.LengthSquared() > 1e-6f)
+                {
+                    var course = new Vector2[n];
+                    var halves = new float[n];
+                    float scale = line.Length() / MathF.Max(strip.LeftHalfWidths[n - 1] + strip.RightHalfWidths[n - 1], 1e-4f);
+                    for (int i = 0; i < n; i++)
+                    {
+                        var p = Vector3.Transform(strip.Points[n - 1 - i], world);
+                        course[i] = new Vector2(p.X, p.Z);
+                        halves[i] = strip.HalfWidths[n - 1 - i] * scale;
+                    }
+                    float half = line.Length() * 0.5f;
+                    _builtMouth = new RiverMouth
+                    {
+                        Centre = new Vector2((left.X + right.X) * 0.5f, (left.Z + right.Z) * 0.5f),
+                        Seaward = Vector2.Normalize(seaward),
+                        HalfWidth = half,
+                        Blend = SeaBlend > 0f ? SeaBlend : MathF.Max(6f * half, 30f),
+                        Course = course,
+                        HalfWidths = halves,
+                    };
+                }
+            }
             return BuildSurface(verts, flow, uvs, indices, parts);
         }
 

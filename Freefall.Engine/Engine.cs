@@ -1364,6 +1364,10 @@ namespace Freefall
          public DebugVizMode DebugVisualizationMode { get; set; } = DebugVizMode.Off; // F5 - Debug viz
          public int RCDebugSubMode { get; set; } = 1;                       // 0=off, 1=tile lookup, 2=per-level radiance, 3=constant bypass, 4=raw pool readback
          public bool DisableSeaMask { get; set; } = false;                  // the ocean draws over all ground below sea level again (A/B of SeaMask)
+        [System.ComponentModel.Description(@"The sea ignores the rivers that meet it (WaterBody.MeetsSea): it is not cut at their
+         mouths, keeps its waves and its own look there, and (from the next flood of the sea mask) runs up their beds
+         again: for comparing with and without")]
+        public bool DisableRiverMouths { get; set; } = false;
         public bool DisableShoreWarp { get; set; } = false;                // the ocean's bands are sampled unwarped at the coast again (A/B of ShoreWarp)
         [System.ComponentModel.Description(@"The surf reads only the whole terrain's warp (16 m cells on a 16 km terrain), not its
          pages round the camera at the terrain's own detail (Graphics.SurfPages): for comparing the two")]

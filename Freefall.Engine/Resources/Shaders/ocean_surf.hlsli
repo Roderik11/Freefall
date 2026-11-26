@@ -5,6 +5,7 @@
 
 #include "terrain_grid.hlsli"
 #include "terrain_pages.hlsli"
+#include "river_mouths.hlsli"
 
 // The terrain's height at a terrain UV, 0..1 of its MaxHeight, from its pages (terrain_pages.hlsli: OceanData.TerrainPages);
 // every ocean read of the seabed goes through this
@@ -84,6 +85,9 @@ struct OceanData
     float SurfSamples;          // height samples a side: level 0 texel i lies on sample i
     uint NearestDepthSRV;       // Graphics.WaterReflections: the nearest 1 / view depth, half size and down; 0 = no screen-space reflections. Was padding: an older build writes 0
     uint SceneColourSRV;        // Graphics.WaterReflections: the composite snapshot averaged, half size and down. Was padding
+    uint MouthsSRV;             // Graphics.RiverMouths: where rivers meet the sea (river_mouths.hlsli); 0 = none
+    uint MouthCount;
+    uint2 _mouthPad;
 };
 
 // The surf's pages (C# SurfPages, ShoreWarp.BakePage): 256 texels a side in slots of 264 (a border of 4)
@@ -176,6 +180,9 @@ float WakeFoamAt(OceanData ocean, float2 xz)
 // lips and their barrels stood in lakes, rivers and a moat whose beds lie below sea level)
 bool OutsideSea(OceanData ocean, float2 xz)
 {
+    // Up a river from where it meets the sea the water is the river's own surface (river_mouths.hlsli): cut at its
+    // mouth's line, which the mask's cells (metres across) only come near
+    if (RiverMouthCut(ocean.MouthsSRV, ocean.MouthCount, xz)) return true;
     if (ocean.SeaMaskSRV == 0) return false;
     float2 uv = (xz - float2(ocean.TerrainOriginX, ocean.TerrainOriginZ)) / float2(ocean.TerrainSizeX, ocean.TerrainSizeZ);
     if (any(uv < 0.0) || any(uv > 1.0)) return false;
@@ -630,6 +637,10 @@ float3 OceanSurfaceDisplacement(OceanData ocean, float2 worldXZ, float camDist, 
         }
         displacement.y = lerp(displacement.y, level, swashZone);
     }
+    // Where a river meets the sea the sea lies down: flat at the mouth's line, where the river's level surface takes
+    // over, its waves, surf and swash rising over the mouth's Blend metres (river_mouths.hlsli). For everything that
+    // asks where the sea is: what draws it, and the ships and swimmers on it
+    displacement *= 1.0 - RiverMouthWeight(ocean.MouthsSRV, ocean.MouthCount, worldXZ);
     return displacement;
 }
 

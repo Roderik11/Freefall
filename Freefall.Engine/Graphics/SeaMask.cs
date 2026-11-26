@@ -34,6 +34,21 @@ namespace Freefall.Graphics
         /// <summary>Most cells along a side: a 4097² heightmap is flooded at every second sample (2 m on a 4 km terrain).</summary>
         public const int MaxSize = 2049;
 
+        /// <summary>
+        /// A river that meets the sea (Graphics.RiverMouth), for the flood: its mouth's line and its course up from it.
+        /// The sea ends at the line: its course is closed to the flood however deep its bed lies (a river's bed may lie
+        /// under sea level right up from its mouth; the sea took it for an inlet and drew itself up the river, over and
+        /// under the river's own water), and its mouth is sea, wherever the flood itself got to (a narrow channel across
+        /// a beach falls between the mask's cells).
+        /// </summary>
+        public struct River
+        {
+            public System.Numerics.Vector2 Centre, Seaward;
+            public float HalfWidth;
+            public System.Numerics.Vector2[] Course;    // world xz, the mouth first
+            public float[] HalfWidths;
+        }
+
         /// <summary>A flooded mask, ready to upload: Size² bytes, row-major (row = terrain Z), 255 = sea.</summary>
         public sealed class Result
         {
@@ -59,6 +74,14 @@ namespace Freefall.Graphics
         /// (m). Any thread: a store is never changed.
         /// </summary>
         public static Result Build(Assets.TerrainPages heights, float seaLevel01, float sampleSpacing, float seaLevel, float maxHeight)
+            => Build(heights, seaLevel01, sampleSpacing, seaLevel, maxHeight, null, default);
+
+        /// <summary>
+        /// As above, with the rivers that meet the sea (<see cref="River"/>); <paramref name="origin"/> is the terrain's
+        /// corner in the world (xz), for where they lie on the mask.
+        /// </summary>
+        public static Result Build(Assets.TerrainPages heights, float seaLevel01, float sampleSpacing, float seaLevel, float maxHeight,
+                                   River[]? rivers, System.Numerics.Vector2 origin)
         {
             long start = System.Diagnostics.Stopwatch.GetTimestamp();
             int res = heights.Resolution;
@@ -77,6 +100,74 @@ namespace Freefall.Graphics
             var cells = new byte[count];
             using var queue = new NativeGrid<int>(count);
             int head = 0, tail = 0;
+
+            // The rivers that meet the sea: their courses closed, from a cell and a half up from the mouth's line (the
+            // ocean cuts itself at the line per pixel, and the mask's round edge must lie past it) and as far to either
+            // side of the water (two cells touching at a corner must not let the flood round it)
+            using var closed = new NativeGrid<bool>(rivers is { Length: > 0 } ? count : 0);
+            float cell = Math.Max(sampleSpacing * step, 0.01f);
+            if (rivers is { Length: > 0 })
+            {
+                float margin = 1.5f * cell, open = 1.5f * cell;
+                foreach (var river in rivers)
+                {
+                    // Never at the mouth itself or seaward of it: the course is closed as a band round each of its
+                    // segments, and a band's round end reaches as far past the mouth's line as the river is wide (the
+                    // Great River's: a dry patch 100 m out into the sea, the first time this ran)
+                    float near = 3f * (river.HalfWidth + margin);
+                    float along = 0f;
+                    for (int k = 0; k + 1 < river.Course.Length; k++)
+                    {
+                        var a = river.Course[k];
+                        var b = river.Course[k + 1];
+                        var ab = b - a;
+                        float length = ab.Length();
+                        if (length < 1e-4f) continue;
+                        float around = MathF.Max(river.HalfWidths[k], river.HalfWidths[k + 1]) + margin;
+                        int x0 = Math.Max(0, (int)MathF.Floor((MathF.Min(a.X, b.X) - around - origin.X) / cell));
+                        int x1 = Math.Min(size - 1, (int)MathF.Ceiling((MathF.Max(a.X, b.X) + around - origin.X) / cell));
+                        int z0 = Math.Max(0, (int)MathF.Floor((MathF.Min(a.Y, b.Y) - around - origin.Y) / cell));
+                        int z1 = Math.Min(size - 1, (int)MathF.Ceiling((MathF.Max(a.Y, b.Y) + around - origin.Y) / cell));
+                        for (int z = z0; z <= z1; z++)
+                        for (int x = x0; x <= x1; x++)
+                        {
+                            var p = new System.Numerics.Vector2(origin.X + x * cell, origin.Y + z * cell);
+                            float t = Math.Clamp(System.Numerics.Vector2.Dot(p - a, ab) / (length * length), 0f, 1f);
+                            if (along + t * length < open) continue;
+                            if (System.Numerics.Vector2.DistanceSquared(p, a + ab * t) > around * around) continue;
+                            var q = p - river.Centre;
+                            if (System.Numerics.Vector2.Dot(q, river.Seaward) > -open && q.LengthSquared() < near * near) continue;
+                            below[z * size + x] = false;
+                            closed[z * size + x] = true;
+                        }
+                        along += length;
+                    }
+                }
+                // Their mouths are sea: from the closed course's end to a cell past the line, as wide as the river
+                foreach (var river in rivers)
+                {
+                    var across = new System.Numerics.Vector2(-river.Seaward.Y, river.Seaward.X);
+                    float wide = MathF.Max(river.HalfWidth, 0.75f * cell);
+                    float around = wide + open + cell;
+                    int x0 = Math.Max(0, (int)MathF.Floor((river.Centre.X - around - origin.X) / cell));
+                    int x1 = Math.Min(size - 1, (int)MathF.Ceiling((river.Centre.X + around - origin.X) / cell));
+                    int z0 = Math.Max(0, (int)MathF.Floor((river.Centre.Y - around - origin.Y) / cell));
+                    int z1 = Math.Min(size - 1, (int)MathF.Ceiling((river.Centre.Y + around - origin.Y) / cell));
+                    for (int z = z0; z <= z1; z++)
+                    for (int x = x0; x <= x1; x++)
+                    {
+                        var q = new System.Numerics.Vector2(origin.X + x * cell, origin.Y + z * cell) - river.Centre;
+                        float d = System.Numerics.Vector2.Dot(q, river.Seaward);
+                        if (d < -open || d > cell || MathF.Abs(System.Numerics.Vector2.Dot(q, across)) > wide) continue;
+                        int i = z * size + x;
+                        if (closed[i]) continue;        // another river's course
+                        below[i] = true;
+                        if (cells[i] != 0) continue;
+                        cells[i] = 255;
+                        queue[tail++] = i;
+                    }
+                }
+            }
 
             // The open sea comes in from beyond the terrain: every border cell below sea level is sea
             void Seed(int i)
@@ -132,6 +223,7 @@ namespace Freefall.Graphics
                     if ((dx | dz) == 0 || nx < 0 || nz < 0 || nx >= size || nz >= size) continue;
                     int n = nz * size + nx;
                     if (cells[n] != 0 || below[n] || heights.Sample01(nx * step, nz * step) > reachTop01) continue;
+                    if (closed.Length > 0 && closed[n]) continue;   // not up a river that meets the sea
                     cells[n] = 255;
                     distance[n] = (byte)(d + 1);
                     queue[tail++] = n;

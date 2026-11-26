@@ -487,7 +487,10 @@ namespace Freefall.Components
             public uint SurfPagesAcross; // level 0 pages a side
             public float SurfSamples;    // height samples a side (level 0 texel i lies on sample i)
             public uint NearestDepthSRV; // WaterReflections: the nearest 1 / view depth, half size and down (0 = no screen-space reflections). Was padding
-            public uint SceneColourSRV;  // WaterReflections: the composite snapshot averaged, half size and down. Was padding
+            public uint SceneColourSRV;
+            public uint MouthsSRV;       // Graphics.RiverMouths: where rivers meet the sea (river_mouths.hlsli); 0 = none
+            public uint MouthCount;
+            public uint _mouthPad0, _mouthPad1;  // WaterReflections: the composite snapshot averaged, half size and down. Was padding
         }
 
         protected override void Awake()
@@ -525,7 +528,12 @@ namespace Freefall.Components
 
             MessageDispatcher.AddListener(EngineMsg.TerrainHeightsChanged, OnTerrainHeightsChanged);
             Transform?.OnChanged += OnTransformChanged;
+            RiverMouths.Changed += OnRiverMouthsChanged;
+            RiverMouths.SeaLevel = Transform?.WorldPosition.Y ?? 0f;
         }
+
+        // A river that meets the sea came, went or moved: the mask is closed over its course and open at its mouth
+        private void OnRiverMouthsChanged() => RequestSeaMask();
 
         private void OnTerrainHeightsChanged(Message msg)
         {
@@ -536,6 +544,7 @@ namespace Freefall.Components
         // The sea level is the entity's height
         private void OnTransformChanged()
         {
+            RiverMouths.SeaLevel = Transform.WorldPosition.Y;   // the rivers that meet the sea end at its level
             if (Transform.WorldPosition.Y != _seaMaskLevel)
                 RequestSeaMask();
         }
@@ -610,11 +619,22 @@ namespace Freefall.Components
 
             int request = Interlocked.Increment(ref _seaMaskRequest);
             var warp = BeginShoreWarp();
+            // The rivers that meet the sea, as they are now (their arrays are replaced, never written)
+            var mouths = Engine.Settings.DisableRiverMouths ? Array.Empty<RiverMouth>() : RiverMouths.All;
+            var rivers = new SeaMask.River[mouths.Length];
+            for (int i = 0; i < mouths.Length; i++)
+                rivers[i] = new SeaMask.River
+                {
+                    Centre = mouths[i].Centre, Seaward = mouths[i].Seaward, HalfWidth = mouths[i].HalfWidth,
+                    Course = mouths[i].Course, HalfWidths = mouths[i].HalfWidths,
+                };
+            var terrainOrigin = _terrain.Transform?.WorldPosition ?? Vector3.Zero;
+            var origin = new Vector2(terrainOrigin.X, terrainOrigin.Z);
             Task.Run(() =>
             {
                 try
                 {
-                    var mask = SeaMask.Build(heights, seaLevel01, spacing, seaLevel, terrain.MaxHeight);
+                    var mask = SeaMask.Build(heights, seaLevel01, spacing, seaLevel, terrain.MaxHeight, rivers, origin);
                     if (Volatile.Read(ref _seaMaskRequest) != request) return;
                     mask.Reach = OceanQuadtree.BuildReach(mask);
                     Volatile.Write(ref _builtSeaMask, mask);
@@ -754,6 +774,8 @@ namespace Freefall.Components
         {
             MessageDispatcher.RemoveListener(EngineMsg.TerrainHeightsChanged, OnTerrainHeightsChanged);
             Transform?.OnChanged -= OnTransformChanged;
+            RiverMouths.Changed -= OnRiverMouthsChanged;
+            RiverMouths.SeaLevel = float.NaN;
             Interlocked.Increment(ref _seaMaskRequest);   // a build still running is dropped
             Interlocked.Increment(ref _warpRequest);
             _seaMask.Dispose();
@@ -1214,6 +1236,8 @@ namespace Freefall.Components
                 RipplesSpan = WaterRipples.Span,
                 HullsSRV = WaterHulls.Srv,
                 HullCount = WaterHulls.Count,
+                MouthsSRV = Engine.Settings.DisableRiverMouths ? 0u : RiverMouths.Srv,
+                MouthCount = Engine.Settings.DisableRiverMouths ? 0u : RiverMouths.Count,
                 WakeSRV = WakeWaves.Srv,
                 WakeSpan = WakeWaves.Span,
                 WakeOrigin = WakeWaves.Origin,
