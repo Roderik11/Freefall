@@ -23,6 +23,12 @@ namespace Freefall.Components
         void Place(Prefab prefab, Vector3 position, Quaternion rotation, Vector3 scale, float ring, Freefall.World.SpawnFar far)
             => Place(prefab, position, rotation, scale);
 
+        /// <summary>One prefab placed that draws with other materials than its own (SpawnPrefab Materials; null = its
+        /// own). A sink that knows nothing of swaps takes the placement with the prefab's materials.</summary>
+        void Place(Prefab prefab, Vector3 position, Quaternion rotation, Vector3 scale, float ring, Freefall.World.SpawnFar far,
+                   Freefall.World.MaterialSwap? swap)
+            => Place(prefab, position, rotation, scale, ring, far);
+
         /// <summary>The run is done.</summary>
         void PlacementsEnd();
     }

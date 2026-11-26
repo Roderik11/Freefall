@@ -891,10 +891,27 @@ namespace Freefall.PCG
             public float Weight = 1;
         }
 
+        /// <summary>A material of the placed prefabs and the one drawn in its place.</summary>
+        [Serializable]
+        public class MaterialElement
+        {
+            public Material From;
+            public Material To;
+        }
+
         [Input]
         public SamplePointSet Input;
 
         public List<PrefabElement> Entities = new List<PrefabElement>();
+
+        /// <summary>
+        /// Materials these placements draw with in place of their prefabs' own: a kit's pieces in another stone, or
+        /// without their turf, from the same prefabs (a look is a material, not a copy of every piece). With the
+        /// generator's world cells the records, their instances and their far form draw with them
+        /// (<see cref="Freefall.World.MaterialSwap"/>); without, each instance's renderers get them.
+        /// </summary>
+        [Description("Materials these placements draw with in place of their prefabs' own: From is a material the prefabs use, To the one drawn instead. A kit's pieces in another stone or without their turf, from the same prefabs.")]
+        public List<MaterialElement> Materials = new List<MaterialElement>();
 
         /// <summary>With the generator's world cells (PCGComponent.Cells): metres from the camera where these placements'
         /// instances give way to their far form; 0 = the generator's Ring.</summary>
@@ -953,6 +970,15 @@ namespace Freefall.PCG
             var rng = CreateRandom();
             var parent = SpawnParent ?? new Entity("PCG_Spawned");
 
+            Freefall.World.MaterialSwap swap = null;
+            if (Materials != null && Materials.Count > 0)
+            {
+                var pairs = new List<(Material, Material)>();
+                foreach (var pair in Materials)
+                    if (pair != null) pairs.Add((pair.From, pair.To));
+                swap = Freefall.World.MaterialSwap.Of(pairs);
+            }
+
             // KeepInside: each piece's footprint radius, measured once
             float[] footprint = null;
             IList<Vector3> outline = null;
@@ -995,7 +1021,9 @@ namespace Freefall.PCG
 
                 if (Sink != null)
                 {
-                    if (Ring > 0f || Far != Freefall.World.SpawnFar.Generator)
+                    if (swap != null)
+                        Sink.Place(prefab, points.position[i], points.rotation[i], points.extents[i], Ring, Far, swap);
+                    else if (Ring > 0f || Far != Freefall.World.SpawnFar.Generator)
                         Sink.Place(prefab, points.position[i], points.rotation[i], points.extents[i], Ring, Far);
                     else
                         Sink.Place(prefab, points.position[i], points.rotation[i], points.extents[i]);
@@ -1009,6 +1037,7 @@ namespace Freefall.PCG
                 instance.Transform.Position = points.position[i];
                 instance.Transform.Rotation = points.rotation[i];
                 instance.Transform.Scale = points.extents[i];
+                swap?.ApplyTo(instance);
             }
 
             Debug.Log($"[SpawnPrefab] {(Sink != null ? "Placed" : "Spawned")} {points.Count - left} instances under '{parent.Name}'" +

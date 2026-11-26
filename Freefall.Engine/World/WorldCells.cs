@@ -672,6 +672,8 @@ namespace Freefall.World
             public void PlacementsBegin(Entity container) => Begin(_owner, container, _far(), _ring());
             public void Place(Prefab prefab, Vector3 position, Quaternion rotation, Vector3 scale) => WorldCells.Place(_owner, prefab, position, rotation, scale);
             public void Place(Prefab prefab, Vector3 position, Quaternion rotation, Vector3 scale, float ring, SpawnFar far) => WorldCells.Place(_owner, prefab, position, rotation, scale, ring, far);
+            public void Place(Prefab prefab, Vector3 position, Quaternion rotation, Vector3 scale, float ring, SpawnFar far, MaterialSwap? swap)
+                => WorldCells.Place(_owner, prefab, position, rotation, scale, ring, far, swap);
             public void PlacementsEnd() => End(_owner);
         }
 

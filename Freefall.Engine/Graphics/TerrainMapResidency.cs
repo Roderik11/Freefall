@@ -35,6 +35,9 @@ namespace Freefall.Graphics
 
         private readonly IPagedMap _pool;
         private readonly HashSet<(int level, int px, int py)> _dirty = new();
+
+        /// <summary>Dirty pages of the level 0 window baked whole in the frame they turned dirty, at most (Update).</summary>
+        private const int DirtyAtOnce = 4;
         private readonly List<PageBake> _bakes = new();
         private readonly List<(float key, int level, int px, int py)> _candidates = new();
         private object? _poolTexture;
@@ -176,14 +179,22 @@ namespace Freefall.Graphics
                 foreach (var (l, px, py) in _dirty)
                     _candidates.Add((Distance(camera, px, py, PageTexels << l) - l * 1e7f, l, px, py));
                 _candidates.Sort((a, b) => a.key.CompareTo(b.key));
+                // At once, but no more than DirtyAtOnce of them a frame, the nearest first: a stamp being dragged
+                // dirties a page or four. A change all over the map dirtied every page of the window in one frame
+                // (a builder laying two more stamps on each of TestWorld's 55 lakes and along its 32 rivers in one
+                // call): one lake's band alone was a 90 ms frame, and all of them in one command list ran past
+                // Windows' 2 s timeout, the device was removed and the editor went down (2026-11-26). The rest go in
+                // hand like the pages beyond the window and show within a few frames
+                int atOnce = 0;
                 foreach (var (key, l, px, py) in _candidates)
                 {
                     int slot = slots.SlotOf(l, px, py);
                     if (slot < 0) continue;
-                    if (l == 0 && key <= near)
+                    if (l == 0 && key <= near && atOnce < DirtyAtOnce)
                     {
                         _bakes.Add(new PageBake(0, px, py, slot, 0, slotTexels, true));
                         rows -= slotTexels;
+                        atOnce++;
                     }
                     else _inHand.Add(new InHand(l, px, py, slot, 0));
                 }
