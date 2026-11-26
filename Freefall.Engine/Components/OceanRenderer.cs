@@ -168,6 +168,12 @@ namespace Freefall.Components
          Higher values delay visible looping")]
         public float RepeatTime = 200.0f;
 
+        [Description(@"Draws the sea in two passes: its surface into a small G-buffer of its own, then a compute pass that
+         shades every pixel of it once (ocean_sea.hlsli, ocean_shade_cs.hlsl). In one pass the shading runs for every
+         small tessellated triangle, the 2 x 2 pixel quads along its edges twice. The same look either way, 1.1-1.4 ms
+         cheaper deferred (the default since 2026-11-27); off draws the sea in one pass, as before")]
+        public bool Deferred = true;
+
         // Whitecaps: foam where a crest of the whitecap band (WhitecapBand) is squeezed (the Jacobian J of the displacement);
         // the finer bands' crests give it its structure (ocean.fx). With a wind sea, since 2026-11-23, as much of the sea as
         // the wind whitens (Whitecaps, Monahan's measured cover), the crests that whiten picked by how squeezed they are
@@ -1277,7 +1283,7 @@ namespace Freefall.Components
             // The surface: its quadtree walked and its leaves drawn at the head of the forward pass, before the forward
             // batches (the lips, water bodies, glass), as it is not a batch of its own any more
             if (Camera.Main is { } camera)
-                _quadtree.Queue(_material, data, Transform.WorldPosition, Transform.WorldScale, camera, _terrain);
+                _quadtree.Queue(_material, data, Transform.WorldPosition, Transform.WorldScale, camera, _terrain, Deferred);
             // The lips over it, with the same OceanData (its VS places the grid round the camera; the transform only
             // keeps the batch from being culled: the grid's bounds times the ocean's scale)
             if (lips)

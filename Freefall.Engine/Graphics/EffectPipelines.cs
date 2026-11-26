@@ -146,8 +146,8 @@ namespace Freefall.Graphics
                 if (_wireframes != null)
                     foreach (var pso in _wireframes) Dispose(pso);
 
-                // Only the native object: PipelineState.Dispose() also releases its root signature, the device's
-                // shared GlobalRootSignature (disposing it crashes the next draw)
+                // Only the native object (PipelineState.Dispose() released the device's shared GlobalRootSignature too
+                // until 2026-11-27, which crashed the next draw; it no longer does)
                 void Dispose(PipelineState? pso)
                 {
                     if (pso?.Native == null) return;

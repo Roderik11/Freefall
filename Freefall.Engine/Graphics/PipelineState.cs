@@ -146,10 +146,15 @@ namespace Freefall.Graphics
             return device.NativeDevice.CreateRootSignature(description, RootSignatureVersion.Version10);
         }
 
+        /// <summary>
+        /// Releases the pipeline only. The root signature is the caller's (every pipeline here is made on the device's
+        /// shared <see cref="GraphicsDevice.GlobalRootSignature"/>): releasing it too took the renderer's root signature
+        /// away, and the next pass that bound it crashed the editor inside the CLR (2026-11-27, the deferred sea's
+        /// surface pipeline made again after a hot reload of ocean.fx; Atmosphere.Render was the next to bind it).
+        /// </summary>
         public void Dispose()
         {
             _pipelineState?.Dispose();
-            _rootSignature?.Dispose();
         }
     }
 }

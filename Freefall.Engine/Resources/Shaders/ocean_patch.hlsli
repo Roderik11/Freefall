@@ -77,17 +77,29 @@ float WorldEdgeFactor(float3 p0, float3 p1, float pixelsPerEdge, float maxFactor
 // waves the warp had shortened: a vertex here and there caught a sharp crest and stood up from it, saw teeth and spikes
 // along the crests off TestWorld's coasts, gone with the surface tessellated four times finer
 #define SURF_TESS_MOST 4.0
-float SurfTessScale(OceanData ocean, float2 xz)
+// Edges a squeezed wave wants at least (its shortest waves, after the squeeze), before the surf makes the surface finer.
+// Only where the surface's own edge is longer than that: by the squeeze alone (until 2026-11-26) the swell's slight
+// shortening over TestWorld's flat 40 m floor (1.3) made the whole sea finer, near the eye too where its triangles were
+// far smaller than those 60 m waves: 0.7 ms of a 4 ms sea under a ship (ocean_system/overview.md §3f-3)
+#define SURF_TESS_EDGES_PER_WAVE 8.0
+// edge: the surface's own edge length here (m), as the distance alone would make it
+float SurfTessScale(OceanData ocean, float2 xz, float edge)
 {
     if (ocean.ShoreWarpSRV == 0) return 1.0;
     float2 uv = (xz - float2(ocean.TerrainOriginX, ocean.TerrainOriginZ)) / float2(ocean.TerrainSizeX, ocean.TerrainSizeZ);
     if (any(uv < 0.0) || any(uv > 1.0)) return 1.0;
+    StructuredBuffer<float> tileScales = ResourceDescriptorHeap[ocean.TileScalesSRV];
     float s = 1.0;
     [unroll] for (uint slice = 0; slice < 2; slice++)
     {
         uint band = slice == 0 ? (ocean.WarpSlots & 0xFFu) : ((ocean.WarpSlots >> 8) & 0xFFu);
         if (band == 0) continue;
-        s = max(s, WarpStretch(SampleBandWarp(ocean, slice, xz, uv)));
+        band -= 1;
+        // The band's shortest waves: where the next finer band takes over, a quarter of its tile (C# SpectrumParameters'
+        // LowCutoff); a carried band is never the finest
+        float shortest = band + 1 < ocean.NumBands ? 0.25 / tileScales[band + 1] : 4.0 / tileScales[band] / 512.0;
+        float stretch = WarpStretch(SampleBandWarp(ocean, slice, xz, uv));
+        s = max(s, min(stretch, edge * stretch * SURF_TESS_EDGES_PER_WAVE / shortest));
     }
     return min(s, SURF_TESS_MOST);
 }
@@ -105,7 +117,9 @@ float OceanEdgeFactor(float3 p0, float3 p1, OceanData ocean)
     float3 mid = 0.5 * (p0 + p1);
     if (fine > 0.0 && fine <= 2000.0)
         pixels *= max(1.0, distance(mid, ViewInverse[3].xyz) / fine);
-    pixels /= SurfTessScale(ocean, mid.xz);
+    // The edge those pixels make here in the world (WorldEdgeFactor's own measure)
+    float edge = pixels * max(distance(mid, ViewInverse[3].xyz), 0.5) / (abs(Projection[1][1]) * 512.0);
+    pixels /= SurfTessScale(ocean, mid.xz, edge);
     return WorldEdgeFactor(p0, p1, pixels, TessMaxFactor);
 }
 

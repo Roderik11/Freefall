@@ -1,10 +1,14 @@
 using System;
+using System.IO;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Freefall.Base;
 using Freefall.Components;
 using Vortice.Direct3D;
 using Vortice.Direct3D12;
+using Vortice.DXGI;
+using Vortice.Mathematics;
 
 namespace Freefall.Graphics
 {
@@ -99,6 +103,32 @@ namespace Freefall.Graphics
         private Vector3 _frozenCamera;
         private bool _wasFrozen;
 
+        // The deferred sea (OceanRenderer.Deferred, ocean_sea.hlsli): the surface pass's own pipeline (the forward pass's
+        // vertex, hull and domain shaders with ocean.fx PS_Surface, into the sea's G-buffer) and the shading pass
+        // (ocean_shade_cs.hlsl). The G-buffer's formats, ocean_sea.hlsli SeaGBuffer T0..T6
+        private static readonly Format[] SeaTargetFormats =
+        {
+            Format.R32G32B32A32_Float, Format.R16G16B16A16_Float, Format.R16G16B16A16_Float, Format.R16G16B16A16_Float,
+            Format.R16G16B16A16_Float, Format.R16G16B16A16_Float, Format.R8G8B8A8_UNorm,
+        };
+        private bool _deferred;
+        private PipelineState? _surfacePipeline;
+        private EffectPass? _surfaceFrom;           // the forward pass it was made with: a hot reload of the effect replaces it
+        private bool _surfaceFailed;
+        private ComputeShader? _shadeShader;
+        private int _kShade;
+        private bool _shadeFailed;
+        private readonly ConditionalWeakTable<DeferredRenderer, SeaTargets> _targets = new();
+
+        // The sea's G-buffer of one renderer (its composite's size)
+        private sealed class SeaTargets
+        {
+            public RenderTexture2D[] Textures = Array.Empty<RenderTexture2D>();
+            public CpuDescriptorHandle[] Rtvs = Array.Empty<CpuDescriptorHandle>();
+            public int Width, Height;
+            public ResourceStates State = ResourceStates.Common;
+        }
+
         /// <summary>Leaves drawn in a frame read back (a few frames old); <see cref="LeafCells"/>² × 2 patches each.</summary>
         public uint Leaves { get; private set; }
 
@@ -112,10 +142,11 @@ namespace Freefall.Graphics
         /// draw's OceanData. Main thread.
         /// </summary>
         public unsafe void Queue(Material material, in OceanRenderer.OceanData data, Vector3 oceanPosition, Vector3 oceanScale,
-                                 Camera camera, TerrainRenderer? terrain)
+                                 Camera camera, TerrainRenderer? terrain, bool deferred = false)
         {
             if (_disposed) return;
             EnsureResources();
+            _deferred = deferred;
 
             if (_slotTick != Engine.TickCount) { _slotTick = Engine.TickCount; _viewInTick = 0; }
             else _viewInTick = Math.Min(_viewInTick + 1, ViewsPerFrame - 1);
@@ -214,8 +245,164 @@ namespace Freefall.Graphics
                 Math.Clamp(Engine.Settings.OceanPixelsPerEdge, 4f, 64f)), 18);                  // OceanPixelsPerEdge
             cmd.SetGraphicsRoot32BitConstant(0, BitConverter.SingleToUInt32Bits(
                 Math.Clamp(Engine.Settings.OceanFineDistance, 0f, 2000f)), 19);                 // OceanFineDistance
-            cmd.ExecuteIndirect(device.DrawInstancedSignature, 1, _args.Native, 0, null, 0);
+            if (!(_deferred && renderer != null && DrawDeferred(cmd, device, material, renderer)))
+                cmd.ExecuteIndirect(device.DrawInstancedSignature, 1, _args.Native, 0, null, 0);
             PixMarker.End(cmd);
+        }
+
+        // The deferred sea: the surface into the sea's G-buffer (the forward draw's leaves and push constants, the surface
+        // pipeline), then one compute pass shading every pixel of it into the composite, then the forward pass's targets
+        // bound again. False when a piece is not ready yet (the forward draw then draws this frame)
+        private bool DrawDeferred(ID3D12GraphicsCommandList cmd, GraphicsDevice device, Material material, DeferredRenderer renderer)
+        {
+            if (!EnsureSurfacePipeline(material, device)) return false;
+            var composite = renderer.Composite;
+            var targets = EnsureTargets(renderer, (int)composite.Native.Description.Width, (int)composite.Native.Description.Height);
+            if (_shadeFailed) return false;
+            if (_shadeShader == null)
+            {
+                try
+                {
+                    _shadeShader = new ComputeShader("ocean_shade_cs.hlsl");
+                    _kShade = _shadeShader.FindKernel("CSShadeSea");
+                }
+                catch (Exception e)
+                {
+                    // Never out of the render loop: the sea draws in one pass instead (once logged)
+                    _shadeFailed = true;
+                    _shadeShader?.Dispose();
+                    _shadeShader = null;
+                    Debug.LogAlways($"[Ocean] The deferred sea's shading pass could not be made ({e.Message}): the sea draws in one pass");
+                    return false;
+                }
+            }
+
+            // The surface: the same leaves, the same depth test and depth writes as the forward draw (later passes see the
+            // sea's depth as before); T0 cleared to 0, which says "no sea" to the shading pass
+            PixMarker.Begin(cmd, "Ocean surface");
+            TransitionTargets(cmd, targets, ResourceStates.RenderTarget);
+            cmd.OMSetRenderTargets(targets.Rtvs, renderer.Depth.DsvHandle);
+            cmd.ClearRenderTargetView(targets.Rtvs[0], new Color4(0f, 0f, 0f, 0f));
+            cmd.SetPipelineState(_surfacePipeline!.Native);
+            cmd.ExecuteIndirect(device.DrawInstancedSignature, 1, _args!.Native, 0, null, 0);
+            PixMarker.End(cmd);
+
+            // The shading: a thread a pixel, the composite written through its UAV. The sea material's constant buffers as
+            // Material.Apply committed them for the surface draw just now: the scene's (root slot 1, b0) and the sun's
+            // light and cascades (slot 2, b1: water_common.fx, read by the shadow look-up)
+            PixMarker.Begin(cmd, "Ocean shade");
+            TransitionTargets(cmd, targets, ResourceStates.NonPixelShaderResource);
+            cmd.ResourceBarrierTransition(composite.Native, ResourceStates.RenderTarget, ResourceStates.UnorderedAccess);
+            cmd.SetComputeRootSignature(device.GlobalRootSignature);
+            foreach (var cb in material.ConstantBuffers)
+                if (cb.Slot >= 0)
+                    cmd.SetComputeRootConstantBufferView((uint)cb.Slot, cb.GpuAddress);
+            var shade = _shadeShader;
+            shade.SetPushConstant(_kShade, "ShadowMap", renderer.ShadowMapIndex);
+            shade.SetPushConstant(_kShade, "OceanData", _oceanData!.SrvIndex);
+            shade.SetPushConstant(_kShade, "OceanSlot", (uint)_slot);
+            for (int i = 0; i < targets.Textures.Length; i++)
+                shade.SetPushConstant(_kShade, "Sea" + i, targets.Textures[i].BindlessIndex);
+            shade.SetPushConstant(_kShade, "CompositeUAV", composite.UavIndex);
+            shade.SetPushConstant(_kShade, "Width", (uint)targets.Width);
+            shade.SetPushConstant(_kShade, "Height", (uint)targets.Height);
+            shade.Dispatch(_kShade, cmd, (uint)(targets.Width + 7) / 8, (uint)(targets.Height + 7) / 8);
+            cmd.ResourceBarrier(new ResourceBarrier(new ResourceUnorderedAccessViewBarrier(composite.Native)));
+            cmd.ResourceBarrierTransition(composite.Native, ResourceStates.UnorderedAccess, ResourceStates.RenderTarget);
+            PixMarker.End(cmd);
+
+            // The forward pass's targets again (DeferredRenderer.RenderForward binds these before its draws)
+            cmd.OMSetRenderTargets(new[] { composite.RtvHandle, renderer.EntityIdBuffer.RtvHandle }, renderer.Depth.DsvHandle);
+            return true;
+        }
+
+        private static void TransitionTargets(ID3D12GraphicsCommandList cmd, SeaTargets targets, ResourceStates to)
+        {
+            if (targets.State == to) return;
+            foreach (var texture in targets.Textures)
+                cmd.ResourceBarrierTransition(texture.Native, targets.State, to);
+            targets.State = to;
+        }
+
+        // The sea's G-buffer for a renderer, made again when its composite's size changes
+        private SeaTargets EnsureTargets(DeferredRenderer renderer, int width, int height)
+        {
+            var targets = _targets.GetOrCreateValue(renderer);
+            if (targets.Width == width && targets.Height == height && targets.Textures.Length == SeaTargetFormats.Length)
+                return targets;
+            foreach (var old in targets.Textures) Engine.Device.DeferDispose(old);
+            targets.Textures = new RenderTexture2D[SeaTargetFormats.Length];
+            targets.Rtvs = new CpuDescriptorHandle[SeaTargetFormats.Length];
+            for (int i = 0; i < SeaTargetFormats.Length; i++)
+            {
+                targets.Textures[i] = new RenderTexture2D(Engine.Device, width, height, SeaTargetFormats[i]);
+                targets.Rtvs[i] = targets.Textures[i].RtvHandle;
+            }
+            targets.Width = width;
+            targets.Height = height;
+            targets.State = ResourceStates.Common;
+            return targets;
+        }
+
+        // The surface pass's pipeline: the forward pass's vertex, hull and domain shaders with PS_Surface compiled from the
+        // same file, its own render target formats (the material system knows only its fixed sets). Made again after a hot
+        // reload of the effect, whose new forward pass it notices. False until it can be made
+        private bool EnsureSurfacePipeline(Material material, GraphicsDevice device)
+        {
+            var effect = material.Effect;
+            EffectPass? forward = null;
+            foreach (var technique in effect.Techniques)
+            {
+                foreach (var pass in technique.Passes)
+                    if (pass.Name == "Forward") { forward = pass; break; }
+                if (forward != null) break;
+            }
+            if (forward?.VertexShader == null || forward.HullShader == null || forward.DomainShader == null) return false;
+            if (_surfacePipeline != null && ReferenceEquals(forward, _surfaceFrom)) return true;
+            if (_surfaceFailed && ReferenceEquals(forward, _surfaceFrom)) return false;
+            _surfaceFrom = forward;
+
+            string? path = effect.SourcePath;
+            if (path == null) { _surfaceFailed = true; return false; }
+            try
+            {
+                using var pixel = new Shader(Freefall.Assets.EngineFiles.ReadAllText(path), "PS_Surface", "ps_6_6",
+                                             Path.GetDirectoryName(path));
+                var description = new GraphicsPipelineStateDescription
+                {
+                    RootSignature = device.GlobalRootSignature,
+                    VertexShader = forward.VertexShader.Bytecode,
+                    HullShader = forward.HullShader.Bytecode,
+                    DomainShader = forward.DomainShader.Bytecode,
+                    PixelShader = pixel.Bytecode,
+                    InputLayout = default,
+                    RasterizerState = new RasterizerDescription(CullMode.None, FillMode.Solid),
+                    BlendState = BlendDescription.Opaque,
+                    DepthStencilState = new DepthStencilDescription
+                    {
+                        DepthEnable = true,
+                        DepthWriteMask = DepthWriteMask.All,
+                        DepthFunc = ComparisonFunction.GreaterEqual,   // reverse depth, as the forward pass's
+                        StencilEnable = false,
+                    },
+                    PrimitiveTopologyType = PrimitiveTopologyType.Patch,
+                    RenderTargetFormats = SeaTargetFormats,
+                    DepthStencilFormat = Format.D32_Float,
+                    SampleDescription = new SampleDescription(1, 0),
+                    SampleMask = uint.MaxValue,
+                };
+                var pipeline = new PipelineState(device, device.GlobalRootSignature, description, "Ocean surface");
+                device.DeferDispose(_surfacePipeline);
+                _surfacePipeline = pipeline;
+                _surfaceFailed = false;
+                return true;
+            }
+            catch (Exception e)
+            {
+                _surfaceFailed = true;
+                Debug.LogAlways($"[Ocean] The deferred sea's surface pass could not be made ({e.Message}): the sea draws in one pass");
+                return false;
+            }
         }
 
         /// <summary>
@@ -318,6 +505,10 @@ namespace Freefall.Graphics
             device.DeferDispose(_args);
             device.DeferDispose(_reach);
             foreach (var r in _readback) device.DeferDispose(r);
+            device.DeferDispose(_surfacePipeline);
+            device.DeferDispose(_shadeShader);
+            foreach (var pair in _targets)
+                foreach (var texture in pair.Value.Textures) device.DeferDispose(texture);
         }
     }
 }
