@@ -87,7 +87,8 @@ struct OceanData
     uint SceneColourSRV;        // Graphics.WaterReflections: the composite snapshot averaged, half size and down. Was padding
     uint MouthsSRV;             // Graphics.RiverMouths: where rivers meet the sea (river_mouths.hlsli); 0 = none
     uint MouthCount;
-    uint2 _mouthPad;
+    uint MouthGateSRV;          // Graphics.RiverMouths.GateSrv: where any mouth reaches (RiverMouthNear); 0 = search everywhere. Was padding: an older build writes 0
+    uint _mouthPad;
 };
 
 // The surf's pages (C# SurfPages, ShoreWarp.BakePage): 256 texels a side in slots of 264 (a border of 4)
@@ -182,7 +183,7 @@ bool OutsideSea(OceanData ocean, float2 xz)
 {
     // Up a river from where it meets the sea the water is the river's own surface (river_mouths.hlsli): cut at its
     // mouth's line, which the mask's cells (metres across) only come near
-    if (RiverMouthCut(ocean.MouthsSRV, ocean.MouthCount, xz)) return true;
+    if (RiverMouthCut(ocean.MouthsSRV, ocean.MouthCount, ocean.MouthGateSRV, xz)) return true;
     if (ocean.SeaMaskSRV == 0) return false;
     float2 uv = (xz - float2(ocean.TerrainOriginX, ocean.TerrainOriginZ)) / float2(ocean.TerrainSizeX, ocean.TerrainSizeZ);
     if (any(uv < 0.0) || any(uv > 1.0)) return false;
@@ -640,7 +641,7 @@ float3 OceanSurfaceDisplacement(OceanData ocean, float2 worldXZ, float camDist, 
     // Where a river meets the sea the sea lies down: flat at the mouth's line, where the river's level surface takes
     // over, its waves, surf and swash rising over the mouth's Blend metres (river_mouths.hlsli). For everything that
     // asks where the sea is: what draws it, and the ships and swimmers on it
-    displacement *= 1.0 - RiverMouthWeight(ocean.MouthsSRV, ocean.MouthCount, worldXZ);
+    displacement *= 1.0 - RiverMouthWeight(ocean.MouthsSRV, ocean.MouthCount, ocean.MouthGateSRV, worldXZ);
     return displacement;
 }
 

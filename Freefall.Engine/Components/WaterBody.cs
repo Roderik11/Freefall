@@ -745,6 +745,7 @@ namespace Freefall.Components
             bool moved = _mouth == null || _mouth.Centre != built.Centre || _mouth.Seaward != built.Seaward
                          || _mouth.HalfWidth != built.HalfWidth || !_mouth.Course.AsSpan().SequenceEqual(built.Course)
                          || !_mouth.HalfWidths.AsSpan().SequenceEqual(built.HalfWidths);
+            bool reblended = !moved && _mouth!.Blend != built.Blend;   // SeaBlend: the shaders' gate, not the sea mask
             var mouth = _mouth ??= built;
             (mouth.Centre, mouth.Seaward, mouth.HalfWidth, mouth.Blend) = (built.Centre, built.Seaward, built.HalfWidth, built.Blend);
             if (moved) (mouth.Course, mouth.HalfWidths) = (built.Course, built.HalfWidths);
@@ -757,6 +758,7 @@ namespace Freefall.Components
             mouth.WaterColor = new Vector3(WaterColor.R, WaterColor.G, WaterColor.B);
             mouth.ShallowColor = new Vector3(ShallowColor.R, ShallowColor.G, ShallowColor.B);
             if (moved) RiverMouths.Publish(mouth);
+            else if (reblended) RiverMouths.BlendChanged();
         }
 
         // The lookup of the surface just built, on a worker (the arrays are replaced with each surface, never written). A

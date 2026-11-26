@@ -54,11 +54,30 @@ float RiverMouthWeightOf(RiverMouth m, float2 xz)
     return 1.0 - smoothstep(min(2.0, 0.05 * m.Blend), m.Blend, r);
 }
 
-// The most any mouth makes of a place, and which mouth (srv: RiverMouths.Srv, 0 = none)
-float RiverMouthWeight(uint srv, uint count, float2 xz, out uint nearest)
+// Whether any mouth reaches a place at all (gate: C# RiverMouths.GateSrv, a bit per cell over where the mouths' blends
+// and cuts reach, made when a mouth changes): the sea's pixels and vertices far from every mouth pay this one load, not a
+// search over the mouths (0.15 ms over a screen of sea with TestWorld's 11 mouths, ~0.9 ms with 64). 0 = no gate (an
+// editor on a build before it, or no mouths): search
+bool RiverMouthNear(uint gate, float2 xz)
+{
+    if (gate == 0)
+        return true;
+    StructuredBuffer<uint> bits = ResourceDescriptorHeap[gate];
+    float2 origin = asfloat(uint2(bits[0], bits[1]));
+    float invCell = asfloat(bits[2]);
+    uint2 cells = uint2(bits[3] & 0xFFFF, bits[3] >> 16);
+    float2 c = floor((xz - origin) * invCell);
+    if (any(c < 0.0) || any(c >= float2(cells)))
+        return false;
+    uint i = (uint)c.y * cells.x + (uint)c.x;
+    return ((bits[4 + (i >> 5)] >> (i & 31)) & 1) != 0;
+}
+
+// The most any mouth makes of a place, and which mouth (srv: RiverMouths.Srv, 0 = none; gate: RiverMouthNear)
+float RiverMouthWeight(uint srv, uint count, uint gate, float2 xz, out uint nearest)
 {
     nearest = 0;
-    if (srv == 0 || count == 0 || count > RIVER_MOUTHS_MAX)
+    if (srv == 0 || count == 0 || count > RIVER_MOUTHS_MAX || !RiverMouthNear(gate, xz))
         return 0.0;
     StructuredBuffer<RiverMouth> mouths = ResourceDescriptorHeap[srv];
     float most = 0.0;
@@ -74,16 +93,23 @@ float RiverMouthWeight(uint srv, uint count, float2 xz, out uint nearest)
     return most;
 }
 
-float RiverMouthWeight(uint srv, uint count, float2 xz)
+float RiverMouthWeight(uint srv, uint count, uint gate, float2 xz)
 {
     uint nearest;
-    return RiverMouthWeight(srv, count, xz, nearest);
+    return RiverMouthWeight(srv, count, gate, xz, nearest);
+}
+
+// One mouth of the buffer (srv: RiverMouths.Srv), read where its look is wanted and not held across a shader
+RiverMouth RiverMouthAt(uint srv, uint i)
+{
+    StructuredBuffer<RiverMouth> mouths = ResourceDescriptorHeap[srv];
+    return mouths[i];
 }
 
 // Whether a place of the sea lies up a river from its mouth's line, where the river's own surface is the water
-bool RiverMouthCut(uint srv, uint count, float2 xz)
+bool RiverMouthCut(uint srv, uint count, uint gate, float2 xz)
 {
-    if (srv == 0 || count == 0 || count > RIVER_MOUTHS_MAX)
+    if (srv == 0 || count == 0 || count > RIVER_MOUTHS_MAX || !RiverMouthNear(gate, xz))
         return false;
     StructuredBuffer<RiverMouth> mouths = ResourceDescriptorHeap[srv];
     for (uint i = 0; i < count; i++)

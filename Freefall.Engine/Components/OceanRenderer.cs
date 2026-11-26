@@ -487,10 +487,11 @@ namespace Freefall.Components
             public uint SurfPagesAcross; // level 0 pages a side
             public float SurfSamples;    // height samples a side (level 0 texel i lies on sample i)
             public uint NearestDepthSRV; // WaterReflections: the nearest 1 / view depth, half size and down (0 = no screen-space reflections). Was padding
-            public uint SceneColourSRV;
+            public uint SceneColourSRV;  // WaterReflections: the composite snapshot averaged, half size and down. Was padding
             public uint MouthsSRV;       // Graphics.RiverMouths: where rivers meet the sea (river_mouths.hlsli); 0 = none
             public uint MouthCount;
-            public uint _mouthPad0, _mouthPad1;  // WaterReflections: the composite snapshot averaged, half size and down. Was padding
+            public uint MouthGateSRV;    // RiverMouths.GateSrv: where any mouth reaches; 0 = search everywhere. Was padding
+            public uint _mouthPad;
         }
 
         protected override void Awake()
@@ -1238,6 +1239,7 @@ namespace Freefall.Components
                 HullCount = WaterHulls.Count,
                 MouthsSRV = Engine.Settings.DisableRiverMouths ? 0u : RiverMouths.Srv,
                 MouthCount = Engine.Settings.DisableRiverMouths ? 0u : RiverMouths.Count,
+                MouthGateSRV = Engine.Settings.DisableRiverMouths ? 0u : RiverMouths.GateSrv,
                 WakeSRV = WakeWaves.Srv,
                 WakeSpan = WakeWaves.Span,
                 WakeOrigin = WakeWaves.Origin,

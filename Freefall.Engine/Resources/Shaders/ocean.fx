@@ -106,7 +106,7 @@ DSOutput DS(HullConstantOutput patchConstants,
     // hull's track stays at the grid point: it goes into the displacement itself, and its band is broad and soft
     // Toward a river's mouth they lie down with the sea (river_mouths.hlsli): the river's surface carries none
     displacement.y += WakeAt(ocean, worldPos.xz + displacement.xz).x
-                    * (1.0 - RiverMouthWeight(ocean.MouthsSRV, ocean.MouthCount, worldPos.xz));
+                    * (1.0 - RiverMouthWeight(ocean.MouthsSRV, ocean.MouthCount, ocean.MouthGateSRV, worldPos.xz));
     float3 displaced = worldPos + displacement;
 
     output.UndisplacedXZ = float4(worldPos.xz, shore.waveAtten, shore.shoreDepth);
@@ -168,15 +168,12 @@ PSOutput PS(DSOutput input, bool front : SV_IsFrontFace)
     // Where a river meets the sea (river_mouths.hlsli): how much of the river's water this is, 1 at its mouth's line,
     // where the river's own surface (water.fx) takes over. Everything below that the two shaders differ in goes from
     // the sea's to the river's by it, through the same functions the river draws with (river_ripples.hlsli), so the
-    // line shows no change of water
+    // line shows no change of water.
+    // The mouth's record is read in each branch that wants it (RiverMouthAt), never held from here: loaded once up here
+    // and kept through the shader it made every pixel of sea 1 ms slower over a screen of open sea, far from any river
+    // (2026-11-26, ocean_system/overview.md §3e-2 "Cost")
     uint mouthIdx;
-    float mouth = RiverMouthWeight(ocean.MouthsSRV, ocean.MouthCount, worldXZ, mouthIdx);
-    RiverMouth river = (RiverMouth)0;
-    if (mouth > 0.0)
-    {
-        StructuredBuffer<RiverMouth> mouths = ResourceDescriptorHeap[ocean.MouthsSRV];
-        river = mouths[mouthIdx];
-    }
+    float mouth = RiverMouthWeight(ocean.MouthsSRV, ocean.MouthCount, ocean.MouthGateSRV, worldXZ, mouthIdx);
     float2 gradX = ddx(worldXZ), gradY = ddy(worldXZ);
     // How much sky this pixel of sea sees past the terrain (per pixel, as water.fx: per vertex, corners on land darkened the coast).
     // The terrain only: the sky captures' 16 lookups per pixel cost 0.29 ms where the sea fills the view (the coast),
@@ -212,11 +209,12 @@ PSOutput PS(DSOutput input, bool front : SV_IsFrontFace)
 
     // Toward a river's mouth the river's ripples: the simulation's two finest bands drifting out with its current
     float resolvedTotal = bands.resolvedTotal;
-    RiverFlow riverFlow = RiverFlowAt(river.Seaward, 0.0, river.FlowSpeed, river.Time, true);
     float riverResolved = 0.0;
     [branch]
     if (mouth > 0.0 && ocean.SlopeSRV != 0 && ocean.NumBands > 0)
     {
+        RiverMouth river = RiverMouthAt(ocean.MouthsSRV, mouthIdx);
+        RiverFlow riverFlow = RiverFlowAt(river.Seaward, 0.0, river.FlowSpeed, river.Time, true);
         Texture2DArray<float4> riverSlopes = ResourceDescriptorHeap[ocean.SlopeSRV];
         StructuredBuffer<float> riverTiles = ResourceDescriptorHeap[ocean.TileScalesSRV];
         uint bandB = ocean.NumBands - 1, bandA = max(ocean.NumBands, 2u) - 2u;     // C# WaterBody.RippleBands
@@ -307,7 +305,10 @@ PSOutput PS(DSOutput input, bool front : SV_IsFrontFace)
 
     float3 scatter = ((k1 + k2) * baseColor + k3 * baseColor + 0.02 * bubbleColor) * sunRadiance
                    + baseColor * WaterSkyIrradiance(input.SkyAmbient.rgb * skyVisible) * 0.1;   // light from the sky above, too
-    scatter = lerp(scatter, RiverScatter(river.WaterColor, NdotV, NdotL, sunRadiance, input.SkyAmbient.rgb * skyVisible), mouth);
+    [branch]
+    if (mouth > 0.0)
+        scatter = lerp(scatter, RiverScatter(RiverMouthAt(ocean.MouthsSRV, mouthIdx).WaterColor, NdotV, NdotL, sunRadiance,
+                                             input.SkyAmbient.rgb * skyVisible), mouth);
 
     // ── Reflectance, sky reflection and sun glint: shared with lakes and rivers (water_common.fx) ──
     // All from the mean normal and the slope variance under the pixel: no distance ramps.
@@ -379,14 +380,22 @@ PSOutput PS(DSOutput input, bool front : SV_IsFrontFace)
 
     // A ship's hull seen through the water fades within a metre of it (water_hulls.hlsli)
     // Toward a river's mouth the water is the river's: its clarity, its tint over the bed, its bending of the view
-    float3 shallowColor = lerp(ocean.ShallowColor, river.ShallowColor, mouth);
+    float3 shallowColor = ocean.ShallowColor;
+    float visibility = ocean.ShoreFadeDepth, refraction = ocean.RefractionStrength, columnFade = seabedFade;
+    [branch]
+    if (mouth > 0.0)
+    {
+        RiverMouth river = RiverMouthAt(ocean.MouthsSRV, mouthIdx);
+        shallowColor = lerp(shallowColor, river.ShallowColor, mouth);
+        visibility = lerp(visibility, river.Visibility, mouth);
+        refraction = lerp(refraction, river.RefractionStrength, mouth);
+        columnFade = lerp(columnFade, 1.0, mouth);
+    }
     float clarity = WaterVisibilityOverHulls(ocean.HullsSRV, ocean.HullCount, ocean.DepthGBufferSRV, OceanSampler,
-        input.Position.xy * ocean.InvViewportSize, input.Depth, dist, worldPos, V,
-        lerp(ocean.ShoreFadeDepth, river.Visibility, mouth));
+        input.Position.xy * ocean.InvViewportSize, input.Depth, dist, worldPos, V, visibility);
     WaterColumn column = GetWaterColumn(OceanSampler, ocean.DepthGBufferSRV, ocean.CompositeSRV,
         input.Position.xy * ocean.InvViewportSize, input.Depth, dist, abs(camPos.y - worldPos.y), N,
-        lerp(ocean.RefractionStrength, river.RefractionStrength, mouth), scatter, shallowColor, clarity,
-        lerp(seabedFade, 1.0, mouth));
+        refraction, scatter, shallowColor, clarity, columnFade);
     float3 body = column.body;
     float edgeFade = column.edgeFade;
     float pathLen = column.pathLen;
@@ -400,8 +409,14 @@ PSOutput PS(DSOutput input, bool front : SV_IsFrontFace)
     float shallow = exp(-max(bedDepth, 0.0) / max(0.01, ocean.ShoreFadeDepth)) * saturate(pathLen);
     shallow *= (ocean.TerrainPages != 0) ? shallowFade : 1.0;
     float3 shallowLight = ocean.ShallowColor * (sunRadiance * saturate(L.y) + WaterSkyIrradiance(skyAmbient)) * 0.08 * shallow;
-    body += lerp(shallowLight, RiverShallowLight(river.ShallowColor, river.Visibility, bufDepth, pathLen, sunRadiance,
-                                                 saturate(L.y), skyAmbient), mouth);
+    [branch]
+    if (mouth > 0.0)
+    {
+        RiverMouth river = RiverMouthAt(ocean.MouthsSRV, mouthIdx);
+        shallowLight = lerp(shallowLight, RiverShallowLight(river.ShallowColor, river.Visibility, bufDepth, pathLen,
+                                                            sunRadiance, saturate(L.y), skyAmbient), mouth);
+    }
+    body += shallowLight;
 
     // Light through the crests: a wind wave's crest is a thin wall of water. Sky light (and the sun's, strongest when
     // looking toward it) entering its back and top scatters through it toward the eye, tinted by what ~1.5 m of water
@@ -625,6 +640,8 @@ PSOutput PS(DSOutput input, bool front : SV_IsFrontFace)
     [branch]
     if (mouth > 0.0)
     {
+        RiverMouth river = RiverMouthAt(ocean.MouthsSRV, mouthIdx);
+        RiverFlow riverFlow = RiverFlowAt(river.Seaward, 0.0, river.FlowSpeed, river.Time, true);
         float riverCover = saturate((1.0 - smoothstep(0.0, 0.12, bufDepth)) * river.EdgeFoam
                                   + smoothstep(0.45, 0.9, length(ripple)) * 0.6 + rippleFoam);
         float riverFoamTex;

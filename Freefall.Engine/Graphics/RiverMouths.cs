@@ -79,6 +79,13 @@ namespace Freefall.Graphics
         private static readonly List<(float Distance, RiverMouth Mouth)> _nearest = new();
         private static float _seaLevel = float.NaN;
 
+        /// <summary>The gate's cells a side at most (<see cref="GateSrv"/>).</summary>
+        public const int GateCells = 256;
+
+        // The gate (GateSrv), made again only when a mouth is added, moved or taken away or its blend changes
+        private static GraphicsBuffer? _gate;
+        private static bool _gateDirty = true;
+
         /// <summary>Where the camera was when the water was last drawn: the mouths nearest it are uploaded.</summary>
         internal static Vector3 Eye;
 
@@ -116,8 +123,13 @@ namespace Freefall.Graphics
                     _all = next;
                 }
             }
+            _gateDirty = true;
             Changed?.Invoke();
         }
+
+        /// <summary>A mouth's <see cref="RiverMouth.Blend"/> changed while its line stayed: the gate is made again, the sea
+        /// mask is not. Main thread.</summary>
+        public static void BlendChanged() => _gateDirty = true;
 
         public static void Remove(RiverMouth mouth)
         {
@@ -130,6 +142,7 @@ namespace Freefall.Graphics
                     if (i != at) next[j++] = _all[i];
                 _all = next;
             }
+            _gateDirty = true;
             Changed?.Invoke();
         }
 
@@ -175,6 +188,81 @@ namespace Freefall.Graphics
                 Upload();
                 return _count;
             }
+        }
+
+        /// <summary>
+        /// Where any mouth reaches (StructuredBuffer&lt;uint&gt;, river_mouths.hlsli RiverMouthNear), 0 when there are no
+        /// mouths. The sea's every pixel and vertex asks it first, so only those near a mouth search the mouths: the search
+        /// over every mouth for every pixel cost 0.15 ms over a screen of sea with TestWorld's 11 mouths, and would grow
+        /// to ~0.9 ms with <see cref="MaxDrawn"/>. Layout: the cells' origin (x, z) and 1 / cell size as floats, the cells
+        /// a side (x | z &lt;&lt; 16), then a bit per cell, row by row (z), set where a mouth's blend or cut reaches into the
+        /// cell. Made on the main thread when the mouths change, never per frame. Main thread.
+        /// </summary>
+        public static uint GateSrv
+        {
+            get
+            {
+                if (_gateDirty) BuildGate();
+                return _gate?.SrvIndex ?? 0u;
+            }
+        }
+
+        // How far from its line's centre a mouth touches the sea: its blend (RiverMouthWeight), or the cut up the river
+        // (RiverMouthCut), past its half width; a metre more for the cells' rounding
+        private static float Reach(RiverMouth m) => MathF.Max(m.Blend, CutLength) + m.HalfWidth + 1f;
+
+        private static unsafe void BuildGate()
+        {
+            var device = Engine.Device;
+            if (device == null) return;
+            _gateDirty = false;
+            if (_gate != null)
+            {
+                device.DeferDispose(_gate);   // frames in flight may still read it
+                _gate = null;
+            }
+            var all = _all;
+            if (all.Length == 0) return;
+
+            float minX = float.MaxValue, minZ = float.MaxValue, maxX = float.MinValue, maxZ = float.MinValue;
+            foreach (var m in all)
+            {
+                float r = Reach(m);
+                minX = MathF.Min(minX, m.Centre.X - r);
+                minZ = MathF.Min(minZ, m.Centre.Y - r);
+                maxX = MathF.Max(maxX, m.Centre.X + r);
+                maxZ = MathF.Max(maxZ, m.Centre.Y + r);
+            }
+            float cell = MathF.Max(MathF.Max(maxX - minX, maxZ - minZ) / GateCells, 1f);
+            int w = Math.Clamp((int)MathF.Ceiling((maxX - minX) / cell), 1, GateCells);
+            int h = Math.Clamp((int)MathF.Ceiling((maxZ - minZ) / cell), 1, GateCells);
+            var bits = new uint[4 + (w * h + 31) / 32];
+            bits[0] = BitConverter.SingleToUInt32Bits(minX);
+            bits[1] = BitConverter.SingleToUInt32Bits(minZ);
+            bits[2] = BitConverter.SingleToUInt32Bits(1f / cell);
+            bits[3] = (uint)w | ((uint)h << 16);
+            foreach (var m in all)
+            {
+                float r = Reach(m);
+                int x0 = Math.Max((int)MathF.Floor((m.Centre.X - r - minX) / cell), 0);
+                int x1 = Math.Min((int)MathF.Floor((m.Centre.X + r - minX) / cell), w - 1);
+                int z0 = Math.Max((int)MathF.Floor((m.Centre.Y - r - minZ) / cell), 0);
+                int z1 = Math.Min((int)MathF.Floor((m.Centre.Y + r - minZ) / cell), h - 1);
+                for (int z = z0; z <= z1; z++)
+                for (int x = x0; x <= x1; x++)
+                {
+                    // The cell's nearest point to the centre: the disc touches the cell when it lies within the reach
+                    float dx = m.Centre.X - Math.Clamp(m.Centre.X, minX + x * cell, minX + (x + 1) * cell);
+                    float dz = m.Centre.Y - Math.Clamp(m.Centre.Y, minZ + z * cell, minZ + (z + 1) * cell);
+                    if (dx * dx + dz * dz > r * r) continue;
+                    int i = z * w + x;
+                    bits[4 + (i >> 5)] |= 1u << (i & 31);
+                }
+            }
+            _gate = GraphicsBuffer.CreateUpload<uint>(bits.Length, mapped: true);
+            var write = _gate.WritePtr<uint>();
+            for (int i = 0; i < bits.Length; i++)
+                write[i] = bits[i];
         }
 
         // Once a tick, when the first water asks: the nearest mouths into this frame's upload buffer

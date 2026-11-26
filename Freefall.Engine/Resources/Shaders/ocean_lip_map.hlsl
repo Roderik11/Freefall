@@ -57,7 +57,7 @@ void CSLipMapBuild(uint3 id : SV_DispatchThreadID)
             float k, age;
             float amount = LipStripAmount(ocean, xz, wave, centre, crestXZ, crestWave, k, age);
             // None where a river meets the sea: the waves lie down toward its mouth (river_mouths.hlsli)
-            amount *= saturate(1.0 - 2.0 * RiverMouthWeight(ocean.MouthsSRV, ocean.MouthCount, xz));
+            amount *= saturate(1.0 - 2.0 * RiverMouthWeight(ocean.MouthsSRV, ocean.MouthCount, ocean.MouthGateSRV, xz));
             result = float4(amount, k, age, 0.0);
         }
     }
