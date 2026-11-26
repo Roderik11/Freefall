@@ -38,30 +38,52 @@ struct SeaSurface
     bool fromBelow;         // the sea seen from under it
 };
 
-// The deferred sea's G-buffer (C# OceanQuadtree: SeaTargetFormats, in this order)
+// The deferred sea's G-buffer (C# OceanQuadtree: SeaTargetFormats, in this order): 44 bytes a pixel, packed by hand.
+// Halves (f32tof16) for what the shading reads as a direction or through a steep threshold (the normals, roughness, the
+// surf's foam, rise, heading and footprint: the lace's grain), bytes for the smooth weights. Not in it: the shore depth
+// (ShadeSea does not read it). The undisplaced xz is kept as the waves' horizontal shift from where the point is drawn,
+// in halves (under a millimetre in a calm sea, 8 mm at a 16 m shift); where it is drawn comes from the view depth.
+// The view depth is kept here rather than read from the depth buffer: that meant taking the renderer's depth out of
+// DepthWrite in the middle of the forward pass and back, 0.1-0.2 ms more in the shading pass, and the kind of depth
+// layout change AMD's drivers carry out (rendering_engine stability/amd_close_failure.md). Until 2026-11-27 seven float
+// targets of 60 bytes (94 MB at 1.56 M pixels).
+//   T0 R32G32B32A32_UINT  flags (bit 0 sea here: cleared to 0 where none, bit 1 from below, bits 2-7 the mouth's index,
+//                         RiverMouths.MaxDrawn 64) | mouth << 8 | rippleLen << 16 | rippleFoam << 24; shift.x | shift.y;
+//                         N.x | N.z; lookN.x | lookN.z
+//   T1 R32G32B32A32_UINT  alpha | lookAlpha; whitecap | surfFoam; surfTrail | rise; footprint | H
+//   T2 R32G32_UINT        heading.x | heading.y; crestRise | capFoam << 8 | advancing << 16 | fresh << 24
+//   T3 R32_FLOAT          the view depth
 struct SeaGBuffer
 {
-    float4 T0 : SV_Target0;     // xz, viewDepth, shoreDepth                R32G32B32A32_Float (viewDepth 0: no sea)
-    float4 T1 : SV_Target1;     // N.x, N.z, alpha, H                       R16G16B16A16_Float
-    float4 T2 : SV_Target2;     // lookN.x, lookN.z, lookAlpha, crestRise   R16G16B16A16_Float
-    float4 T3 : SV_Target3;     // capFoam, whitecap, surfFoam, surfTrail   R16G16B16A16_Float
-    float4 T4 : SV_Target4;     // advancing, fresh, rise, rippleLen        R16G16B16A16_Float
-    float4 T5 : SV_Target5;     // heading.x, heading.y, rippleFoam, footprint  R16G16B16A16_Float
-    float4 T6 : SV_Target6;     // mouth, mouthIdx / 255, fromBelow, 0      R8G8B8A8_UNorm
+    uint4 T0 : SV_Target0;
+    uint4 T1 : SV_Target1;
+    uint2 T2 : SV_Target2;
+    float T3 : SV_Target3;
 };
 
-SeaGBuffer PackSea(SeaSurface s)
+uint SeaHalves(float a, float b) { return f32tof16(a) | (f32tof16(b) << 16); }
+float2 SeaUnhalves(uint v) { return float2(f16tof32(v & 0xFFFFu), f16tof32(v >> 16)); }
+uint SeaByte(float v) { return (uint)round(saturate(v) * 255.0); }
+float SeaUnbyte(uint v, uint shift) { return ((v >> shift) & 0xFFu) / 255.0; }
+
+// drawnXZ: where the point is drawn (the DS's WorldPos.xz), which the shading pass rebuilds from the depth
+SeaGBuffer PackSea(SeaSurface s, float2 drawnXZ)
 {
     SeaGBuffer g;
-    g.T0 = float4(s.xz, s.viewDepth, s.shoreDepth);
-    g.T1 = float4(s.N.x, s.N.z, s.alpha, s.H);
-    g.T2 = float4(s.lookN.x, s.lookN.z, s.lookAlpha, s.crestRise);
-    g.T3 = float4(s.capFoam, s.whitecap, s.surfFoam, s.surfTrail);
-    g.T4 = float4(s.advancing, s.fresh, s.rise, s.rippleLen);
-    g.T5 = float4(s.heading, s.rippleFoam, s.footprint);
-    g.T6 = float4(s.mouth, s.mouthIdx / 255.0, s.fromBelow ? 1.0 : 0.0, 0.0);
+    float2 shift = drawnXZ - s.xz;
+    uint flags = 1u | (s.fromBelow ? 2u : 0u) | ((s.mouthIdx & 63u) << 2);
+    g.T0 = uint4(flags | (SeaByte(s.mouth) << 8) | (SeaByte(s.rippleLen) << 16) | (SeaByte(s.rippleFoam) << 24),
+                 SeaHalves(shift.x, shift.y), SeaHalves(s.N.x, s.N.z), SeaHalves(s.lookN.x, s.lookN.z));
+    g.T1 = uint4(SeaHalves(s.alpha, s.lookAlpha), SeaHalves(s.whitecap, s.surfFoam), SeaHalves(s.surfTrail, s.rise),
+                 SeaHalves(s.footprint, s.H));
+    g.T2 = uint2(SeaHalves(s.heading.x, s.heading.y),
+                 SeaByte(s.crestRise) | (SeaByte(s.capFoam) << 8) | (SeaByte(s.advancing) << 16) | (SeaByte(s.fresh) << 24));
+    g.T3 = s.viewDepth;
     return g;
 }
+
+// Whether a pixel of the G-buffer holds sea (its T0.x)
+bool SeaHere(uint t0x) { return (t0x & 1u) != 0u; }
 
 // A normal that points up from its x and z
 float3 SeaUpNormal(float x, float z)
@@ -69,32 +91,35 @@ float3 SeaUpNormal(float x, float z)
     return float3(x, sqrt(saturate(1.0 - x * x - z * z)), z);
 }
 
-SeaSurface UnpackSea(float4 t0, float4 t1, float4 t2, float4 t3, float4 t4, float4 t5, float4 t6)
+// drawnXZ and viewDepth: where the pixel's water is drawn (rebuilt from the view depth) and the eye's depth of it (T3)
+SeaSurface UnpackSea(uint4 t0, uint4 t1, uint2 t2, float2 drawnXZ, float viewDepth)
 {
     SeaSurface s;
-    s.xz = t0.xy;
-    s.viewDepth = t0.z;
-    s.shoreDepth = t0.w;
-    s.N = SeaUpNormal(t1.x, t1.y);
-    s.alpha = t1.z;
-    s.H = t1.w;
-    s.lookN = SeaUpNormal(t2.x, t2.y);
-    s.lookAlpha = t2.z;
-    s.crestRise = t2.w;
-    s.capFoam = t3.x;
-    s.whitecap = t3.y;
-    s.surfFoam = t3.z;
-    s.surfTrail = t3.w;
-    s.advancing = t4.x;
-    s.fresh = t4.y;
-    s.rise = t4.z;
-    s.rippleLen = t4.w;
-    s.heading = t5.xy;
-    s.rippleFoam = t5.z;
-    s.footprint = t5.w;
-    s.mouth = t6.x;
-    s.mouthIdx = (uint)round(t6.y * 255.0);
-    s.fromBelow = t6.z > 0.5;
+    s.xz = drawnXZ - SeaUnhalves(t0.y);
+    s.viewDepth = viewDepth;
+    s.shoreDepth = 0.0;                 // not kept: ShadeSea does not read it
+    float2 n = SeaUnhalves(t0.z), look = SeaUnhalves(t0.w);
+    s.N = SeaUpNormal(n.x, n.y);
+    s.lookN = SeaUpNormal(look.x, look.y);
+    float2 alphas = SeaUnhalves(t1.x), foams = SeaUnhalves(t1.y), trailRise = SeaUnhalves(t1.z), footH = SeaUnhalves(t1.w);
+    s.alpha = alphas.x;
+    s.lookAlpha = alphas.y;
+    s.whitecap = foams.x;
+    s.surfFoam = foams.y;
+    s.surfTrail = trailRise.x;
+    s.rise = trailRise.y;
+    s.footprint = footH.x;
+    s.H = footH.y;
+    s.heading = SeaUnhalves(t2.x);
+    s.crestRise = SeaUnbyte(t2.y, 0);
+    s.capFoam = SeaUnbyte(t2.y, 8);
+    s.advancing = SeaUnbyte(t2.y, 16);
+    s.fresh = SeaUnbyte(t2.y, 24);
+    s.fromBelow = (t0.x & 2u) != 0u;
+    s.mouthIdx = (t0.x >> 2) & 63u;
+    s.mouth = SeaUnbyte(t0.x, 8);
+    s.rippleLen = SeaUnbyte(t0.x, 16);
+    s.rippleFoam = SeaUnbyte(t0.x, 24);
     return s;
 }
 

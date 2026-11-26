@@ -310,7 +310,7 @@ SeaGBuffer PS_Surface(DSOutput input, bool front : SV_IsFrontFace)
     SeaSurface s;
     if (!SeaSurfaceAt(input, front, ocean, s))
         discard;
-    return PackSea(s);
+    return PackSea(s, input.WorldPos.xz);
 }
 
 // ═══════════════════════════════════════════════════════════════════════

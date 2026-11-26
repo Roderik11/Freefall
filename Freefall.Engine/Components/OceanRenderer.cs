@@ -168,7 +168,7 @@ namespace Freefall.Components
          Higher values delay visible looping")]
         public float RepeatTime = 200.0f;
 
-        [Description(@"Draws the sea in two passes: its surface into a small G-buffer of its own, then a compute pass that
+        [Description(@"Draws the sea in two passes: its surface into a G-buffer of its own (44 bytes a pixel), then a compute pass that
          shades every pixel of it once (ocean_sea.hlsli, ocean_shade_cs.hlsl). In one pass the shading runs for every
          small tessellated triangle, the 2 x 2 pixel quads along its edges twice. The same look either way, 1.1-1.4 ms
          cheaper deferred (the default since 2026-11-27); off draws the sea in one pass, as before")]

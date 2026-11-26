@@ -105,12 +105,14 @@ namespace Freefall.Graphics
 
         // The deferred sea (OceanRenderer.Deferred, ocean_sea.hlsli): the surface pass's own pipeline (the forward pass's
         // vertex, hull and domain shaders with ocean.fx PS_Surface, into the sea's G-buffer) and the shading pass
-        // (ocean_shade_cs.hlsl). The G-buffer's formats, ocean_sea.hlsli SeaGBuffer T0..T6
+        // (ocean_shade_cs.hlsl). The G-buffer's formats, ocean_sea.hlsli SeaGBuffer T0..T3: 44 bytes a pixel, packed in the
+        // shader, the view depth kept so the renderer's depth buffer stays in DepthWrite (seven float targets of 60 bytes
+        // until 2026-11-27)
         private static readonly Format[] SeaTargetFormats =
         {
-            Format.R32G32B32A32_Float, Format.R16G16B16A16_Float, Format.R16G16B16A16_Float, Format.R16G16B16A16_Float,
-            Format.R16G16B16A16_Float, Format.R16G16B16A16_Float, Format.R8G8B8A8_UNorm,
+            Format.R32G32B32A32_UInt, Format.R32G32B32A32_UInt, Format.R32G32_UInt, Format.R32_Float,
         };
+        private static readonly string[] SeaNames = { "Sea0", "Sea1", "Sea2", "Sea3" };   // ocean_shade_cs.hlsl Sea0Idx..
         private bool _deferred;
         private PipelineState? _surfacePipeline;
         private EffectPass? _surfaceFrom;           // the forward pass it was made with: a hot reload of the effect replaces it
@@ -245,7 +247,8 @@ namespace Freefall.Graphics
                 Math.Clamp(Engine.Settings.OceanPixelsPerEdge, 4f, 64f)), 18);                  // OceanPixelsPerEdge
             cmd.SetGraphicsRoot32BitConstant(0, BitConverter.SingleToUInt32Bits(
                 Math.Clamp(Engine.Settings.OceanFineDistance, 0f, 2000f)), 19);                 // OceanFineDistance
-            if (!(_deferred && renderer != null && DrawDeferred(cmd, device, material, renderer)))
+            // In wireframe the one pass (Material.Apply set the effect's wireframe pipeline; the surface pass has none)
+            if (!(_deferred && !Engine.Settings.Wireframe && renderer != null && DrawDeferred(cmd, device, material, renderer)))
                 cmd.ExecuteIndirect(device.DrawInstancedSignature, 1, _args.Native, 0, null, 0);
             PixMarker.End(cmd);
         }
@@ -302,7 +305,7 @@ namespace Freefall.Graphics
             shade.SetPushConstant(_kShade, "OceanData", _oceanData!.SrvIndex);
             shade.SetPushConstant(_kShade, "OceanSlot", (uint)_slot);
             for (int i = 0; i < targets.Textures.Length; i++)
-                shade.SetPushConstant(_kShade, "Sea" + i, targets.Textures[i].BindlessIndex);
+                shade.SetPushConstant(_kShade, SeaNames[i], targets.Textures[i].BindlessIndex);
             shade.SetPushConstant(_kShade, "CompositeUAV", composite.UavIndex);
             shade.SetPushConstant(_kShade, "Width", (uint)targets.Width);
             shade.SetPushConstant(_kShade, "Height", (uint)targets.Height);
@@ -344,6 +347,27 @@ namespace Freefall.Graphics
             return targets;
         }
 
+        // Every target written as it is. Not BlendDescription.Opaque: Vortice's constructors switch blending on (One/Zero),
+        // and D3D12 rejects a pipeline that blends into an integer target (E_INVALIDARG; Material.FitBlendToTargets)
+        private static BlendDescription NoBlending()
+        {
+            var desc = new BlendDescription { AlphaToCoverageEnable = false, IndependentBlendEnable = false };
+            desc.RenderTarget[0] = new RenderTargetBlendDescription
+            {
+                BlendEnable = false,
+                LogicOpEnable = false,
+                SourceBlend = Blend.One,
+                DestinationBlend = Blend.Zero,
+                BlendOperation = BlendOperation.Add,
+                SourceBlendAlpha = Blend.One,
+                DestinationBlendAlpha = Blend.Zero,
+                BlendOperationAlpha = BlendOperation.Add,
+                LogicOp = LogicOp.Noop,
+                RenderTargetWriteMask = ColorWriteEnable.All,
+            };
+            return desc;
+        }
+
         // The surface pass's pipeline: the forward pass's vertex, hull and domain shaders with PS_Surface compiled from the
         // same file, its own render target formats (the material system knows only its fixed sets). Made again after a hot
         // reload of the effect, whose new forward pass it notices. False until it can be made
@@ -377,7 +401,7 @@ namespace Freefall.Graphics
                     PixelShader = pixel.Bytecode,
                     InputLayout = default,
                     RasterizerState = new RasterizerDescription(CullMode.None, FillMode.Solid),
-                    BlendState = BlendDescription.Opaque,
+                    BlendState = NoBlending(),
                     DepthStencilState = new DepthStencilDescription
                     {
                         DepthEnable = true,

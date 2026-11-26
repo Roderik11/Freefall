@@ -11,13 +11,10 @@ cbuffer PushConstants : register(b3)
     uint ShadowMapIdx;      // the cascades (DeferredRenderer.ShadowMapIndex, the forward pass's slot 0)
     uint OceanDataIdx;      // StructuredBuffer<OceanData>: the surface's (OceanQuadtree), an entry per view
     uint OceanSlot;         // this view's entry
-    uint Sea0Idx;           // the sea's G-buffer (SeaGBuffer: T0..T6), the surface pass's targets
+    uint Sea0Idx;           // the sea's G-buffer (SeaGBuffer: T0..T3), the surface pass's targets
     uint Sea1Idx;
     uint Sea2Idx;
-    uint Sea3Idx;
-    uint Sea4Idx;
-    uint Sea5Idx;
-    uint Sea6Idx;
+    uint Sea3Idx;           // T3: the view depth, where the water is drawn
     uint CompositeUAVIdx;   // RWTexture2D<float4>: the HDR composite
     uint Width;             // the render target's size
     uint Height;
@@ -40,21 +37,24 @@ void CSShadeSea(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= Width || id.y >= Height)
         return;
-    Texture2D<float4> g0 = ResourceDescriptorHeap[Sea0Idx];
-    float4 t0 = g0[id.xy];
-    if (t0.z <= 0.0)
+    Texture2D<uint4> g0 = ResourceDescriptorHeap[Sea0Idx];
+    uint4 t0 = g0[id.xy];
+    if (!SeaHere(t0.x))
         return;                                   // no sea at this pixel (the surface pass clears T0 to 0)
-    Texture2D<float4> g1 = ResourceDescriptorHeap[Sea1Idx];
-    Texture2D<float4> g2 = ResourceDescriptorHeap[Sea2Idx];
-    Texture2D<float4> g3 = ResourceDescriptorHeap[Sea3Idx];
-    Texture2D<float4> g4 = ResourceDescriptorHeap[Sea4Idx];
-    Texture2D<float4> g5 = ResourceDescriptorHeap[Sea5Idx];
-    Texture2D<float4> g6 = ResourceDescriptorHeap[Sea6Idx];
-    SeaSurface s = UnpackSea(t0, g1[id.xy], g2[id.xy], g3[id.xy], g4[id.xy], g5[id.xy], g6[id.xy]);
+    Texture2D<uint4> g1 = ResourceDescriptorHeap[Sea1Idx];
+    Texture2D<uint2> g2 = ResourceDescriptorHeap[Sea2Idx];
+    Texture2D<float> g3 = ResourceDescriptorHeap[Sea3Idx];
 
     StructuredBuffer<OceanData> oceanData = ResourceDescriptorHeap[OceanDataIdx];
     OceanData ocean = oceanData[OceanSlot];
-    float3 color = ShadeSea(ocean, s, float2(id.xy) + 0.5, ShadowMapIdx);
+    // Where the water is drawn, from its view depth (as ShadeSea rebuilds it)
+    float2 pixel = float2(id.xy) + 0.5;
+    float viewDepth = g3[id.xy];
+    float3 drawn = ViewInverse[3].xyz
+                 + posFromDepth(pixel * ocean.InvViewportSize, Projection._33 + Projection._43 / viewDepth, CameraInverse).xyz;
+    SeaSurface s = UnpackSea(t0, g1[id.xy], g2[id.xy], drawn.xz, viewDepth);
+
+    float3 color = ShadeSea(ocean, s, pixel, ShadowMapIdx);
 
     RWTexture2D<float4> composite = ResourceDescriptorHeap[CompositeUAVIdx];
     composite[id.xy] = float4(color, 1.0);
