@@ -111,11 +111,19 @@ namespace Freefall.Components
          the banks hold the river as far as its last point")]
         public bool MeetsSea = false;
 
-        [ValueRange(0f, 400f)]
+        [ValueRange(0f, 150f)]
         [Description(@"River that meets the sea: how far from its mouth the sea is the open sea again, in meters. Over that
          distance the waves, the surf and the foam die away and the sea's colour becomes the river's.
-         0 = three times the river's width at its mouth, at least 30 m")]
+         0 = three times the river's width at its mouth, at least 30 m; never more than 150 m")]
         public float SeaBlend = 0f;
+
+        /// <summary>
+        /// The most a mouth's blend reaches into the sea (m), whatever <see cref="SeaBlend"/> or the river's width says.
+        /// Three widths of the Great River's 174 m mouth calmed the sea and gave it the river's look over ~600 m, the whole
+        /// inlet by TestWorld's capital, and every pixel of it paid the river's shading (the user, 2026-11-26: "cap the
+        /// mouth blend at 150 m").
+        /// </summary>
+        public const float MaxSeaBlend = 150f;
 
         private Material _material = null!;
         private readonly MaterialBlock _params = new MaterialBlock();
@@ -1051,7 +1059,7 @@ namespace Freefall.Components
                         Centre = new Vector2((left.X + right.X) * 0.5f, (left.Z + right.Z) * 0.5f),
                         Seaward = Vector2.Normalize(seaward),
                         HalfWidth = half,
-                        Blend = SeaBlend > 0f ? SeaBlend : MathF.Max(6f * half, 30f),
+                        Blend = MathF.Min(SeaBlend > 0f ? SeaBlend : MathF.Max(6f * half, 30f), MaxSeaBlend),
                         Course = course,
                         HalfWidths = halves,
                     };
