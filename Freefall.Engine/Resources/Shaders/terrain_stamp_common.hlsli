@@ -83,10 +83,19 @@ float StampDistToSegment(float2 P, float2 A, float2 B, out float projT, out floa
 // (at 14 m from a square end with 4 m samples about a quarter, far off nearly all of it): a wide stamp reached back
 // round its own end. The valley a river's lower stretch cuts below a waterfall (80 m to either side) dug the ground
 // out from under the river above the fall, whose water hung in the air at every fall (TestWorld, 2026-11-26).
+//
+// And the fade is blended by a weight of its own (accFadeW): the distance weight times how well the place's foot lies
+// on the segment itself (StampWalkSegment). A fade is a function of where along the spline a place stands, and by
+// distance alone a place far from the line cannot tell the segments apart: 40 m out, one 16 m further along is 43 m
+// away and weighs 0.65. So the fade there was the mean of the fades along a stretch of the spline about as long as
+// the place's distance from it. A fade shorter than that began too soon and was still half there at the end's
+// cross-section, where it drops to 0: a ruled step across the stamp's whole reach beyond a few metres from the line
+// (the levee at a river's mouth, 3 m high along a straight line 40 m from the brook, the same day). A square end
+// stays square, a faded end now fades over its own length at every distance from the line.
 struct StampWalk
 {
     float bestDist;
-    float accW, accH, accHalfW, accFade;
+    float accW, accH, accHalfW, accFade, accFadeW;
     float endDist;      // the distance to an end that fades, from a place that lies past it (1e10: not past one)
 };
 
@@ -94,7 +103,7 @@ StampWalk StampWalkStart()
 {
     StampWalk w;
     w.bestDist = 1e10;
-    w.accW = 0; w.accH = 0; w.accHalfW = 0; w.accFade = 0;
+    w.accW = 0; w.accH = 0; w.accHalfW = 0; w.accFade = 0; w.accFadeW = 0;
     w.endDist = 1e10;
     return w;
 }
@@ -104,7 +113,7 @@ StampWalk StampWalkStart()
 float StampWalkFade(StampWalk w)
 {
     if (w.endDist <= w.bestDist * 1.0001 + 1e-9) return 0.0;
-    return w.accW > 0 ? w.accFade / w.accW : 1.0;
+    return w.accFadeW > 0 ? w.accFade / w.accFadeW : 1.0;
 }
 
 // One segment (p0 to p1) into the walk
@@ -125,7 +134,7 @@ void StampWalkSegment(inout StampWalk w, float2 uv, StampSplinePoint p0, StampSp
         float r = (d + blendEps) / (w.bestDist + blendEps);
         float r2 = r * r;
         float rescale = r2 * r2 * r2;
-        w.accW *= rescale; w.accH *= rescale; w.accHalfW *= rescale; w.accFade *= rescale;
+        w.accW *= rescale; w.accH *= rescale; w.accHalfW *= rescale; w.accFade *= rescale; w.accFadeW *= rescale;
         w.bestDist = d;
     }
     float q = (w.bestDist + blendEps) / (d + blendEps);
@@ -134,7 +143,24 @@ void StampWalkSegment(inout StampWalk w, float2 uv, StampSplinePoint p0, StampSp
     w.accW += wt;
     w.accH += wt * lerp(p0.Height, p1.Height, projT);
     w.accHalfW += wt * lerp(p0.HalfWidth, p1.HalfWidth, projT);
-    w.accFade += wt * lerp(p0.Fade, p1.Fade, projT);
+
+    // The fade: a segment speaks for a place whose foot on its line lies within it. Past its end by 'over', it counts
+    // for less the farther that is against the place's distance from it (a twentieth of that distance halves it twice
+    // over). Along a straight run that leaves the segment the place stands beside; at a point between two segments
+    // both end there and say the same; inside a bend both arms hold the foot and the distance decides, as before
+    float2 ab = p1.UV - p0.UV;
+    float lenSq = dot(ab, ab);
+    float over = 0;
+    if (lenSq >= 1e-10)
+    {
+        float t = dot(uv - p0.UV, ab) / lenSq;
+        over = max(max(-t, t - 1.0), 0.0) * sqrt(lenSq);
+    }
+    float o = over / (0.05 * d + blendEps);
+    float own = 1.0 / (1.0 + o * o);
+    own *= own;
+    w.accFadeW += wt * own;
+    w.accFade += wt * own * lerp(p0.Fade, p1.Fade, projT);
 }
 
 // Where segment a-b crosses the row through uv, in terrain U, or false when it does not: half-open in V (the lower end
