@@ -1063,13 +1063,22 @@ namespace Freefall.Components
         {
             int samples = Math.Max(3, spline.SpanCount * SegmentsPerSpan);
             var polygon = new List<Vector2>(samples);
-            var heights = new float[samples];
+            var sampled = new List<float>(samples);
             for (int i = 0; i < samples; i++)
             {
                 var p = spline.GetPoint((float)i / samples);   // no end point: the outline wraps
                 polygon.Add(new Vector2(p.X, p.Z));
-                heights[i] = p.Y;
+                sampled.Add(p.Y);
             }
+
+            // Where the curve crosses itself the loop is cut out (Untangle): the ear clipping stops at a crossing, and the
+            // lake drew with whole cells missing
+            int loops = Untangle(polygon, sampled);
+            if (loops > 0)
+                Debug.Log($"[WaterBody] '{Entity.Name}': its outline crossed itself {loops} time(s) where the curve overshoots " +
+                          "between points far apart and close together; the loops were cut out");
+            samples = polygon.Count;
+            var heights = sampled.ToArray();
 
             // Counter-clockwise, as the triangulation expects
             if (RuntimeMesh.GetSignedArea(polygon) > 0)
@@ -1158,6 +1167,59 @@ namespace Freefall.Components
                 cellAt[slot] = at + 3;
             }
             return BuildSurface(verts, normals, uvs, grouped, parts);
+        }
+
+        /// <summary>
+        /// Cuts out the loops where a sampled outline crosses itself, each replaced by the point of the crossing; returns
+        /// how many. A Catmull-Rom curve through points far apart followed by points close together overshoots and loops
+        /// back over itself (a 4 m notch after a 76 m straight shore: a loop of a few samples). The ear clipping finds no
+        /// ear across a crossing and stops, and the surface was drawn without the cells its missing triangles covered:
+        /// 16 of TestWorld's 55 lakes, the user's "found this" of squares of dry bed in Elf Lake 3 (2026-11-26). Only
+        /// loops up to <paramref name="window"/> samples long are looked for: an outline that crosses itself at large
+        /// (two arms laid over each other) is not this, and is left as it is.
+        /// </summary>
+        internal static int Untangle(List<Vector2> polygon, List<float> heights, int window = 48)
+        {
+            int cut = 0;
+            for (int guard = 0; guard < 256 && polygon.Count > 8; guard++)
+            {
+                int n = polygon.Count;
+                int reach = Math.Min(window, n - 3);
+                bool found = false;
+                for (int i = 0; i < n && !found; i++)
+                {
+                    Vector2 a = polygon[i], b = polygon[(i + 1) % n];
+                    for (int k = 2; k <= reach; k++)
+                    {
+                        int j = (i + k) % n;
+                        Vector2 c = polygon[j], d = polygon[(j + 1) % n];
+                        Vector2 r = b - a, q = d - c, ac = c - a;
+                        float den = r.X * q.Y - r.Y * q.X;
+                        if (MathF.Abs(den) < 1e-12f) continue;
+                        float t = (ac.X * q.Y - ac.Y * q.X) / den, u = (ac.X * r.Y - ac.Y * r.X) / den;
+                        if (t <= 1e-6f || t >= 1f - 1e-6f || u <= 1e-6f || u >= 1f - 1e-6f) continue;
+
+                        // Points i + 1 .. j are the loop: the outline goes from i to the crossing and on at j + 1
+                        var points = new List<Vector2>(n - k + 1);
+                        var levels = new List<float>(n - k + 1);
+                        points.Add(a + r * t);
+                        levels.Add(heights[i]);
+                        for (int m = 1; m <= n - k; m++)
+                        {
+                            int at = (j + m) % n;
+                            points.Add(polygon[at]);
+                            levels.Add(heights[at]);
+                        }
+                        polygon.Clear(); polygon.AddRange(points);
+                        heights.Clear(); heights.AddRange(levels);
+                        cut++;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) break;
+            }
+            return cut;
         }
 
         /// <summary>
