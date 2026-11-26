@@ -3283,7 +3283,8 @@ namespace Freefall.Assets
 
             if (s.NoiseFreq > 0f && s.NoiseAmp > 0f)
             {
-                float scale = s.NoiseFreq / MathF.Max(total, 0.001f);
+                // by the stamp's own reach, not the reach at the place (terrain_stamp_common.hlsli noiseReach)
+                float scale = s.NoiseFreq / MathF.Max(s.Radius + s.Falloff, 0.001f);
                 var coord = uv * scale + new Vector2(s.NoiseSeed * 1.37f, s.NoiseSeed * 0.73f);
                 dist = MathF.Max(dist + StampNoise(coord) * s.NoiseAmp, 0f);
             }

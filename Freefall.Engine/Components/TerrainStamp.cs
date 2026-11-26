@@ -58,7 +58,10 @@ namespace Freefall.Components
         [Category("Edge Noise")]
         public bool EnableNoise = false;
 
-        /// <summary>Noise frequency relative to influence radius (bumps per radius).</summary>
+        /// <summary>
+        /// Noise frequency: bumps per Radius + Falloff of the stamp itself, the same all along a spline whatever its
+        /// widths (by the reach at each point, the pattern turned to static where the width changes).
+        /// </summary>
         [ValueRange(0.5f, 20f)]
         public float NoiseFrequency = 3f;
 

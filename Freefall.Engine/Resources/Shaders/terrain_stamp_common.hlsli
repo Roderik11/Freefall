@@ -77,10 +77,17 @@ float StampDistToSegment(float2 P, float2 A, float2 B, out float projT, out floa
 // With per-point widths (a river widening seaward) that jump in reach left steps up to 6 m in the ground beside the Great
 // River's valley (TestWorld, 2026-11-07). On the spline the nearest segment rules; one at 1.5x the distance weighs under
 // 0.1, at 4x 0.00024. Built up in the one walk: when a nearer segment turns up, what was gathered is rescaled to it.
+//
+// The fade is the exception past an end that fades (StampWalkFade): there the stamp is gone, whatever the blend says.
+// The blend gave a place past such an end the fade of the segments behind the end too, the more the farther off it lay
+// (at 14 m from a square end with 4 m samples about a quarter, far off nearly all of it): a wide stamp reached back
+// round its own end. The valley a river's lower stretch cuts below a waterfall (80 m to either side) dug the ground
+// out from under the river above the fall, whose water hung in the air at every fall (TestWorld, 2026-11-26).
 struct StampWalk
 {
     float bestDist;
     float accW, accH, accHalfW, accFade;
+    float endDist;      // the distance to an end that fades, from a place that lies past it (1e10: not past one)
 };
 
 StampWalk StampWalkStart()
@@ -88,7 +95,16 @@ StampWalk StampWalkStart()
     StampWalk w;
     w.bestDist = 1e10;
     w.accW = 0; w.accH = 0; w.accHalfW = 0; w.accFade = 0;
+    w.endDist = 1e10;
     return w;
+}
+
+// The fade a walk found: the blend's, or none where the place lies past an end that fades and that end is the nearest
+// of the spline to it (inside a bend that curls back past its own end another segment is nearer, and rules)
+float StampWalkFade(StampWalk w)
+{
+    if (w.endDist <= w.bestDist * 1.0001 + 1e-9) return 0.0;
+    return w.accW > 0 ? w.accFade / w.accW : 1.0;
 }
 
 // One segment (p0 to p1) into the walk
@@ -99,6 +115,10 @@ void StampWalkSegment(inout StampWalk w, float2 uv, StampSplinePoint p0, StampSp
     float projT;
     float2 nearest;
     float d = StampDistToSegment(uv, p0.UV, p1.UV, projT, nearest);
+
+    // Past an end that fades: only an open spline's first and last point have a fade of 0 (C# TerrainBaker)
+    if ((projT <= 0.0 && p0.Fade <= 0.0) || (projT >= 1.0 && p1.Fade <= 0.0))
+        w.endDist = min(w.endDist, d);
 
     if (d < w.bestDist)
     {
@@ -151,6 +171,14 @@ float StampWeightAt(
     bool insetFalloff,
     bool outsideClosed)
 {
+    // The edge noise's cells are the stamp's own reach over noiseFreq, the same all along it. They went by the reach at
+    // the place (a spline's width there, Spline.Widths), and the noise is looked up at the place's terrain UV times
+    // that scale: where the width changes along a spline, the scale changes with it and the whole pattern slides about
+    // the terrain's corner, cells per sample far from it. A river that narrows to a waterfall's lip and widens from
+    // its foot had static in place of noise there, and with a fade (which the noise frays) the ground stood in spikes
+    // 2-3 m high from one sample to the next round every fall (TestWorld, 2026-11-26)
+    float noiseReach = max(radius + falloff, 0.001);
+
     float dist;
     float outlineDist = 0;      // distance to the spline itself, inside or out
     bool insideClosed = false;
@@ -200,7 +228,7 @@ float StampWeightAt(
 
         if (noiseFreq > 0 && noiseAmp > 0)
         {
-            float noiseScale = noiseFreq / max(totalRadius, 0.001);
+            float noiseScale = noiseFreq / noiseReach;
             float2 noiseCoord = uv * noiseScale + float2(noiseSeed * 1.37, noiseSeed * 0.73);
             sd += stamp_noise(noiseCoord) * noiseAmp;
         }
@@ -218,7 +246,7 @@ float StampWeightAt(
     // it, none where it is complete), so a path frays out instead of thinning evenly
     if (noiseFreq > 0 && noiseAmp > 0)
     {
-        float noiseScale = noiseFreq / max(totalRadius, 0.001);
+        float noiseScale = noiseFreq / noiseReach;
         float2 noiseCoord = uv * noiseScale + float2(noiseSeed * 1.37, noiseSeed * 0.73);
         float n = stamp_noise(noiseCoord);
         dist += n * noiseAmp;
@@ -282,7 +310,7 @@ float EvaluateStampWeightEx(
         {
             bestH = w.accH / w.accW;
             bestHalfW = w.accHalfW / w.accW;
-            bestFade = w.accFade / w.accW;
+            bestFade = StampWalkFade(w);
         }
 
         if (ptCount == 1)

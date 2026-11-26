@@ -119,7 +119,7 @@ float CoverageShapeWeightPage(CoverageStamp s, PageShape ps, float2 terrainUV, u
     {
         bestH = w.accH / w.accW;
         bestHalfW = w.accHalfW / w.accW;
-        bestFade = w.accFade / w.accW;
+        bestFade = StampWalkFade(w);
     }
     float nearestH, nearestHalfW;
     return StampWeightAt(terrainUV, s.Center, s.Radius, s.Falloff, s.NoiseFreq, s.NoiseAmp, s.NoiseSeed, true, isClosed,
