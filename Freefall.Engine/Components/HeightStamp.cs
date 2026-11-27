@@ -59,8 +59,10 @@ namespace Freefall.Components
         /// Optional heightmap texture. When set, the stamp applies this height pattern
         /// instead of flattening to a uniform height. Sampled in the stamp's local space
         /// with rotation from the entity transform, stretched over the stamp's footprint
-        /// (a circle's Radius + Falloff, a spline's whole reach).
+        /// (a circle's Radius + Falloff, a spline's whole reach). Not in a published game, which keeps the heights it
+        /// was published with and bakes none (TerrainRenderer.KeepsHeights).
         /// </summary>
+        [NotInBuild]
         public Texture Heightmap;
 
         /// <summary>

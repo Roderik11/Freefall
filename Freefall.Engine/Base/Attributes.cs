@@ -104,4 +104,14 @@ namespace Freefall
     {
         public string Caption = caption;
     }
+
+    /// <summary>
+    /// What this member names stays out of a published game: the publish's dependency scan does not follow the GUIDs
+    /// written under it, and a published game reads it as empty (null, or an empty list) without loading anything.
+    /// The editor and its play mode keep it as before. For data only the editor works with: a height stamp's brush
+    /// (a published game keeps the heights it was published with and bakes none), a builder's recipes.
+    /// An asset another member still names is packed all the same.
+    /// </summary>
+    [AttributeUsage(AttributeTargets.Field | AttributeTargets.Property)]
+    public sealed class NotInBuildAttribute : Attribute { }
 }

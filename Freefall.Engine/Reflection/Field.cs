@@ -21,6 +21,9 @@ namespace Freefall.Reflection
         public bool Browsable { get; }
         public bool IsPublic { get; }
 
+        /// <summary>Marked <see cref="NotInBuildAttribute"/>: a published game reads it as empty, and the publish's scan does not follow it.</summary>
+        public bool NotInBuild { get; }
+
         public string Category = string.Empty;
         public string Description = string.Empty;
 
@@ -49,6 +52,8 @@ namespace Freefall.Reflection
 
             var dontSerialize = GetAttribute<DontSerializeAttribute>();
             if (dontSerialize != null) Ignored = true;
+
+            NotInBuild = GetAttribute<NotInBuildAttribute>() != null;
 
             var browsable = GetAttribute<BrowsableAttribute>();
             if (browsable != null) Browsable = browsable.Browsable;

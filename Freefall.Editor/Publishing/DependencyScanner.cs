@@ -51,6 +51,11 @@ namespace Freefall.Editor.Publishing
         public BuildProfile Profile = null!;
         public List<BuildArtifact> Artifacts = new();
         public List<string> Warnings = new();
+        /// <summary>
+        /// What only members marked [NotInBuild] named (a height stamp's brush, a builder's recipes), so the build leaves
+        /// it out: nothing else reached it. <see cref="BuildArtifact.From"/> is null.
+        /// </summary>
+        public List<BuildArtifact> LeftOut = new();
         /// <summary>Set by the compareLoaded check (DependencyScanner.LoadedNotReached): written into the report.</summary>
         public List<(string Guid, string Name, string Type, string SourcePath)>? LoadedNotReached;
         /// <summary>The textures against the profile's size budget (TextureBudgetScan), when measured: a section of the report.</summary>
@@ -134,6 +139,15 @@ namespace Freefall.Editor.Publishing
                 sb.AppendLine($"  {Size(bytes),10}  {count,7:N0}  {folder}");
             sb.AppendLine();
 
+            if (LeftOut.Count > 0)
+            {
+                sb.AppendLine($"Left out: {LeftOut.Count:N0} assets, {Size(LeftOut.Sum(a => a.Size))}, named only by members marked [NotInBuild] (a height stamp's brush, a builder's recipes):");
+                foreach (var (folder, count, bytes) in LeftOut.GroupBy(a => FolderOf(a.SourcePath))
+                             .Select(g => (g.Key, g.Count(), g.Sum(a => a.Size))).OrderByDescending(t => t.Item3))
+                    sb.AppendLine($"  {Size(bytes),10}  {count,7:N0}  {folder}");
+                sb.AppendLine();
+            }
+
             sb.AppendLine($"Warnings ({Warnings.Count}):");
             foreach (var w in Warnings)
                 sb.AppendLine("  " + w);
@@ -196,6 +210,8 @@ namespace Freefall.Editor.Publishing
             var unknown = new Dictionary<string, (BuildArtifact First, int Count)>(StringComparer.OrdinalIgnoreCase);
             var engineAssets = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);   // FindByGuid walks every loaded asset
             int notImported = 0;
+            var notInBuild = new NotInBuildMembers();
+            var left = new HashSet<string>(StringComparer.OrdinalIgnoreCase);   // named only under [NotInBuild] members
 
             void Reach(string guid, BuildArtifact? from, string? root, string? cachePath = null, string? dataType = null)
             {
@@ -274,8 +290,17 @@ namespace Freefall.Editor.Publishing
                 if (!AssetDatabase.HoldsReferences(artifact.DataType) || artifact.Size == 0) continue;
 
                 var sourceGuid = AssetDatabase.GetMeta(artifact.Guid)?.Guid;
-                foreach (var token in GuidTokens(File.ReadAllBytes(artifact.CachePath)))
+                var bytes = File.ReadAllBytes(artifact.CachePath);
+                var editorOnly = notInBuild.Under(bytes);
+                foreach (var token in GuidTokens(bytes))
                 {
+                    // Named only under members marked [NotInBuild] (a height stamp's brush, a builder's recipes)
+                    if (editorOnly.Contains(token))
+                    {
+                        if (AssetDatabase.GetMeta(token) != null) left.Add(token);
+                        continue;
+                    }
+
                     if (token.Equals(artifact.Guid, StringComparison.OrdinalIgnoreCase) ||
                         token.Equals(sourceGuid, StringComparison.OrdinalIgnoreCase) || claimed.Contains(token))
                         continue;
@@ -289,6 +314,23 @@ namespace Freefall.Editor.Publishing
 
             if (notImported > MaxWarningsPerKind)
                 scan.Warnings.Add($"... and {notImported - MaxWarningsPerKind} more not imported");
+
+            // What [NotInBuild] members alone named: unless something else reached it, it stays out
+            foreach (var token in left)
+            {
+                if (AssetDatabase.ResolveArtifact(token) is not { } resolved || reached.ContainsKey(resolved.Guid)) continue;
+                var file = new FileInfo(resolved.CachePath);
+                scan.LeftOut.Add(new BuildArtifact
+                {
+                    Guid = resolved.Guid,
+                    DataType = resolved.DataType,
+                    CachePath = resolved.CachePath,
+                    Name = AssetDatabase.ResolveFriendlyName(resolved.Guid),
+                    SourcePath = AssetDatabase.GetMeta(resolved.Guid)?.SourcePath ?? "",
+                    Size = file.Exists ? file.Length : 0,
+                });
+            }
+            scan.LeftOut.Sort((a, b) => string.Compare(a.SourcePath, b.SourcePath, StringComparison.OrdinalIgnoreCase));
 
             foreach (var (token, (first, count)) in unknown.Take(MaxWarningsPerKind))
                 scan.Warnings.Add($"Unknown GUID {token} (a deleted asset?) named by {first.Chain} ({first.SourcePath})" +

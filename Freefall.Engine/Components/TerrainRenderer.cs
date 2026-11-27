@@ -697,6 +697,19 @@ namespace Freefall.Components
 
             // ── Height: lay out the bake from the height stamps in scope ──
             bool heightBake = Terrain.NeedsUpdate(TerrainDirtyFlags.HeightBake);
+
+            // A published game that kept its published heights bakes none after them: its stamps' brushes are not in it,
+            // so a bake would lose their relief where it went (a stamp moved or removed by game code)
+            if (heightBake && _keepsPublishedHeights)
+            {
+                Terrain.ConsumeFlags(TerrainDirtyFlags.HeightBake);
+                heightBake = false;
+                if (!_toldBakeLetGo)
+                {
+                    _toldBakeLetGo = true;
+                    Debug.LogWarning("[Terrain]", $"'{Terrain.Name}': a height bake was asked for and let go: a published game keeps the heights it was published with");
+                }
+            }
             TerrainBaker.HeightPlan? heightPlan = null;
             if (heightBake)
             {
@@ -3596,12 +3609,39 @@ namespace Freefall.Components
         // The first height bake of this renderer is yet to be laid out: it may keep the heights in place
         private bool _initialHeightCheck;
 
+        // A published game kept the heights it was published with: it bakes none after them (no brush is in it)
+        private bool _keepsPublishedHeights;
+        private bool _toldBakeLetGo;
+        private string? _keptAs;   // how the heights were kept, when not by an equal hash: the published game's log line
+
         /// <summary>
         /// The GPU pool and the CPU store both hold what this plan would bake (the saved map at a cold load,
         /// the last bake at a reload): equal <see cref="TerrainBaker.HeightPlan.Hash"/>es bake equal maps.
         /// </summary>
         private bool KeepsHeights(TerrainBaker.HeightPlan plan)
         {
+            // A published game holds none of its stamps' brushes (HeightStamp.Heightmap is NotInBuild), so a bake there
+            // would lose every brush's relief: it keeps the heights it was published with, whatever the stamps hash, and
+            // bakes none later (Draw). The editor keeps them current: a terrain whose bake differs from its saved
+            // heights is on Save Changed Assets, and a publish will not leave it unsaved.
+            if (!Engine.HostedByEditor)
+            {
+                string? none =
+                    _baker?.Pool is not { Filled: true } ? "the GPU pool is not filled"
+                    : Terrain.Pages is not { HasHeights: true } ? "it has no saved heights"
+                    : Terrain.Pages.Resolution != plan.Resolution ? $"the saved heights are {Terrain.Pages.Resolution}², the terrain {plan.Resolution}²"
+                    : null;
+                if (none == null)
+                {
+                    // (The plan hashes otherwise than in the editor here, its brushes being absent: no hash says anything)
+                    _keepsPublishedHeights = true;
+                    _keptAs = "as published (a published game bakes none)";
+                    return true;
+                }
+                Debug.LogWarning("[Terrain]", $"'{Terrain.Name}': heights baked from the stamps without their brushes, which a published game does not hold: {none}");
+                return false;
+            }
+
             string? why =
                 _baker?.Pool is not { Filled: true } ? "the GPU pool is not filled"
                 : _baker.Pool.Resolution != plan.Resolution ? $"the GPU pool is {_baker.Pool.Resolution}², the plan {plan.Resolution}²"
@@ -3670,7 +3710,9 @@ namespace Freefall.Components
             _heightChangeMin = new Vector2(float.MaxValue);
             _heightChangeMax = new Vector2(float.MinValue);
             SnapshotStampRegions();
-            Debug.LogAlways($"[Terrain] '{Terrain.Name}': heights kept, the stamps are those they were baked from");
+            Debug.LogAlways(_keptAs != null
+                ? $"[Terrain] '{Terrain.Name}': heights kept {_keptAs}"
+                : $"[Terrain] '{Terrain.Name}': heights kept, the stamps are those they were baked from");
         }
 
         private readonly Dictionary<TerrainStamp, (Vector2 min, Vector2 max)> _stampRegions = new();
