@@ -134,6 +134,50 @@ namespace Freefall.Graphics
         public FarForest(float cellSize)
         {
             _cellSize = cellSize;
+            Mesh.DrawPartsChanged += OnMeshChanged;
+        }
+
+        // A mesh reloaded in place (Mesh.ReplaceGeometry: a tree's model built again while the editor runs) has new
+        // buffers, and its old ones are freed once the frames in flight retire. A kind holds its mesh's index buffer by
+        // address, so it is described again from the mesh as it now is. Before 2026-11-27 it kept the old address: the
+        // beeches rebuilt and refreshed, a GPU page fault in "Far forest draw" three frames later, the editor down.
+        // (Its trees' cells keep the boxes made from the old crown's size until their owner sets them again.)
+        private void OnMeshChanged(Mesh mesh)
+        {
+            foreach (var s in _slots)
+            {
+                if (s == null || s.Kind.Mesh != mesh) continue;
+                s.Gpu = Describe(s.Kind);
+                _dirty = true;
+            }
+        }
+
+        // A kind as the GPU reads it, without its list bases: its part's indices, bounds and material. A part the mesh
+        // no longer has (a reload with fewer parts) draws nothing.
+        private static GpuKind Describe(Kind kind)
+        {
+            int id = kind.Mesh.GetMeshPartId(kind.Part);
+            if (id < 0) { kind.Mesh.RegisterMeshParts(); id = kind.Mesh.GetMeshPartId(kind.Part); }
+            var indices = kind.Mesh.IndexBufferView;
+            var gpu = new GpuKind
+            {
+                Profile = (uint)kind.Profile,
+                MeshPartId = (uint)Math.Max(id, 0),
+                IndexAddressLo = (uint)indices.BufferLocation,
+                IndexAddressHi = (uint)(indices.BufferLocation >> 32),
+                IndexBytes = indices.SizeInBytes,
+                MaterialId = (uint)kind.Material.MaterialID,
+            };
+            if (id < 0 || kind.Part >= kind.Mesh.MeshParts.Count) return gpu;
+            var part = kind.Mesh.MeshParts[kind.Part];
+            var sphere = part.BoundingSphere;
+            var box = part.BoundingBox;
+            gpu.HalfWidth = 0.5f * MathF.Max(box.Max.X - box.Min.X, box.Max.Z - box.Min.Z);
+            gpu.IndexCount = (uint)part.NumIndices;
+            gpu.BaseIndex = (uint)part.BaseIndex;
+            gpu.CentreY = sphere.Y;
+            gpu.Radius = sphere.W + MathF.Sqrt(sphere.X * sphere.X + sphere.Z * sphere.Z);
+            return gpu;
         }
 
         /// <summary>Trees it holds, of every owner.</summary>
@@ -290,31 +334,7 @@ namespace Freefall.Graphics
                 _warnedFull = true;
                 return -1;
             }
-            int id = kind.Mesh.GetMeshPartId(kind.Part);
-            if (id < 0) { kind.Mesh.RegisterMeshParts(); id = kind.Mesh.GetMeshPartId(kind.Part); }
-            var part = kind.Mesh.MeshParts[kind.Part];
-            var sphere = part.BoundingSphere;
-            var indices = kind.Mesh.IndexBufferView;
-            var box = part.BoundingBox;
-            _slots[slot] = new KindSlot
-            {
-                Kind = kind,
-                Refs = 1,
-                Gpu = new GpuKind
-                {
-                    HalfWidth = 0.5f * MathF.Max(box.Max.X - box.Min.X, box.Max.Z - box.Min.Z),
-                    Profile = (uint)kind.Profile,
-                    MeshPartId = (uint)id,
-                    IndexCount = (uint)part.NumIndices,
-                    IndexAddressLo = (uint)indices.BufferLocation,
-                    IndexAddressHi = (uint)(indices.BufferLocation >> 32),
-                    IndexBytes = indices.SizeInBytes,
-                    BaseIndex = (uint)part.BaseIndex,
-                    MaterialId = (uint)kind.Material.MaterialID,
-                    CentreY = sphere.Y,
-                    Radius = sphere.W + MathF.Sqrt(sphere.X * sphere.X + sphere.Z * sphere.Z),
-                },
-            };
+            _slots[slot] = new KindSlot { Kind = kind, Refs = 1, Gpu = Describe(kind) };
             _slotOf[kind] = slot;
             kind.Material.Acquire();   // its textures on the GPU while it draws (Material.OnDemand)
             return slot;
