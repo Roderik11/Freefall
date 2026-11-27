@@ -188,7 +188,7 @@ namespace Freefall.Components
 
             foreach (var (effect, slot) in InstanceSlots)
             {
-                var member = effect.InstanceParams.Find(p => p.Name == name);
+                var member = Member(effect.InstanceParams, name);
                 if (member != null) InstanceData.Write(slot, member, value);
             }
         }
@@ -208,7 +208,7 @@ namespace Freefall.Components
 
             foreach (var (effect, slot) in InstanceSlots)
             {
-                var member = effect.InstanceParams.Find(p => p.Name == name);
+                var member = Member(effect.InstanceParams, name);
                 if (member != null) InstanceData.Write(slot, member, value);
             }
         }
@@ -233,6 +233,15 @@ namespace Freefall.Components
             return -1;
         }
 
+        // The member of an effect's struct Instance by name: a loop, where List.Find with a lambda made a closure on every
+        // call (every SetInstance: a ship's sails easing their belly and flutter made 1.8 KB a frame, 2026-11-27)
+        private static MaterialParamDesc? Member(List<MaterialParamDesc> members, string name)
+        {
+            for (int i = 0; i < members.Count; i++)
+                if (members[i].Name == name) return members[i];
+            return null;
+        }
+
         public void SetInstance(string name, float value) => SetInstance(name, new Vector4(value, 0f, 0f, 0f));
         public void SetInstance(string name, Vector2 value) => SetInstance(name, new Vector4(value, 0f, 0f));
         public void SetInstance(string name, Vector3 value) => SetInstance(name, new Vector4(value, 0f));
@@ -248,7 +257,7 @@ namespace Freefall.Components
             if (index >= 0) { value = _instance![index].Value; return true; }
             foreach (var (effect, _) in InstanceSlots)
             {
-                var member = effect.InstanceParams.Find(p => p.Name == name);
+                var member = Member(effect.InstanceParams, name);
                 if (member != null) { value = InstanceData.DefaultOf(member); return true; }
             }
             value = default;
@@ -302,14 +311,14 @@ namespace Freefall.Components
             {
                 foreach (var own in _instance)
                 {
-                    var member = effect.InstanceParams.Find(p => p.Name == own.Name);
+                    var member = Member(effect.InstanceParams, own.Name);
                     if (member != null) InstanceData.Write(slot, member, own.Value);
                 }
             }
             if (_runtimeInstance == null) return;
             foreach (var runtime in _runtimeInstance)
             {
-                var member = effect.InstanceParams.Find(p => p.Name == runtime.Name);
+                var member = Member(effect.InstanceParams, runtime.Name);
                 if (member != null) InstanceData.Write(slot, member, runtime.Value);
             }
         }
