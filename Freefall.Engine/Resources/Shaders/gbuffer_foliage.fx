@@ -33,6 +33,18 @@ cbuffer PushConstants : register(b3)
 #include "common.fx"
 // @RenderState(RenderTargets=6, CullMode=None, LodFade=true, MotionVectors=true)
 
+// 1 = trees take their crown's normal from the mesh, 0 = the old dome out of the tree's base (VS, DomeNormal)
+#define FOLIAGE_MESH_NORMALS 1
+
+// A leaf card's shade level, written by the tree generators as whole numbers on u (the sampler wraps; treegen.py
+// emit_card, SHADE_LEVELS): 0 = in the open, CROWN_SHADE_LEVELS = shut in by the crown above and around it. A card
+// at the top level keeps CROWN_SHADE_SUN of its sunlight and CROWN_SHADE_SKY of its sky light: the clefts between a
+// crown's bough masses, its inside and its underside stay dark at any distance, where the shadow maps no longer
+// tell one leaf from the next. Meshes without levels (u within 0..1) are level 0 and unchanged.
+#define CROWN_SHADE_LEVELS 7.0
+#define CROWN_SHADE_SUN 0.55
+#define CROWN_SHADE_SKY 0.45
+
 // Foliage GBuffer shader — based on gbuffer.fx with:
 // - Two-sided rendering (CullMode=None)
 // - Backface normal flip via SV_IsFrontFace
@@ -66,6 +78,7 @@ struct VSOutput
     nointerpolation uint LodFade : TEXCOORD9;      // DrawEntryFade (0 = no LOD crossfade)
     float4 MotionNow : TEXCOORD10;                 // this frame's clip position without jitter (common.fx MotionClip)
     float4 MotionBefore : TEXCOORD11;              // last frame's: last frame's transform and wind (PrevMotionClip)
+    float CrownShade : TEXCOORD12;                 // 1 = a card in the open ... 0 = shut in (CROWN_SHADE_LEVELS)
 };
 
 // Wind (common.fx). The crown rides its trunk's bend (TreeSway, as gbuffer_trunk.fx), and the leaves flutter about
@@ -146,10 +159,18 @@ VSOutput VS(uint primitiveVertexID : SV_VertexID, uint instanceID : SV_InstanceI
     output.MotionNow = MotionClip(worldPos.xyz);
     output.MotionBefore = PrevMotionClip(prevPos);
 
-    // Original canopy normal: mostly upward with a subtle outward dome from the tree origin. Kept for foliage whose
-    // material has a normal map (Sweetgum, beech): those trees were authored against this look.
+    // The crown's normal for foliage whose material has a normal map (the trees): the mesh's own, which is the crown's
+    // volume as its generator wrote it (out of the bough mass the leaf belongs to, and up), so a crown has a lit side
+    // and a shaded one and its bough masses read as masses. Until 2026-11-27 this was a dome out of the tree's base,
+    // 3/4 straight up: every leaf of a tall crown faced the sky, and the tree was lit flat wherever its own shadows
+    // did not resolve ("mostly flat lit except when very up close"); the far cards have had the crown's volume since
+    // 2026-11-14 (gbuffer_crossmesh.fx), so the tree also changed its light where they took over.
     float3 treeOrigin = float3(World._41, World._42, World._43);
+#if FOLIAGE_MESH_NORMALS
+    output.DomeNormal = normalize(mul(float4(norm, 0.0f), World).xyz + float3(0, 1e-5, 0));
+#else
     output.DomeNormal = normalize(lerp(float3(0, 1, 0), normalize(worldPos.xyz - treeOrigin), 0.25));
+#endif
     output.TreeTint = TreeTint(treeOrigin);
 
     // Fake-volume canopy for foliage WITHOUT a normal map (e.g. Aquarius shrubs): normals point out of the leaf
@@ -165,6 +186,8 @@ VSOutput VS(uint primitiveVertexID : SV_VertexID, uint instanceID : SV_InstanceI
     float shell = smoothstep(0.15, 0.9, length(rel));                   // 0 core → 1 outer shell
     float top = saturate(rel.y * 0.5 + 0.5);                            // 0 bottom → 1 top
     output.CanopyAO = shell * lerp(0.55, 1.0, top);
+    // (less a hair: a cell on the atlas's last column ends at u = 1 exactly, which is level 0)
+    output.CrownShade = 1.0 - clamp(floor(uv.x - 0.0005), 0.0, CROWN_SHADE_LEVELS) / CROWN_SHADE_LEVELS;
     output.TexCoord = uv;
     output.TexCoord.y = 1 - output.TexCoord.y;
     output.MaterialID = desc.MaterialId;
@@ -223,8 +246,10 @@ PSOutput PS(VSOutput input, bool isFrontFace : SV_IsFrontFace)
     }
 
     // Canopy occlusion darkens interior leaves (direct light too, via albedo) and feeds the ambient AO channel
-    float canopyAO = fakeVolume ? lerp(0.35, 1.0, saturate(input.CanopyAO)) : 1.0;
-    output.Albedo = float4(color.rgb * lerp(0.6, 1.0, canopyAO), 0);
+    float crownShade = saturate(input.CrownShade);
+    float canopyAO = fakeVolume ? lerp(0.35, 1.0, saturate(input.CanopyAO)) : lerp(CROWN_SHADE_SKY, 1.0, crownShade);
+    float sunKept = fakeVolume ? lerp(0.6, 1.0, canopyAO) : lerp(CROWN_SHADE_SUN, 1.0, crownShade);
+    output.Albedo = float4(color.rgb * sunKept, 0);
     output.Normal = float4(N, translucency); // store translucency in normal.w
     output.Data = float4(0.7, 0.0, canopyAO, 0.5); // roughness=0.7, metal=0, ao=canopy occlusion, flag=vegetation
     output.Depth = input.Depth;
