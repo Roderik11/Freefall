@@ -122,6 +122,14 @@ namespace Freefall.Graphics
         private bool _shadeFailed;
         private readonly ConditionalWeakTable<DeferredRenderer, SeaTargets> _targets = new();
 
+        // RenderTexture2D.Dispose hides Texture.Dispose, so DeferDispose (an IDisposable) skipped its RTV and bindless
+        // slots: made again at every size of a window being dragged, the sea's targets used up the 256 RTVs and the editor
+        // crashed in the next allocation (2026-11-27). As OrderIndependentTransparency, GTAO and SSR wrap theirs
+        private sealed class DeferredTexture(RenderTexture2D texture) : IDisposable
+        {
+            public void Dispose() => texture.Dispose();
+        }
+
         // The sea's G-buffer of one renderer (its composite's size)
         private sealed class SeaTargets
         {
@@ -333,7 +341,7 @@ namespace Freefall.Graphics
             var targets = _targets.GetOrCreateValue(renderer);
             if (targets.Width == width && targets.Height == height && targets.Textures.Length == SeaTargetFormats.Length)
                 return targets;
-            foreach (var old in targets.Textures) Engine.Device.DeferDispose(old);
+            foreach (var old in targets.Textures) Engine.Device.DeferDispose(new DeferredTexture(old));
             targets.Textures = new RenderTexture2D[SeaTargetFormats.Length];
             targets.Rtvs = new CpuDescriptorHandle[SeaTargetFormats.Length];
             for (int i = 0; i < SeaTargetFormats.Length; i++)
@@ -386,8 +394,13 @@ namespace Freefall.Graphics
             if (_surfaceFailed && ReferenceEquals(forward, _surfaceFrom)) return false;
             _surfaceFrom = forward;
 
-            string? path = effect.SourcePath;
-            if (path == null) { _surfaceFailed = true; return false; }
+            string? path = effect.CompiledFrom;
+            if (path == null)
+            {
+                _surfaceFailed = true;
+                Debug.LogAlways($"[Ocean] The deferred sea's surface pass has no source file for effect '{effect.Name}': the sea draws in one pass");
+                return false;
+            }
             try
             {
                 using var pixel = new Shader(Freefall.Assets.EngineFiles.ReadAllText(path), "PS_Surface", "ps_6_6",
@@ -532,7 +545,7 @@ namespace Freefall.Graphics
             device.DeferDispose(_surfacePipeline);
             device.DeferDispose(_shadeShader);
             foreach (var pair in _targets)
-                foreach (var texture in pair.Value.Textures) device.DeferDispose(texture);
+                foreach (var texture in pair.Value.Textures) device.DeferDispose(new DeferredTexture(texture));
         }
     }
 }

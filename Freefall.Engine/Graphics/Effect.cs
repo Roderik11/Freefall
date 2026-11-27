@@ -196,6 +196,7 @@ namespace Freefall.Graphics
                 _drawsIndexed = existing._drawsIndexed;
                 _materialBlock = existing._materialBlock;
                 _pipelines = existing._pipelines;
+                _master = existing;
                 lock (_instances) _instances.Add(new WeakReference<Effect>(this));
                 return;
             }
@@ -323,6 +324,17 @@ namespace Freefall.Graphics
 
         /// <summary>The .fx file the effect compiles from (full path), or null.</summary>
         public string? SourcePath => _sourcePath;
+
+        // The master a shared instance copied its techniques from (null on the master itself)
+        private readonly Effect? _master;
+
+        /// <summary>
+        /// The .fx file the techniques were compiled from: <see cref="SourcePath"/> on the master, the master's on a shared
+        /// instance (a later <c>new Effect(name)</c>), whose own SourcePath stays null so hot reload recompiles the master
+        /// alone. For code that compiles more from the same file (the deferred sea's surface pass, Graphics.OceanQuadtree):
+        /// the ocean of a play session is such an instance, and with SourcePath alone its sea drew in one pass.
+        /// </summary>
+        public string? CompiledFrom => _sourcePath ?? _master?._sourcePath;
 
         /// <summary>The .fx file and everything it includes (full paths). Null on non-master instances.</summary>
         internal HashSet<string>? Dependencies { get; private set; }
