@@ -20,7 +20,7 @@ namespace Freefall.PCG
     }
 
     [Category("Terrain")]
-    public class TerrainProjection : Node, IWorldSpaceNode
+    public class TerrainProjection : Node, IWorldSpaceNode, IParallelNode
     {
         [Input]
         public SamplePointSet Input;
@@ -93,7 +93,7 @@ namespace Freefall.PCG
     }
 
     [Category("Filter")]
-    public class SlopeFilter : Node
+    public class SlopeFilter : Node, IParallelNode
     {
         [Input]
         public SamplePointSet Input;
@@ -136,7 +136,7 @@ namespace Freefall.PCG
     /// height, e.g. keep vegetation off beaches or below a tree line.
     /// </summary>
     [Category("Filter")]
-    public class HeightFilter : Node, IWorldSpaceNode
+    public class HeightFilter : Node, IWorldSpaceNode, IParallelNode
     {
         [Input]
         public SamplePointSet Input;
@@ -218,34 +218,196 @@ namespace Freefall.PCG
                 return;
             }
 
-            var stamps = new System.Collections.Generic.List<(SplatStamp stamp, Vortice.Mathematics.BoundingBox bounds)>();
-            foreach (var s in ComponentCache<SplatStamp>.All)
+            // World positions once, and the area they cover
+            var m = WorldMatrix;
+            var world = new Vector3[points.Count];
+            float minX = float.MaxValue, minZ = float.MaxValue, maxX = float.MinValue, maxZ = float.MinValue;
+            for (int i = 0; i < world.Length; i++)
             {
-                // Global stamps are terrain-wide rules (grass on flats, rock on cliffs), not painted ground to keep clear of
-                if (s is not SplatStamp { Enabled: true, IsGlobal: false } splat || (!IncludeOwnStamps && splat.Entity == IgnoreEntity))
-                    continue;
-                if (IgnoreTags is { Count: > 0 } && splat.Tags is { Count: > 0 } && splat.Tags.Exists(t => t != null && IgnoreTags.Contains(t)))
-                    continue;
-                stamps.Add((splat, splat.GetWorldBounds()));
+                var p = world[i] = Vector3.Transform(points.position[i], m);
+                if (p.X < minX) minX = p.X;
+                if (p.X > maxX) maxX = p.X;
+                if (p.Z < minZ) minZ = p.Z;
+                if (p.Z > maxZ) maxZ = p.Z;
             }
 
-            var m = WorldMatrix;
+            // The stamps that reach into that area. Their bounds and outlines are worked out once per batch of runs
+            // (StampCache): TestWorld's 763 splat stamps, bounds sampled along each spline, again for each of the ~6 of
+            // these nodes in each of its 934 graph runs, were 64 of the load's 97 s of PCG (2026-11-27)
+            float margin = Margin;
+            var near = new List<StampCache.Entry>();
+            using (_gatherMarker.Auto())
+            {
+                var cache = ObstacleCache.Current.Stamps;
+                foreach (var s in ComponentCache<SplatStamp>.All)
+                {
+                    // Global stamps are terrain-wide rules (grass on flats, rock on cliffs), not painted ground to keep clear of
+                    if (s is not SplatStamp { Enabled: true, IsGlobal: false } splat || (!IncludeOwnStamps && splat.Entity == IgnoreEntity))
+                        continue;
+                    if (IgnoreTags is { Count: > 0 } && splat.Tags is { Count: > 0 } && HasIgnoredTag(splat))
+                        continue;
+                    var e = cache.Of(splat);
+                    var b = e.Bounds;
+                    // None of the points comes within its bounds: the test below would pass it over for every one of them
+                    if (maxX < b.Min.X - margin || minX > b.Max.X + margin || maxZ < b.Min.Z - margin || minZ > b.Max.Z + margin)
+                        continue;
+                    near.Add(e);
+                }
+            }
+
+            using var filterScope = _filterMarker.Auto();
+            if (near.Count == 0)
+            {
+                // Every point stays; a copy made by Filter as before (it fills in normals and tags a set may lack)
+                SetOutput("Output", points.Filter(static _ => true));
+                return;
+            }
+
+            // Many stamps near a large area (a land's open ground): a grid of them over the area, so a point looks only at
+            // those whose bounds reach its cell. A point within a stamp's bounds lies in a cell the stamp was put in (the
+            // cell index only grows with the coordinate), so the answer is the same as looking at every stamp.
+            var grid = near.Count > 16 ? new StampGrid(near, minX, minZ, maxX, maxZ, margin) : null;
             SetOutput("Output", points.Filter(i =>
             {
-                var p = Vector3.Transform(points.position[i], m);
-                foreach (var (stamp, b) in stamps)
+                var p = world[i];
+                if (grid != null && !float.IsNaN(p.X) && !float.IsNaN(p.Z))
                 {
-                    if (p.X < b.Min.X - Margin || p.X > b.Max.X + Margin || p.Z < b.Min.Z - Margin || p.Z > b.Max.Z + Margin)
-                        continue;
-                    if (stamp.GetEdgeDistance(p) <= Margin) return false;
+                    int cell = grid.CellOf(p);
+                    for (int k = grid.Start[cell]; k < grid.Start[cell + 1]; k++)
+                        if (Covers(near[grid.Items[k]], p, margin)) return false;
+                    return true;
                 }
+                foreach (var e in near)
+                    if (Covers(e, p, margin)) return false;
                 return true;
             }));
+        }
+
+        // Within the stamp's bounds and no further than the margin from its full-strength core
+        private static bool Covers(StampCache.Entry e, Vector3 p, float margin)
+        {
+            var b = e.Bounds;
+            if (p.X < b.Min.X - margin || p.X > b.Max.X + margin || p.Z < b.Min.Z - margin || p.Z > b.Max.Z + margin)
+                return false;
+            return e.Stamp.GetEdgeDistance(p, e.Outline) <= margin;
+        }
+
+        private bool HasIgnoredTag(SplatStamp splat)
+        {
+            foreach (var t in splat.Tags)
+                if (t != null && IgnoreTags.Contains(t)) return true;
+            return false;
+        }
+
+        private static readonly ProfilerMarker _gatherMarker = ProfilerMarker.Get("ExcludeStamps gather");
+        private static readonly ProfilerMarker _filterMarker = ProfilerMarker.Get("ExcludeStamps filter");
+
+        /// <summary>The stamps near a point set in cells over its area (compressed rows: a cell's stamps are Items[Start[c]..Start[c+1]]).</summary>
+        private sealed class StampGrid
+        {
+            public readonly int[] Start, Items;
+            private readonly int _w, _h;
+            private readonly float _minX, _minZ, _inv;
+
+            public StampGrid(List<StampCache.Entry> stamps, float minX, float minZ, float maxX, float maxZ, float margin)
+            {
+                _minX = minX; _minZ = minZ;
+                float size = MathF.Max(32f, MathF.Max(maxX - minX, maxZ - minZ) / 64f);
+                _inv = 1f / size;
+                _w = Math.Max(1, (int)((maxX - minX) * _inv) + 1);
+                _h = Math.Max(1, (int)((maxZ - minZ) * _inv) + 1);
+
+                var count = new int[_w * _h + 1];
+                ForEachCell(stamps, margin, (cell, _) => count[cell]++);
+                Start = new int[_w * _h + 1];
+                for (int c = 0; c < _w * _h; c++) Start[c + 1] = Start[c] + count[c];
+                Items = new int[Start[_w * _h]];
+                var fill = (int[])Start.Clone();
+                ForEachCell(stamps, margin, (cell, k) => Items[fill[cell]++] = k);
+            }
+
+            private void ForEachCell(List<StampCache.Entry> stamps, float margin, Action<int, int> add)
+            {
+                for (int k = 0; k < stamps.Count; k++)
+                {
+                    var b = stamps[k].Bounds;
+                    int x0 = Column(b.Min.X - margin), x1 = Column(b.Max.X + margin);
+                    int z0 = Row(b.Min.Z - margin), z1 = Row(b.Max.Z + margin);
+                    for (int z = z0; z <= z1; z++)
+                        for (int x = x0; x <= x1; x++)
+                            add(z * _w + x, k);
+                }
+            }
+
+            // Truncation and clamping only grow with the coordinate (monotone), as CellOf below takes them
+            private int Column(float x) => (int)Math.Clamp((x - _minX) * _inv, 0f, _w - 1);
+            private int Row(float z) => (int)Math.Clamp((z - _minZ) * _inv, 0f, _h - 1);
+
+            public int CellOf(Vector3 p) => Row(p.Z) * _w + Column(p.X);
+        }
+    }
+
+    /// <summary>
+    /// The splat stamps' world bounds and outline samples for ExcludeStamps, worked out once per batch of PCG runs (it
+    /// lives in the batch's <see cref="ObstacleCache"/>) instead of again in every node of every run. Within a batch a stamp
+    /// stays where it is; one that moves or is edited meanwhile says so (StampChanged, SplineChanged) and is worked out
+    /// again. A stamp a run spawns is worked out when first seen, already placed. Outside a batch each node gets a fresh one.
+    /// </summary>
+    internal sealed class StampCache
+    {
+        internal sealed class Entry
+        {
+            public readonly SplatStamp Stamp;
+            public readonly Vortice.Mathematics.BoundingBox Bounds;
+            private Vector3[]? _outline;
+            private bool _hasOutline;
+
+            public Entry(SplatStamp stamp)
+            {
+                Stamp = stamp;
+                Bounds = stamp.GetWorldBounds();
+            }
+
+            /// <summary>The stamp's <see cref="TerrainStamp.OutlineSamples"/>, taken the first time a point comes within its bounds.</summary>
+            public Vector3[]? Outline
+            {
+                get
+                {
+                    if (!_hasOutline) { _outline = Stamp.OutlineSamples(); _hasOutline = true; }
+                    return _outline;
+                }
+            }
+        }
+
+        private readonly Dictionary<SplatStamp, Entry> _entries = new();
+
+        public Entry Of(SplatStamp stamp)
+        {
+            if (!_entries.TryGetValue(stamp, out var entry))
+                _entries[stamp] = entry = new Entry(stamp);
+            return entry;
+        }
+
+        /// <summary>A stamp, or a spline under stamps, changed: what was kept of them is worked out again when next asked for.</summary>
+        public void Forget(object? changed)
+        {
+            if (_entries.Count == 0) return;
+            if (changed is SplatStamp stamp) { _entries.Remove(stamp); return; }
+            if (changed is TerrainStamp) return;   // a height, deco or biome stamp: no splat stamp's shape
+            if (changed is Spline spline)
+            {
+                List<SplatStamp>? gone = null;
+                foreach (var s in _entries.Keys)
+                    if (s.Entity == spline.Entity) (gone ??= new()).Add(s);
+                if (gone != null) foreach (var s in gone) _entries.Remove(s);
+                return;
+            }
+            _entries.Clear();   // something else said it changed: start over
         }
     }
 
     [Category("Transform")]
-    public class AlignToTerrain : Node
+    public class AlignToTerrain : Node, IParallelNode
     {
         [Input]
         public SamplePointSet Input;

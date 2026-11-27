@@ -212,7 +212,7 @@ namespace Freefall.PCG
         /// it ran waits for the next round, as it would wait for the next frame's flush. Returns at once while terrain
         /// heights are on their way. Run it inside an ObstacleCache batch.
         /// </summary>
-        internal static bool RunQueued(long deadline, HashSet<PCGComponent> ran)
+        internal static bool RunQueued(long deadline, HashSet<PCGComponent> ran, Action<PCGComponent, double>? executed = null)
         {
             if (_dirty.Count == 0) return true;
             using var _ = _flushMarker.Auto(_dirty.Count);
@@ -240,7 +240,11 @@ namespace Freefall.PCG
                     _dirty.Remove(next);
                     LastRun = next;
                     if (!next.IsDestroyed)
+                    {
+                        long start = System.Diagnostics.Stopwatch.GetTimestamp();
                         next.Execute();
+                        executed?.Invoke(next, System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+                    }
                     if (System.Diagnostics.Stopwatch.GetTimestamp() >= deadline) break;
                 }
             }

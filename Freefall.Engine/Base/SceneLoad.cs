@@ -344,7 +344,7 @@ namespace Freefall.Base
                         _batchOpen = true;
                     }
                     int ranBefore = _ran.Count;
-                    bool queueDone = PCGScheduler.RunQueued(deadline, _ran);
+                    bool queueDone = PCGScheduler.RunQueued(deadline, _ran, _report.GraphRan);
                     _ranTotal += Math.Max(0, _ran.Count - ranBefore);
                     var last = PCGScheduler.LastRun;
                     Activity = queueDone ? "Waking generated content"
@@ -516,7 +516,8 @@ namespace Freefall.Base
 
         private static readonly string[] Sections =
         {
-            "Wake-up", "PCG", "PCG graph", "PCG destroy output", "Prefab.Instantiate", "Prefab.ApplyTo",
+            "Wake-up", "PCG", "PCG graph", "PCG destroy output", "PCG placements end", "PCG output changed",
+            "Graph nodes on workers", "ExcludeStamps gather", "ExcludeStamps filter", "Prefab.Instantiate", "Prefab.ApplyTo",
             "Parse YAML", "Resolve references", "Resolve assets", "Hydrate prefabs",
             "TerrainRenderer", "Terrain texture arrays", "Terrain holes", "Terrain height plan", "Terrain palettes",
             "Terrain height readback", "Terrain heights changed", "Terrain splat plan", "Terrain deco plan",
@@ -533,6 +534,21 @@ namespace Freefall.Base
         private double _longestMs, _stallMs;
         private readonly Dictionary<string, double> _sectionMs = new();
         private readonly Dictionary<string, double> _wakeMs = new();
+        private readonly Dictionary<string, double> _pcgNodeMs = new();   // the node types under "PCG graph"
+        private readonly Dictionary<string, (int Runs, double Ms, double MaxMs, string MaxOf)> _graphs = new();
+
+        public SceneLoadReport() => Freefall.Graph.NodeGraph.WorkerStats.Take();   // from here on
+
+        /// <summary>A PCG component ran in the load's Generating step: its graph's runs, time and slowest run, for the summary.</summary>
+        public void GraphRan(PCGComponent component, double ms)
+        {
+            string graph = component.Graph?.Name ?? "(none)";
+            var g = _graphs.GetValueOrDefault(graph);
+            g.Runs++;
+            g.Ms += ms;
+            if (ms > g.MaxMs) { g.MaxMs = ms; g.MaxOf = component.Entity?.Name ?? "?"; }
+            _graphs[graph] = g;
+        }
 
         /// <summary>The scene is read: log what that took.</summary>
         public void Begin(string name, double clearMs, EntitySerializer.Timings t, int entities)
@@ -562,7 +578,8 @@ namespace Freefall.Base
                 string name = child.Name;
                 bool counted = SectionSet.Contains(name) && (onPath == null || !onPath.Contains(name));
                 float ms = 0;
-                if (counted || node.Name == "Wake-up")
+                bool pcgNode = node.Name == "PCG graph";
+                if (counted || node.Name == "Wake-up" || pcgNode)
                 {
                     ms = child.Sample(frame).Ms;
                     if (ms <= 0) continue;   // did not run in that frame: nor did anything under it
@@ -570,6 +587,7 @@ namespace Freefall.Base
 
                 if (counted) _sectionMs[name] = _sectionMs.GetValueOrDefault(name) + ms;
                 if (node.Name == "Wake-up") _wakeMs[name] = _wakeMs.GetValueOrDefault(name) + ms;
+                if (pcgNode) _pcgNodeMs[name] = _pcgNodeMs.GetValueOrDefault(name) + ms;
 
                 if (child.Children.Count == 0) continue;
                 if (counted)
@@ -600,6 +618,30 @@ namespace Freefall.Base
             wake.Sort((a, b) => b.Value.CompareTo(a.Value));
             text.Append(". Wake-up by type (ms): ")
                 .Append(string.Join(", ", wake.GetRange(0, Math.Min(8, wake.Count)).ConvertAll(p => $"{p.Key} {p.Value:F0}")));
+
+            if (_pcgNodeMs.Count > 0)
+            {
+                var nodes = new List<KeyValuePair<string, double>>(_pcgNodeMs);
+                nodes.Sort((a, b) => b.Value.CompareTo(a.Value));
+                text.Append(". PCG by node (ms): ")
+                    .Append(string.Join(", ", nodes.GetRange(0, Math.Min(10, nodes.Count)).ConvertAll(p => $"{p.Key} {p.Value:F0}")));
+            }
+            var workers = Freefall.Graph.NodeGraph.WorkerStats.Take();
+            if (workers.Waves > 0)
+            {
+                var work = new List<KeyValuePair<string, double>>(workers.WorkMs);
+                work.Sort((a, b) => b.Value.CompareTo(a.Value));
+                text.Append($". PCG nodes on workers: {workers.WallMs:F0} ms in {workers.Waves} waves, longest per wave summed {workers.LongestMs:F0}; work (ms): ")
+                    .Append(string.Join(", ", work.GetRange(0, Math.Min(8, work.Count)).ConvertAll(p => $"{p.Key} {p.Value:F0}")));
+            }
+            if (_graphs.Count > 0)
+            {
+                var graphs = new List<KeyValuePair<string, (int Runs, double Ms, double MaxMs, string MaxOf)>>(_graphs);
+                graphs.Sort((a, b) => b.Value.Ms.CompareTo(a.Value.Ms));
+                text.Append(". PCG by graph (runs, ms, slowest): ")
+                    .Append(string.Join(", ", graphs.GetRange(0, Math.Min(10, graphs.Count))
+                        .ConvertAll(p => $"{p.Key} {p.Value.Runs}× {p.Value.Ms:F0} ({p.Value.MaxMs:F0} {p.Value.MaxOf})")));
+            }
             return text.ToString();
         }
     }

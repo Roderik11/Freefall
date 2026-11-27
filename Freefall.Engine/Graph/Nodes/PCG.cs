@@ -176,7 +176,7 @@ namespace Freefall.PCG
     }
 
     [Category("Tranform")]
-    public class TranformPoints: Node
+    public class TranformPoints: Node, IParallelNode
     {
         [Input]
         public SamplePointSet Input;
@@ -277,7 +277,7 @@ namespace Freefall.PCG
     }
 
     [Category("Filter")]
-    public class DensityFilter : Node
+    public class DensityFilter : Node, IParallelNode
     {
         [Input]
         public SamplePointSet Input;
@@ -487,20 +487,35 @@ namespace Freefall.PCG
 
         private Set? _authored;
         private readonly Dictionary<Entity, Set> _generated = new();
+        private StampCache? _stamps;
 
         /// <summary>The batch's cache, or a fresh one outside a batch.</summary>
         public static ObstacleCache Current => _batch ?? new ObstacleCache();
 
+        /// <summary>The splat stamps' shapes for ExcludeStamps, for as long as this cache lives (a batch, or one node outside one).</summary>
+        public StampCache Stamps => _stamps ??= new StampCache();
+
         /// <summary>From here until the matching <see cref="EndBatch"/> (nested batches share the outer one) runs share one cache. Main thread.</summary>
         public static void BeginBatch()
         {
-            if (_depth++ == 0) _batch = new ObstacleCache();
+            if (_depth++ != 0) return;
+            _batch = new ObstacleCache();
+            // A stamp that moves or is edited while the batch runs (something a run made, waking) is worked out again
+            MessageDispatcher.AddListener(EngineMsg.StampChanged, s_stampChanged);
+            MessageDispatcher.AddListener(EngineMsg.SplineChanged, s_stampChanged);
         }
 
         public static void EndBatch()
         {
-            if (_depth > 0 && --_depth == 0) _batch = null;
+            if (_depth > 0 && --_depth == 0)
+            {
+                _batch = null;
+                MessageDispatcher.RemoveListener(EngineMsg.StampChanged, s_stampChanged);
+                MessageDispatcher.RemoveListener(EngineMsg.SplineChanged, s_stampChanged);
+            }
         }
+
+        private static readonly Action<Message> s_stampChanged = msg => _batch?._stamps?.Forget(msg.Data);
 
         /// <summary>
         /// Renderers no PCG component spawned, with the world cells' records of the spawners that are not PCG components
@@ -559,7 +574,7 @@ namespace Freefall.PCG
 
 
     [Category("Noise")]
-    public class DensityNoise : Node, IWorldSpaceNode
+    public class DensityNoise : Node, IWorldSpaceNode, IParallelNode
     {
         [Input]
         public SamplePointSet Input;
@@ -638,7 +653,7 @@ namespace Freefall.PCG
     }
 
     [Category("Filter")]
-    public class Difference: Node
+    public class Difference: Node, IParallelNode
     {
         [Input]
         public SamplePointSet InputA;
@@ -720,7 +735,7 @@ namespace Freefall.PCG
     /// filters: companions are projected and filtered like any point.
     /// </summary>
     [Category("Transform")]
-    public class ClusterPoints : Node
+    public class ClusterPoints : Node, IParallelNode
     {
         [Input]
         public SamplePointSet Input;
@@ -843,7 +858,7 @@ namespace Freefall.PCG
     }
 
     [Category("Filter")]
-    public class Union : Node
+    public class Union : Node, IParallelNode
     {
         [Input]
         public SamplePointSet InputA;

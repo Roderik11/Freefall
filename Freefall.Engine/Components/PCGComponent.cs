@@ -92,6 +92,8 @@ namespace Freefall.Components
 
         private static readonly ProfilerMarker _destroyMarker = ProfilerMarker.Get("PCG destroy output");
         private static readonly ProfilerMarker _graphMarker = ProfilerMarker.Get("PCG graph");
+        private static readonly ProfilerMarker _placementsEndMarker = ProfilerMarker.Get("PCG placements end");
+        private static readonly ProfilerMarker _outputChangedMarker = ProfilerMarker.Get("PCG output changed");
 
         /// <summary>
         /// Execute the PCG graph now: destroy previous output, inject context, run graph.
@@ -142,7 +144,8 @@ namespace Freefall.Components
             sink?.PlacementsBegin(OutputEntity);
             using (_graphMarker.Auto())
                 Graph.Execute(Seed);
-            sink?.PlacementsEnd();
+            using (_placementsEndMarker.Auto())
+                sink?.PlacementsEnd();
 
             int childCount = OutputEntity.Transform.GetChildCount();
             Debug.Log($"[PCG] '{Entity?.Name}' ran '{Graph.Name}' (tick {Engine.TickCount}): {Graph.Nodes.Count} nodes, {childCount} children spawned." +
@@ -155,7 +158,8 @@ namespace Freefall.Components
                 node.ReleaseOutputs();
 
             // 5. Whoever takes this output into account is out of date now
-            PCGScheduler.OutputChanged(this);
+            using (_outputChangedMarker.Auto())
+                PCGScheduler.OutputChanged(this);
 
             MessageDispatcher.Send(EngineMsg.PCGExecuted, this);
         }

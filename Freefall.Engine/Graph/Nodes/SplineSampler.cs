@@ -46,7 +46,7 @@ namespace Freefall.PCG
     ///          by Spacing. Best for polygon-like splines (e.g., Watabou walls).
     /// </summary>
     [Category("Sampler")]
-    public class SplineSampler : Node
+    public class SplineSampler : Node, IParallelNode
     {
         /// <summary>
         /// Source spline. Injected by PCGComponent from the entity's Spline component.
@@ -156,11 +156,12 @@ namespace Freefall.PCG
 
             var positions = new List<Vector3>();
             var rotations = new List<Quaternion>();
+            var outline = new Outline(pts);
             for (int j = 0; j <= nv; j++)
                 for (int i = 0; i <= nu; i++)
                 {
                     var q = along * (uStart + i * s) + across * (vStart + j * s);
-                    if (!PointInPolygonXZ(q.X, q.Y, pts, n)) continue;
+                    if (!PointInPolygonXZ(q.X, q.Y, outline, n)) continue;
                     positions.Add(new Vector3(q.X, 0f, q.Y));
                     rotations.Add(rotation);
                 }
@@ -182,6 +183,7 @@ namespace Freefall.PCG
 
             var pts = spline.Points;
             int n = pts.Count;
+            var outline = new Outline(pts);
 
             // AABB of control points in XZ
             float minX = float.MaxValue, minZ = float.MaxValue;
@@ -203,20 +205,24 @@ namespace Freefall.PCG
             Array.Fill(grid, -1);
 
             var rng = CreateRandom();
-            var accepted = new List<Vector3>();
+            // The accepted points' X and Z (their Y is 0), in arrays: the neighbour test reads them for every candidate
+            var ax = new float[64];
+            var az = new float[64];
+            int count;
             var active = new List<int>();
             const int k = 30;
+            float rr = r * r;
 
             // Seed: try center of AABB first, fall back to random attempts
             var seed2D = new Vector2((minX + maxX) * 0.5f, (minZ + maxZ) * 0.5f);
-            if (!PointInPolygonXZ(seed2D.X, seed2D.Y, pts, n))
+            if (!PointInPolygonXZ(seed2D.X, seed2D.Y, outline, n))
             {
                 seed2D = default;
                 for (int attempt = 0; attempt < 100; attempt++)
                 {
                     float sx = minX + (float)rng.NextDouble() * (maxX - minX);
                     float sz = minZ + (float)rng.NextDouble() * (maxZ - minZ);
-                    if (PointInPolygonXZ(sx, sz, pts, n))
+                    if (PointInPolygonXZ(sx, sz, outline, n))
                     {
                         seed2D = new Vector2(sx, sz);
                         break;
@@ -225,7 +231,9 @@ namespace Freefall.PCG
                 if (seed2D == default) return SamplePointSet.Empty();
             }
 
-            accepted.Add(new Vector3(seed2D.X, 0, seed2D.Y));
+            ax[0] = seed2D.X;
+            az[0] = seed2D.Y;
+            count = 1;
             active.Add(0);
             int gx = (int)((seed2D.X - minX) / cellSize);
             int gz = (int)((seed2D.Y - minZ) / cellSize);
@@ -235,15 +243,16 @@ namespace Freefall.PCG
             while (active.Count > 0)
             {
                 int idx = rng.Next(active.Count);
-                var current = accepted[active[idx]];
+                int currentIndex = active[idx];
+                float currentX = ax[currentIndex], currentZ = az[currentIndex];
                 bool found = false;
 
                 for (int j = 0; j < k; j++)
                 {
                     float angle = (float)(rng.NextDouble() * Math.PI * 2);
                     float dist = r + (float)rng.NextDouble() * r;
-                    float cx = current.X + MathF.Cos(angle) * dist;
-                    float cz = current.Z + MathF.Sin(angle) * dist;
+                    float cx = currentX + MathF.Cos(angle) * dist;
+                    float cz = currentZ + MathF.Sin(angle) * dist;
 
                     if (cx < minX || cx > maxX || cz < minZ || cz > maxZ)
                         continue;
@@ -253,29 +262,25 @@ namespace Freefall.PCG
                     if (ci < 0 || ci >= gridW || cj < 0 || cj >= gridH)
                         continue;
 
-                    // Check neighbors in 5x5 grid window
-                    bool tooClose = false;
-                    int i0 = Math.Max(0, ci - 2), i1 = Math.Min(gridW - 1, ci + 2);
-                    int j0 = Math.Max(0, cj - 2), j1 = Math.Min(gridH - 1, cj + 2);
-                    for (int ni = i0; ni <= i1 && !tooClose; ni++)
+                    // Any accepted point within r in the 5x5 cells round it? The 3x3 nearest first, where a point too close
+                    // nearly always is, then the ring round them: the same answer in any order, sooner for the many
+                    // candidates turned down
+                    if (TooClose(grid, gridW, ax, az, cx, cz, rr, Math.Max(0, ci - 1), Math.Min(gridW - 1, ci + 1),
+                                 Math.Max(0, cj - 1), Math.Min(gridH - 1, cj + 1), -1, 0, 0)
+                        || TooClose(grid, gridW, ax, az, cx, cz, rr, Math.Max(0, ci - 2), Math.Min(gridW - 1, ci + 2),
+                                    Math.Max(0, cj - 2), Math.Min(gridH - 1, cj + 2), 1, ci, cj))
+                        continue;
+                    if (!PointInPolygonXZ(cx, cz, outline, n)) continue;
+
+                    int newIdx = count;
+                    if (count == ax.Length)
                     {
-                        for (int nj = j0; nj <= j1 && !tooClose; nj++)
-                        {
-                            int si = grid[nj * gridW + ni];
-                            if (si < 0) continue;
-                            var s = accepted[si];
-                            float dx = cx - s.X;
-                            float dz = cz - s.Z;
-                            if (dx * dx + dz * dz < r * r)
-                                tooClose = true;
-                        }
+                        Array.Resize(ref ax, count * 2);
+                        Array.Resize(ref az, count * 2);
                     }
-
-                    if (tooClose) continue;
-                    if (!PointInPolygonXZ(cx, cz, pts, n)) continue;
-
-                    int newIdx = accepted.Count;
-                    accepted.Add(new Vector3(cx, 0, cz));
+                    ax[count] = cx;
+                    az[count] = cz;
+                    count++;
                     active.Add(newIdx);
                     grid[cj * gridW + ci] = newIdx;
                     found = true;
@@ -285,27 +290,72 @@ namespace Freefall.PCG
                     active.RemoveAt(idx);
             }
 
-            var rotations = new List<Quaternion>(accepted.Count);
-            for (int i = 0; i < accepted.Count; i++)
+            var accepted = new List<Vector3>(count);
+            var rotations = new List<Quaternion>(count);
+            for (int i = 0; i < count; i++)
+            {
+                accepted.Add(new Vector3(ax[i], 0, az[i]));
                 rotations.Add(Quaternion.Identity);
+            }
 
             return BuildResult(accepted, rotations);
         }
 
         /// <summary>
+        /// Whether an accepted point lies nearer than r (rr = r * r) to (cx, cz) in the grid cells i0..i1 by j0..j1, leaving
+        /// out those within <paramref name="skip"/> cells of (si, sj) (skip -1: none).
+        /// </summary>
+        private static bool TooClose(int[] grid, int gridW, float[] ax, float[] az, float cx, float cz, float rr,
+                                     int i0, int i1, int j0, int j1, int skip, int si, int sj)
+        {
+            for (int nj = j0; nj <= j1; nj++)
+            {
+                int row = nj * gridW;
+                bool innerRow = Math.Abs(nj - sj) <= skip;
+                for (int ni = i0; ni <= i1; ni++)
+                {
+                    if (innerRow && Math.Abs(ni - si) <= skip) continue;
+                    int s = grid[row + ni];
+                    if (s < 0) continue;
+                    float dx = cx - ax[s];
+                    float dz = cz - az[s];
+                    if (dx * dx + dz * dz < rr)
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>
         /// Ray-cast point-in-polygon test on the XZ plane.
         /// </summary>
-        private static bool PointInPolygonXZ(float px, float pz, IList<Vector3> polygon, int count)
+        private static bool PointInPolygonXZ(float px, float pz, Outline polygon, int count)
         {
+            // The outline's X and Z in arrays (taken once per run): the same sums as reading the spline's list, without
+            // four interface calls per edge for every candidate point of an area
+            var xs = polygon.X;
+            var zs = polygon.Z;
             bool inside = false;
             for (int i = 0, j = count - 1; i < count; j = i++)
             {
-                float iz = polygon[i].Z, jz = polygon[j].Z;
+                float iz = zs[i], jz = zs[j];
                 if ((iz > pz) != (jz > pz) &&
-                    px < (polygon[j].X - polygon[i].X) * (pz - iz) / (jz - iz) + polygon[i].X)
+                    px < (xs[j] - xs[i]) * (pz - iz) / (jz - iz) + xs[i])
                     inside = !inside;
             }
             return inside;
+        }
+
+        /// <summary>A control polygon's X and Z, for the point-in-polygon test.</summary>
+        private readonly struct Outline
+        {
+            public readonly float[] X, Z;
+            public Outline(IList<Vector3> points)
+            {
+                X = new float[points.Count];
+                Z = new float[points.Count];
+                for (int i = 0; i < points.Count; i++) { X[i] = points[i].X; Z[i] = points[i].Z; }
+            }
         }
 
         /// <summary>

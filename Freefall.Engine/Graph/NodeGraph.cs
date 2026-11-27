@@ -153,18 +153,137 @@ namespace Freefall.Graph
 
             // 3. Sort and execute
             var sorted = TopologicalSort();
+            bool anyParallel = false;
+            foreach (var node in sorted)
+                if (node is IParallelNode) { anyParallel = true; break; }
+
+            if (!anyParallel)
+            {
+                foreach (var node in sorted)
+                    Run(node);
+                return;
+            }
+
+            // Nodes marked IParallelNode (pure: their inputs, their own settings, read-only scene data) are worked out on
+            // workers, every one whose inputs are ready at once, in waves; the others run here, one by one in the sorted
+            // order, each after the waves that make its inputs. What each node puts out depends only on its inputs and its
+            // seed, and the nodes that touch the scene (spawning, project nodes) keep their order among themselves, so the
+            // result is the one a run in the sorted order gives. A wood's sixteen samplers and their filters run side by
+            // side instead of one after another (TestWorld, 2026-11-27).
+            var upstream = new Dictionary<Node, List<Node>>();
+            foreach (var connection in Connections)
+            {
+                if (connection.PortA == null || connection.PortB == null) continue;
+                bool aIsOutput = connection.PortA.Type == Port.InOut.Output;
+                var source = aIsOutput ? connection.PortA.Node : connection.PortB.Node;
+                var sink = aIsOutput ? connection.PortB.Node : connection.PortA.Node;
+                if (!upstream.TryGetValue(sink, out var list)) upstream[sink] = list = new List<Node>();
+                list.Add(source);
+            }
+
+            var done = new HashSet<Node>();
+            var pending = new List<Node>();
+            foreach (var node in sorted)
+                if (node is IParallelNode) pending.Add(node);
+            var wave = new List<Node>();
+            var waveTicks = new long[Math.Max(1, pending.Count)];
+            Action<int> body = i =>
+            {
+                long start = System.Diagnostics.Stopwatch.GetTimestamp();
+                Run(wave[i], profile: false);
+                waveTicks[i] = System.Diagnostics.Stopwatch.GetTimestamp() - start;
+            };
+
+            bool Ready(Node node)
+            {
+                if (!upstream.TryGetValue(node, out var ups)) return true;
+                foreach (var up in ups)
+                    if (!done.Contains(up)) return false;
+                return true;
+            }
+
+            // Every pending parallel node whose inputs are done, side by side; false when none was ready
+            bool RunWave()
+            {
+                wave.Clear();
+                for (int i = 0; i < pending.Count; i++)
+                    if (Ready(pending[i])) wave.Add(pending[i]);
+                if (wave.Count == 0) return false;
+                pending.RemoveAll(wave.Contains);
+                long start = System.Diagnostics.Stopwatch.GetTimestamp();
+                using (_parallelMarker.Auto(wave.Count))
+                    Freefall.ParallelWork.For(wave.Count, body);
+                WorkerStats.Wave(wave, waveTicks, System.Diagnostics.Stopwatch.GetTimestamp() - start);
+                foreach (var node in wave) done.Add(node);
+                return true;
+            }
+
             foreach (var node in sorted)
             {
-                try
+                if (node is IParallelNode) continue;
+                while (!Ready(node) && RunWave()) { }
+                Run(node);
+                done.Add(node);
+            }
+            while (RunWave()) { }
+        }
+
+        private static readonly ProfilerMarker _parallelMarker = ProfilerMarker.Get("Graph nodes on workers");
+
+        /// <summary>
+        /// What the nodes run on workers (IParallelNode) cost since the last <see cref="Take"/>, for a scene load's report:
+        /// their wall time, the time in each node type's Process summed over the threads, and each wave's longest node
+        /// summed (the least the waves could take with threads to spare). Wall near that sum: the longest nodes are the
+        /// limit; wall well above it: threads were short. Main thread.
+        /// </summary>
+        public static class WorkerStats
+        {
+            private static readonly Dictionary<string, long> s_byType = new();
+            private static long s_wall, s_longest, s_waves;
+
+            internal static void Wave(List<Node> wave, long[] ticks, long wall)
+            {
+                long longest = 0;
+                for (int i = 0; i < wave.Count; i++)
                 {
-                    // One profiler section per node type (interned by name, so no Type is held)
-                    using var _ = ProfilerMarker.Get(node.GetType().Name).Auto();
+                    longest = Math.Max(longest, ticks[i]);
+                    string type = wave[i].GetType().Name;
+                    s_byType[type] = s_byType.GetValueOrDefault(type) + ticks[i];
+                }
+                s_wall += wall;
+                s_longest += longest;
+                s_waves++;
+            }
+
+            /// <summary>The figures so far in ms (wall, longest per wave summed, waves, work by type), then starts over.</summary>
+            public static (double WallMs, double LongestMs, long Waves, Dictionary<string, double> WorkMs) Take()
+            {
+                double ms(long t) => t * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                var byType = new Dictionary<string, double>();
+                foreach (var (type, t) in s_byType) byType[type] = ms(t);
+                var result = (ms(s_wall), ms(s_longest), s_waves, byType);
+                s_byType.Clear();
+                s_wall = s_longest = s_waves = 0;
+                return result;
+            }
+        }
+
+        private static void Run(Node node, bool profile = true)
+        {
+            try
+            {
+                if (!profile)
+                {
                     node.Process();
+                    return;
                 }
-                catch (Exception e)
-                {
-                    Debug.Log($"[Graph] Node {node.GetType().Name} (ID:{node.ID}) failed: {e.Message}");
-                }
+                // One profiler section per node type (interned by name, so no Type is held)
+                using var _ = ProfilerMarker.Get(node.GetType().Name).Auto();
+                node.Process();
+            }
+            catch (Exception e)
+            {
+                Debug.Log($"[Graph] Node {node.GetType().Name} (ID:{node.ID}) failed: {e.Message}");
             }
         }
 

@@ -190,9 +190,15 @@ namespace Freefall.Components
         /// Distance from worldPos to the edge of the stamp's full-strength core (negative inside).
         /// Unlike GetDistance(p) - Radius this follows the spline's per-point width.
         /// </summary>
-        public float GetEdgeDistance(Vector3 worldPos)
+        public float GetEdgeDistance(Vector3 worldPos) => GetEdgeDistance(worldPos, null);
+
+        /// <summary>
+        /// As <see cref="GetEdgeDistance(Vector3)"/>, with the stamp's <see cref="OutlineSamples"/> taken earlier (bit for bit
+        /// the same answer while the stamp and its spline stay where they were): for asking about many points.
+        /// </summary>
+        public float GetEdgeDistance(Vector3 worldPos, Vector3[]? outline)
         {
-            float distance = GetDistance(worldPos, out float width);
+            float distance = GetDistance(worldPos, out float width, outline);
             return distance - Radius * width;
         }
 
@@ -205,11 +211,13 @@ namespace Freefall.Components
         /// As GetDistance, also returning the spline's width multiplier at the nearest point
         /// (1 for radial stamps): Radius and Falloff are scaled by it there.
         /// </summary>
-        public float GetDistance(Vector3 worldPos, out float width)
+        public float GetDistance(Vector3 worldPos, out float width) => GetDistance(worldPos, out width, null);
+
+        private float GetDistance(Vector3 worldPos, out float width, Vector3[]? outline)
         {
             width = 1f;
             if (IsSplineMode)
-                return GetDistanceToSpline(worldPos, out width);
+                return GetDistanceToSpline(worldPos, out width, outline);
 
             var center = Transform?.WorldPosition ?? Vector3.Zero;
             float dx = worldPos.X - center.X;
@@ -264,13 +272,32 @@ namespace Freefall.Components
             return (Transform?.WorldPosition.Y ?? 0f) + heightOffset;
         }
 
-        private float GetDistanceToSpline(Vector3 worldPos, out float width)
+        /// <summary>Samples along the spline that the edge distance's search and inside test take (t = i / this).</summary>
+        private const int OutlineSampleCount = 64;
+
+        /// <summary>
+        /// The spline in world space at t = i / 64, i = 0..64: the points <see cref="GetEdgeDistance(Vector3)"/> works out on
+        /// every call (its nearest-point search and, for a closed spline, the inside test), or null when the stamp is not on
+        /// a spline. Pass them back to <see cref="GetEdgeDistance(Vector3, Vector3[])"/> to ask about many points: the answers
+        /// are the same bit for bit as long as the stamp, its spline and the transforms above it do not change in between.
+        /// ExcludeStamps keeps them for a batch of PCG runs (StampCache).
+        /// </summary>
+        public Vector3[]? OutlineSamples()
         {
-            float nearestT = FindNearestT(worldPos, 64);
+            if (!IsSplineMode) return null;
+            var points = new Vector3[OutlineSampleCount + 1];
+            for (int i = 0; i <= OutlineSampleCount; i++)
+                points[i] = _cachedSpline.GetWorldPoint((float)i / OutlineSampleCount);
+            return points;
+        }
+
+        private float GetDistanceToSpline(Vector3 worldPos, out float width, Vector3[]? outline)
+        {
+            float nearestT = FindNearestT(worldPos, OutlineSampleCount, outline);
             width = _cachedSpline.GetWidth(nearestT);
 
             // Closed splines are filled areas on the GPU (terrain_stamp_overlay / height bake): match that here
-            if (_cachedSpline.Closed && IsInsideClosedSpline(worldPos))
+            if (_cachedSpline.Closed && IsInsideClosedSpline(worldPos, outline))
                 return 0f;
 
             var nearestPoint = _cachedSpline.GetWorldPoint(nearestT);
@@ -279,14 +306,15 @@ namespace Freefall.Components
             return MathF.Sqrt(dx * dx + dz * dz);
         }
 
-        private bool IsInsideClosedSpline(Vector3 worldPos)
+        // outline: OutlineSamples() or null (worked out here)
+        private bool IsInsideClosedSpline(Vector3 worldPos, Vector3[]? outline)
         {
-            const int samples = 64;
+            const int samples = OutlineSampleCount;
             bool inside = false;
-            var prev = _cachedSpline.GetWorldPoint(1f);
+            var prev = outline != null ? outline[samples] : _cachedSpline.GetWorldPoint(1f);
             for (int i = 0; i < samples; i++)
             {
-                var cur = _cachedSpline.GetWorldPoint((float)i / samples);
+                var cur = outline != null ? outline[i] : _cachedSpline.GetWorldPoint((float)i / samples);
                 if ((cur.Z > worldPos.Z) != (prev.Z > worldPos.Z) &&
                     worldPos.X < (prev.X - cur.X) * (worldPos.Z - cur.Z) / (prev.Z - cur.Z) + cur.X)
                     inside = !inside;
@@ -295,15 +323,17 @@ namespace Freefall.Components
             return inside;
         }
 
-        private float FindNearestT(Vector3 worldPos, int samples)
+        // outline: OutlineSamples() (taken with samples = OutlineSampleCount) or null
+        private float FindNearestT(Vector3 worldPos, int samples, Vector3[]? outline = null)
         {
             float bestT = 0f;
             float bestDist = float.MaxValue;
+            if (samples != OutlineSampleCount) outline = null;
 
             for (int i = 0; i <= samples; i++)
             {
                 float t = (float)i / samples;
-                var p = _cachedSpline.GetWorldPoint(t);
+                var p = outline != null ? outline[i] : _cachedSpline.GetWorldPoint(t);
                 float dx = worldPos.X - p.X;
                 float dz = worldPos.Z - p.Z;
                 float dist = dx * dx + dz * dz;

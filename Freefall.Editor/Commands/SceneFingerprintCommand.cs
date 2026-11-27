@@ -9,6 +9,8 @@ namespace Freefall.Editor.Commands
     /// can be compared entity by entity to find a generator whose output is not reproducible.
     /// 'exact' covers every bit of the world matrices; 'coarse' only positions rounded to a centimetre,
     /// so a difference in 'exact' alone is float noise.
+    /// ?under=&lt;uid&gt; lists the children of that entity instead of the top-level entities (the records of a generator
+    /// below it under the child it lies in), to find which part of a large group differs.
     /// </summary>
     [CommandRoute("GET", "/api/scene/fingerprint")]
     public class SceneFingerprintCommand : EditorCommand
@@ -23,12 +25,35 @@ namespace Freefall.Editor.Commands
             ulong totalExact = 0, totalCoarse = 0;
             var sums = new System.Collections.Generic.Dictionary<Entity, Sum>();
 
-            foreach (var entity in EntityManager.Entities)
+            // The entities summed one by one: the top-level ones, or the children of ?under=<uid>
+            Entity? under = null;
+            var qs = CommandHelpers.ParseQueryString(context.Path);
+            if (qs.TryGetValue("under", out var underText))
             {
-                if (entity.Transform?.Parent != null) continue;
-                var sum = new Sum();
-                Visit(entity.Transform, sum);
-                sums[entity] = sum;
+                if (!ulong.TryParse(underText, out var underUid) || CommandHelpers.FindEntityByUid(underUid) is not { } found)
+                    return CommandResult.NotFound($"No entity with uid {underText}");
+                under = found;
+            }
+
+            if (under == null)
+            {
+                foreach (var entity in EntityManager.Entities)
+                {
+                    if (entity.Transform?.Parent != null) continue;
+                    var sum = new Sum();
+                    Visit(entity.Transform, sum);
+                    sums[entity] = sum;
+                }
+            }
+            else
+            {
+                for (int i = 0; i < under.Transform.Count; i++)
+                {
+                    if (under.Transform.GetChild(i)?.Entity is not { } child) continue;
+                    var sum = new Sum();
+                    Visit(child.Transform, sum);
+                    sums[child] = sum;
+                }
             }
 
             // The world cells' records count under their generator's top-level entity, each with the matrix its entity
@@ -37,7 +62,7 @@ namespace Freefall.Editor.Commands
             Freefall.World.WorldCells.VisitRecords((owner, mesh, world) =>
             {
                 var top = owner?.Entity?.Transform;
-                while (top?.Parent != null) top = top.Parent;
+                while (top?.Parent != null && top.Parent.Entity != under) top = top.Parent;
                 if (top?.Entity == null || !sums.TryGetValue(top.Entity, out var sum)) return;
                 Add(sum, mesh, world);
             });

@@ -180,6 +180,16 @@ namespace Freefall.Graph
         }
     }
 
+    /// <summary>
+    /// A node that may run on a worker thread, side by side with other such nodes of the same graph run
+    /// (<see cref="NodeGraph.Execute"/>): its Process reads only its inputs, its own settings and seed, and scene data that
+    /// nothing changes during a run (a spline's points, terrain heights and holes), and writes only its own outputs. It
+    /// makes, moves or destroys nothing, touches no shared cache and calls nothing that must run on the main thread. A node
+    /// that spawns, reads entities or components other than through such read-only data, or keeps state across nodes is
+    /// not one: it runs on the main thread in the graph's order.
+    /// </summary>
+    public interface IParallelNode { }
+
     public enum ShowBackingValue
     {
         Never,
