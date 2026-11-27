@@ -34,7 +34,7 @@ namespace Freefall.Components
     /// once as frozen all over, a step of the ice (Weather.IceStep) then only opens and closes holes in it (see Update).
     /// </summary>
     [Icon("icon_ocean.png")]
-    public class WaterBody : Component, IDraw, IUpdate
+    public class WaterBody : Component
     {
         [Category("Shape")]
         [ValueRange(0.5f, 100f)]
@@ -126,8 +126,19 @@ namespace Freefall.Components
         public const float MaxSeaBlend = 150f;
 
         private Material _material = null!;
-        private readonly MaterialBlock _params = new MaterialBlock();
         private Mesh? _mesh;
+
+        // Its draw (Graphics.WaterBodySystem): registered once with CommandBuffer.AddPersistent and again only when the
+        // surface, the material's effect or Enabled changes; its own values in an instance slot (water.fx struct
+        // Instance), written when they change. Until 2026-11-27 an IDraw that filled a WaterData block and enqueued the
+        // mesh every frame: 11 us of CPU a water, 1 ms a frame for TestWorld's 99
+        private DrawGroup? _drawGroup;
+        private bool _registered;
+        private bool _drawDirty = true;
+        private int _instanceSlot;
+        private bool _slotDirty = true;
+        private float _slotIce = float.NaN;
+        private int _iceOffset = -1;          // the Ice member's byte offset in the slot (-1 = not written yet)
         private bool _meshDirty = true;
         private Spline? _spline;
 
@@ -143,7 +154,6 @@ namespace Freefall.Components
         /// </summary>
         private const float ChunkSize = 32f;
         private OceanRenderer? _ocean;
-        private DirectionalLight? _sunLight;
 
         // Where it meets the sea (MeetsSea): the mouth the sea is cut and calmed at (Graphics.RiverMouths), published
         // with the surface; _builtMouth is what the surface just built ends in (BuildRiver), null for none
@@ -181,7 +191,7 @@ namespace Freefall.Components
         // is no surface) over the farthest any cell lies: 0 at the shore, 1 in the middle of the open water. By the depth
         // instead, a lake whose bed is flat froze everywhere at once, in blotches where the edge's noise tipped it
         // (user, 2026-10-23: "looks roughed in"). Made on a worker when the surface is built; water.fx reads it as a
-        // texture (WaterData.ShoreField), the ice collider the array.
+        // texture (water.fx Instance.ShoreField), the ice collider the array.
         private const int ShoreCellsMax = 512;
 
         private sealed class ShoreField
@@ -235,60 +245,10 @@ namespace Freefall.Components
         private PhysX.Cooking? _iceCooking;
         private static int _iceTakeTick = -1;
 
-        [StructLayout(LayoutKind.Sequential)]
-        public struct WaterData
-        {
-            public float Time;
-            public float FlowSpeed;
-            public float RippleStrength;
-            public float RippleSize;
-            public Vector3 WaterColor;
-            public float Visibility;
-            public Vector3 ShallowColor;
-            public float RefractionStrength;
-            public Vector3 SunDirection;
-            public float SunIntensity;
-            public Vector3 SunColor;
-            public float EdgeFoam;
-            public float RapidsFoam;
-            public uint SlopeSRV;
-            public uint NoiseSRV;
-            public uint DepthGBufferSRV;
-            public uint CompositeSRV;
-            public float InvViewportWidth;
-            public float InvViewportHeight;
-            public float TileScaleA;
-            public float TileScaleB;
-            public uint BandA;
-            public uint BandB;
-            public float Flowing;       // 1 = open spline (river), 0 = closed (lake)
-            public float Ice;           // WaterBody.Ice
-            public float SnowCover;     // Weather.SnowCover: snow lies on the ice
-            public uint ShoreField;     // Texture2D<float>: the share of the way from the shore to the middle (0 = none yet)
-            public float ShoreOriginX;  // world xz of the field's corner, and the metres it spans
-            public float ShoreOriginZ;
-            public float ShoreSizeX;
-            public float ShoreSizeZ;
-            public float SnowAlongX;    // Weather.SnowLaidAlong: the way the snow's drifts on the ice run
-            public float SnowAlongZ;
-            public uint NearestDepthSRV;    // WaterReflections: the nearest-depth pyramid (0 = no screen-space reflections)
-            public uint NearestDepthMips;
-            public uint SceneColourSRV;     // WaterReflections: the composite snapshot as a pyramid, half size and down
-            public uint SceneColourMips;
-            public uint RipplesSRV;        // Graphics.WaterRipples: the ripples round the camera (0 = still)
-            public float RipplesOriginX;   // the ripple grid's corner (world xz) and the metres it spans
-            public float RipplesOriginZ;
-            public float RipplesSpan;
-            public uint HullsSRV;          // Graphics.WaterHulls: where hulls keep the water out (0 = none)
-            public uint HullCount;
-            public float _hullPad0, _hullPad1;
-        }
-
         protected override void Awake()
         {
             _material = new Material(Assets.InternalAssets.WaterEffect);
             _spline = Entity.GetComponent<Spline>();
-            _sunLight = EntityManager.FindComponent<DirectionalLight>();
             MessageDispatcher.AddListener(EngineMsg.SplineChanged, OnSplineChanged);
             RiverMouths.SeaLevelChanged += OnSeaLevelChanged;
             Transform?.OnChanged += OnSeaLevelChanged;   // moved: its mouth is somewhere else
@@ -325,10 +285,18 @@ namespace Freefall.Components
             Engine.Device.DeferDispose(_shoreTexture);
             _shoreTexture = null;
 
-            // Deferred: a draw enqueued earlier this frame and frames still in flight reference the mesh
+            // Its draw out at the next pass, its slot back once the frames in flight are done with it
+            Unregister();
+            if (_instanceSlot > 0) InstanceData.Release(_instanceSlot);
+            _instanceSlot = 0;
+
+            // Deferred: the draw's last frames in flight reference the mesh
             Engine.Device.DeferDispose(_mesh);
             _mesh = null;
         }
+
+        // Moved to another entity (prefab hydration): its draw names the old entity's transform slot
+        protected internal override void OnAttached() => _drawDirty = true;
 
         private void OnSplineChanged(Message msg)
         {
@@ -350,21 +318,162 @@ namespace Freefall.Components
         public float Ice => Weather.ShownIce(_ice);
 
         /// <summary>
-        /// In play: the ice collider follows the ice. Its height field is made and cooked once per surface and shore field,
-        /// on a worker, frozen all over (IceField); a step of the ice then only opens and closes the cells it changes
+        /// A frame of this water, from Graphics.WaterBodySystem (main thread, editor and play): the surface built again
+        /// when it changed, the shore field taken when its worker is done, the ice stepped once per weather update, and
+        /// its draw kept up (registered again only when it changed, the instance slot written when a value did).
+        /// In play the ice collider follows the ice too. Its height field is made and cooked once per surface and shore
+        /// field, on a worker, frozen all over (IceField); a step of the ice then only opens and closes the cells it changes
         /// (FollowIce). Until 2026-10-24 every water body walked its surface and cooked its collider on the main thread at
         /// every step of the ice (every 12 s while it freezes): frames of 170-250 ms in Eldermoor. Until 2026-10-30 a
         /// worker cooked a triangle mesh of what holds at every such step.
         /// </summary>
-        public void Update()
+        /// <remarks>
+        /// In two halves, so the system steps every water on workers (ParallelWork.For) and only the few with work for the
+        /// main thread there: <see cref="StepShared"/> (any thread) steps the ice and writes it into the slot and says
+        /// whether there is more; <see cref="StepMain"/> (main thread) then does the rest: the surface, the shore field's
+        /// texture, the ice collider (PhysX) and the draw's registration.
+        /// </remarks>
+        internal bool StepShared()
         {
-            if (Engine.IsEditor) return;
+            if (_material == null) return false;   // not awake yet
+            if (!Enabled) return _registered;      // its draw goes (main thread)
+
+            // The ice by the weather at this water's height, once per weather update
+            if (_iceTick != Weather.UpdatedTick)
+            {
+                _iceTick = Weather.UpdatedTick;
+                _ice = Weather.StepIce(_ice, _iceHeight);
+            }
+
+            if (_meshDirty || _drawDirty || _slotDirty || _shoreTask is { IsCompleted: true }) return true;
+            // In play, with the shore field made (the ice waits for it): its collider, when it has something to do
+            if (!Engine.IsEditor && _shoreTask == null && IceColliderDue()) return true;
+            if (_registered) WriteIce();
+            return false;
+        }
+
+        /// <summary>The main-thread half of a frame, when <see cref="StepShared"/> said there is one.</summary>
+        internal void StepMain()
+        {
+            if (_material == null) return;
+            if (!Enabled)
+            {
+                Unregister();
+                return;
+            }
+
+            _spline ??= Entity.GetComponent<Spline>();
             if (_meshDirty) RebuildMesh();
             TakeShoreField();
-            if (_shoreTask != null) return;     // the shore field is still being made: the ice waits for it
-            if (_iceFieldDirty) StartIceField();
-            TakeIceField();
-            if (_iceField != null) FollowIce(MathF.Round(Ice / Weather.IceStep) * Weather.IceStep);
+
+            if (!Engine.IsEditor && _shoreTask == null)
+            {
+                if (_iceFieldDirty) StartIceField();
+                TakeIceField();
+                if (_iceField != null) FollowIce(IceColliderLevel);
+            }
+
+            if (_drawDirty) Register();
+            if (!_registered) return;
+            if (_slotDirty) WriteSlot();
+            else WriteIce();
+        }
+
+        // The ice level the collider follows: Ice in its steps (Weather.IceStep)
+        private float IceColliderLevel => MathF.Round(Ice / Weather.IceStep) * Weather.IceStep;
+
+        // Whether the ice collider has work this frame: a field to make or take, or a level or presence to follow
+        // (FollowIce does nothing otherwise)
+        private bool IceColliderDue() =>
+            _iceFieldDirty || _iceCook is { IsCompleted: true }
+            || (_iceField != null && (IceColliderLevel != _iceLevel || (_iceHolding > 0) != _iceInScene));
+
+        // The slot's Ice when it changed (InstanceData.Write takes its own lock: any thread)
+        private void WriteIce()
+        {
+            float ice = Ice;
+            if (ice == _slotIce || _iceOffset < 0) return;
+            InstanceData.Write(_instanceSlot, _iceOffset, ice);
+            _slotIce = ice;
+        }
+
+        /// <summary>A rebuild of every water's draw at the next frame (Material.EffectChanged: a recompile or swap).</summary>
+        internal void InvalidateDraw() => _drawDirty = true;
+
+        // Its draw as it is now: out, and in again with the current surface, material and transform. Persistent records
+        // go into their batches at the next pass execution (CommandBuffer.FlushPersistent), a removal before an add
+        private void Register()
+        {
+            _drawDirty = false;
+            Unregister();
+            var mesh = _mesh;
+            if (mesh == null || IsDestroyed || Transform == null) return;
+            int transformSlot = Transform.TransformSlot;
+            if (transformSlot < 0)
+            {
+                _drawDirty = true;   // the transform buffer has no slot for it yet: the next frame
+                return;
+            }
+            if (_instanceSlot == 0) _instanceSlot = InstanceData.Allocate();
+            WriteSlot();
+
+            var group = _drawGroup ??= new DrawGroup(mesh.MeshParts.Count);
+            for (int i = 0; i < mesh.MeshParts.Count; i++)
+            {
+                if (mesh.MeshParts[i].Enabled)
+                    CommandBuffer.AddPersistent(group, mesh, i, _material, null!, transformSlot, instanceSlot: _instanceSlot,
+                                                noPointShadow: true, noSkyCapture: true);
+            }
+            _registered = true;
+        }
+
+        private void Unregister()
+        {
+            if (!_registered || _drawGroup == null) return;
+            CommandBuffer.RemovePersistent(_drawGroup);
+            _registered = false;
+        }
+
+        // Its own values into its instance slot, in the effect's layout (water.fx struct Instance): the defaults first,
+        // so a member it does not know still reads sensibly after a recompile
+        private void WriteSlot()
+        {
+            _slotDirty = false;
+            var layout = _material.Effect?.InstanceParams;
+            if (_instanceSlot == 0 || layout == null) return;
+            InstanceData.WriteDefaults(_instanceSlot, layout);
+            _iceOffset = -1;
+            foreach (var member in layout)
+            {
+                Vector4 value;
+                switch (member.Name)
+                {
+                    case "FlowSpeed": value = new Vector4(FlowSpeed, 0f, 0f, 0f); break;
+                    case "RippleStrength": value = new Vector4(RippleStrength, 0f, 0f, 0f); break;
+                    case "RippleSize": value = new Vector4(RippleSize, 0f, 0f, 0f); break;
+                    case "WaterColor": value = new Vector4(WaterColor.R, WaterColor.G, WaterColor.B, 0f); break;
+                    case "Visibility": value = new Vector4(Visibility, 0f, 0f, 0f); break;
+                    case "ShallowColor": value = new Vector4(ShallowColor.R, ShallowColor.G, ShallowColor.B, 0f); break;
+                    case "RefractionStrength": value = new Vector4(RefractionStrength, 0f, 0f, 0f); break;
+                    case "EdgeFoam": value = new Vector4(EdgeFoam, 0f, 0f, 0f); break;
+                    case "RapidsFoam": value = new Vector4(RapidsFoam, 0f, 0f, 0f); break;
+                    case "Flowing": value = new Vector4(_spline != null && !_spline.Closed ? 1f : 0f, 0f, 0f, 0f); break;
+                    case "Ice":
+                        _slotIce = Ice;
+                        _iceOffset = member.Offset;
+                        value = new Vector4(_slotIce, 0f, 0f, 0f);
+                        break;
+                    case "ShoreField": value = new Vector4(_shoreTexture?.BindlessIndex ?? 0u, 0f, 0f, 0f); break;
+                    case "ShoreOrigin": value = new Vector4(_shore?.Origin.X ?? 0f, _shore?.Origin.Y ?? 0f, 0f, 0f); break;
+                    case "ShoreSize":
+                        value = _shore != null
+                            ? new Vector4(_shore.Width * _shore.Cell, _shore.Height * _shore.Cell, 0f, 0f)
+                            : new Vector4(1f, 1f, 0f, 0f);
+                        break;
+                    default: continue;
+                }
+                InstanceData.Write(_instanceSlot, member, value);
+            }
         }
 
         // The ice over the surface just built, made and cooked on a worker (the shore field and the surface arrays are
@@ -595,6 +704,7 @@ namespace Freefall.Components
         {
             if (_shoreTask is not { IsCompleted: true } task) return;
             _shoreTask = null;
+            _slotDirty = true;   // the draw reads the new field from the instance slot
             _shore = task.IsCompletedSuccessfully ? task.Result : null;
             Engine.Device.DeferDispose(_shoreTexture);
             _shoreTexture = null;
@@ -712,6 +822,8 @@ namespace Freefall.Components
         {
             _meshDirty = false;
             _iceFieldDirty = true;   // over the new surface
+            _drawDirty = true;       // its draw names the old mesh: out now (the mesh goes after the frames in flight), in again
+            Unregister();
             Engine.Device.DeferDispose(_mesh);
             _mesh = null;
             _surfacePoints = Array.Empty<Vector3>();
@@ -1611,118 +1723,17 @@ namespace Freefall.Components
             }
         }
 
-        public void Draw()
-        {
-            if (!Enabled) return;
-            if (_material == null) return;
-
-            // Lazy lookups: the ocean (ripple textures) may be created after this component
-            _ocean ??= EntityManager.FindComponent<OceanRenderer>();
-            _sunLight ??= EntityManager.FindComponent<DirectionalLight>();
-            _spline ??= Entity.GetComponent<Spline>();
-
-            if (_meshDirty) RebuildMesh();
-            TakeShoreField();
-            var mesh = _mesh;
-            if (mesh == null) return;
-
-            // The ice by the weather at this water's height, once per weather update
-            if (_iceTick != Weather.UpdatedTick)
-            {
-                _iceTick = Weather.UpdatedTick;
-                _ice = Weather.StepIce(_ice, _iceHeight);
-            }
-
-            // Out of the camera's view: nothing to fill in or enqueue (and no reflection pyramids asked for). Every water did
-            // it every frame, seen or not: TestWorld's 53 took 0.78 ms of CPU a frame with one in view (2026-11-16). The
-            // ice above still steps for all of them
-            if (!InView(mesh)) return;
-
-            var sunDir = Vector3.UnitY;
-            var sunColor = Vector3.One;
-            float sunIntensity = 1.0f;
-            if (_sunLight != null)
-            {
-                sunDir = Vector3.Transform(Vector3.UnitZ, _sunLight.Entity.Transform.Rotation);
-                sunColor = new Vector3(_sunLight.Color.R, _sunLight.Color.G, _sunLight.Color.B);
-                sunIntensity = _sunLight.Intensity;
-            }
-
-            // Ripples: the two finest bands of the ocean simulation
-            var fft = _ocean?.FFT;
-            RippleBands(out uint bandA, out uint bandB, out float tileA, out float tileB);
-
-            var depth = DeferredRenderer.Current?.DepthGBuffer;
-            // The scene in the water (water.fx WaterScreenReflection): the renderer makes what it reads on frames a water
-            // asks; none on the first (the pyramids come with the next frame) or with the setting off
-            WaterReflections? reflections = null;
-            if (Engine.Settings.ScreenSpaceReflections)
-            {
-                WaterReflections.Want();
-                reflections = DeferredRenderer.Current?.WaterReflections;
-            }
-
-            _params.SetParameter("WaterData", new WaterData
-            {
-                Time = Time.TotalTime,
-                FlowSpeed = FlowSpeed,
-                RippleStrength = RippleStrength,
-                RippleSize = RippleSize,
-                WaterColor = new Vector3(WaterColor.R, WaterColor.G, WaterColor.B),
-                Visibility = Visibility,
-                ShallowColor = new Vector3(ShallowColor.R, ShallowColor.G, ShallowColor.B),
-                RefractionStrength = RefractionStrength,
-                SunDirection = sunDir,
-                SunIntensity = sunIntensity,
-                SunColor = sunColor,
-                EdgeFoam = EdgeFoam,
-                RapidsFoam = RapidsFoam,
-                SlopeSRV = fft?.SlopeSRV ?? 0,
-                NoiseSRV = fft?.NoiseSRV ?? 0,
-                DepthGBufferSRV = depth?.BindlessIndex ?? 0,
-                CompositeSRV = DeferredRenderer.Current?.CompositeSnapshot?.BindlessIndex ?? 0,
-                InvViewportWidth = 1.0f / MathF.Max(1, depth?.Native.Description.Width ?? 1920),
-                InvViewportHeight = 1.0f / MathF.Max(1, depth?.Native.Description.Height ?? 1080),
-                TileScaleA = tileA,
-                TileScaleB = tileB,
-                BandA = bandA,
-                BandB = bandB,
-                Flowing = _spline != null && !_spline.Closed ? 1f : 0f,
-                Ice = Ice,
-                SnowCover = Weather.SnowCover,
-                ShoreField = _shoreTexture?.BindlessIndex ?? 0u,
-                ShoreOriginX = _shore?.Origin.X ?? 0f,
-                ShoreOriginZ = _shore?.Origin.Y ?? 0f,
-                ShoreSizeX = _shore != null ? _shore.Width * _shore.Cell : 1f,
-                ShoreSizeZ = _shore != null ? _shore.Height * _shore.Cell : 1f,
-                SnowAlongX = Weather.SnowLaidAlong.X,
-                SnowAlongZ = Weather.SnowLaidAlong.Y,
-                NearestDepthSRV = reflections?.NearestDepthSrv ?? 0u,
-                NearestDepthMips = reflections?.NearestDepthMips ?? 0u,
-                SceneColourSRV = reflections?.ColourSrv ?? 0u,
-                SceneColourMips = reflections?.ColourMipCount ?? 0u,
-                RipplesSRV = WaterRipples.Srv,
-                RipplesOriginX = WaterRipples.Origin.X,
-                RipplesOriginZ = WaterRipples.Origin.Y,
-                RipplesSpan = WaterRipples.Span,
-                HullsSRV = WaterHulls.Srv,
-                HullCount = WaterHulls.Count,
-            });
-
-            CommandBuffer.Enqueue(mesh, _material, _params, Transform.TransformSlot);
-        }
-
         // The two finest bands of the ocean simulation, which water.fx ripples the surface with, and their 1 / tile (m)
-        private void RippleBands(out uint bandA, out uint bandB, out float tileA, out float tileB)
+        internal static void RippleBands(OceanRenderer? ocean, out uint bandA, out uint bandB, out float tileA, out float tileB)
         {
             bandA = bandB = 0;
             tileA = tileB = 0f;
-            int bandCount = _ocean?.Bands.Count ?? 0;
-            if (_ocean?.FFT == null || bandCount == 0) return;
+            int bandCount = ocean?.Bands.Count ?? 0;
+            if (ocean?.FFT == null || bandCount == 0) return;
             bandB = (uint)(bandCount - 1);
             bandA = (uint)Math.Max(0, bandCount - 2);
-            tileA = 1.0f / _ocean.Bands[(int)bandA].LengthScale;
-            tileB = 1.0f / _ocean.Bands[(int)bandB].LengthScale;
+            tileA = 1.0f / ocean.Bands[(int)bandA].LengthScale;
+            tileB = 1.0f / ocean.Bands[(int)bandB].LengthScale;
         }
 
         /// <summary>
@@ -1736,7 +1747,7 @@ namespace Freefall.Components
             _ocean ??= EntityManager.FindComponent<OceanRenderer>();
             _spline ??= Entity.GetComponent<Spline>();
             if ((_spline != null && !_spline.Closed) || Ice > 0.3f) return false;
-            RippleBands(out uint bandA, out uint bandB, out float tileA, out float tileB);
+            RippleBands(_ocean, out uint bandA, out uint bandB, out float tileA, out float tileB);
             var fft = _ocean?.FFT;
             if (fft == null || fft.SlopeSRV == 0) return false;
             float size = MathF.Max(0.05f, RippleSize);
@@ -1753,9 +1764,15 @@ namespace Freefall.Components
         private static int _frustumTick = -1;
         private static Frustum _frustum;
 
-        /// <summary>The surface's bounds, in the world and a metre wider, touch the main camera's view (true without one).</summary>
-        private bool InView(Mesh mesh)
+        /// <summary>
+        /// Its surface's bounds, in the world and a metre wider, touch the main camera's view (true without one; false
+        /// with no surface or disabled). For the screen-space reflections, which are made only on frames a water in view
+        /// asks for them (WaterBodyRenderSystem); the draw itself is culled on the GPU.
+        /// </summary>
+        internal bool InView()
         {
+            var mesh = _mesh;
+            if (mesh == null || !Enabled || !_registered) return false;
             var camera = Camera.Main;
             if (camera == null) return true;
             if (_frustumTick != Engine.TickCount)

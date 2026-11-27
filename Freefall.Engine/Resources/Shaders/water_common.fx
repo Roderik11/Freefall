@@ -24,6 +24,31 @@ cbuffer ObjectConstants : register(b1)
     int CascadeCount;
     int _lightDebugMode;
     float2 _lightPad1;
+
+#ifdef WATER_FRAME_CONSTANTS
+    // water.fx: what every lake and river reads this frame, the same for all of them, set on the water effect once per
+    // rendered view by Graphics.WaterBodyRenderSystem (the material system puts each where reflection says it lies)
+    uint WaterSlopeSRV;                  // the ocean simulation's slope maps (Texture2DArray), 0 = flat water
+    uint WaterNoiseSRV;                  // its noise texture (Perlin + Worley)
+    uint WaterDepthGBufferSRV;           // this view's depth G-buffer
+    uint WaterCompositeSRV;              // this view's composite snapshot
+    float2 WaterInvViewportSize;
+    float WaterTileScaleA;               // 1 / tile size (m) of the two ripple bands
+    float WaterTileScaleB;
+    uint WaterBandA;
+    uint WaterBandB;
+    float WaterSnowCover;                // Graphics.Weather.SnowCover: the snow lies on the ice too
+    float2 WaterSnowAlong;               // Graphics.Weather.SnowLaidAlong: the way the snow's drifts on the ice run
+    uint WaterNearestDepthSRV;           // Graphics.WaterReflections (0 = no screen-space reflections)
+    uint WaterNearestDepthMips;
+    uint WaterSceneColourSRV;
+    uint WaterSceneColourMips;
+    uint WaterRipplesSRV;                // Graphics.WaterRipples: the ripples round the camera; 0 = still
+    float2 WaterRipplesOrigin;
+    float WaterRipplesSpan;
+    uint WaterHullsSRV;                  // Graphics.WaterHulls: where hulls keep the water out; 0 = none
+    uint WaterHullCount;
+#endif
 };
 
 SamplerComparisonState WaterShadowSampler : register(s3);

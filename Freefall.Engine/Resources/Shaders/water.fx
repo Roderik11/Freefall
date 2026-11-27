@@ -17,7 +17,7 @@ cbuffer PushConstants : register(b3)
     uint MaterialsIdx;              // 7: Index to materials buffer
     uint GlobalTransformBufferIdx;  // 8: Index to global TransformBuffer
     // Slots 9-15: Custom / Reserved
-    uint WaterDataIdx;              // 9: Per-instance WaterData buffer
+    uint _reserved9;                // 9: (the per-draw WaterData buffer until 2026-11-27: now WaterAt)
     uint _reserved10;
     uint _reserved11;
     uint _reserved12;
@@ -36,6 +36,7 @@ cbuffer PushConstants : register(b3)
 
 #include "common.fx"
 #include "sky_common.fx"
+#define WATER_FRAME_CONSTANTS            // the frame's water values in ObjectConstants (water_common.fx)
 #include "water_common.fx"
 #include "underwater.hlsli"
 #include "water_ripples.hlsli"
@@ -44,7 +45,9 @@ cbuffer PushConstants : register(b3)
 #include "river_ripples.hlsli"
 // @RenderState(RenderTargets=1, CullMode=None)
 
-// Must match WaterBody.WaterData (C#)
+// What the shading reads of a lake or river, put together per pixel by WaterAt from the water's own values (struct
+// Instance) and the frame's (the scene's clock, the sun's light and the water constants in ObjectConstants). Until
+// 2026-11-27 a per-draw buffer the WaterBody filled and enqueued every frame: 11 us of CPU a water, 1 ms for TestWorld's 99
 struct WaterData
 {
     float Time;
@@ -87,6 +90,75 @@ struct WaterData
     uint HullCount;
     float2 _hullPad;
 };
+
+// One water's own values (WaterBody, written into its draw's instance slot by the component when they change: its
+// settings, the shore field when it is made, the ice as it steps). Packed tightly; the defaults are WaterBody's
+struct Instance
+{
+    float  FlowSpeed;            //= 1.2                    -- m/s along the spline (rivers)
+    float  RippleStrength;       //= 0.35                   -- ripple height
+    float  RippleSize;           //= 1                      -- ripple size multiplier
+    float3 WaterColor;           //= 0.004, 0.02, 0.018     -- deep water
+    float  Visibility;           //= 3.5                    -- metres of water at which the bed is mostly gone
+    float3 ShallowColor;         //= 0.45, 0.7, 0.55        -- the bed's tint through shallow water
+    float  RefractionStrength;   //= 0.02                   -- how much the ripples bend the view of the bed
+    float  EdgeFoam;             //= 0.4                    -- foam along the banks
+    float  RapidsFoam;           //= 1                      -- white water on steep stretches
+    float  Flowing;              //= 0                      -- 1 = river (open spline), 0 = lake
+    float  Ice;                  //= 0                      -- WaterBody.Ice: how frozen this water is, 0..1
+    uint   ShoreField;           //= 0                      -- Texture2D<float> of the shore field (0 = none yet)
+    float2 ShoreOrigin;          //= 0, 0                   -- world xz of its corner
+    float2 ShoreSize;            //= 1, 1                   -- metres it spans
+};
+
+// The water a pixel shows: its own values from its instance slot, the rest the frame's
+WaterData WaterAt(uint slot)
+{
+    ByteAddressBuffer all = ResourceDescriptorHeap[InstanceDataIdx];
+    Instance own = all.Load<Instance>(slot * 128u);
+
+    WaterData w;
+    w.Time = Time;                                  // SceneConstants: Time.TotalTime, as WaterBody passed it
+    w.FlowSpeed = own.FlowSpeed;
+    w.RippleStrength = own.RippleStrength;
+    w.RippleSize = own.RippleSize;
+    w.WaterColor = own.WaterColor;
+    w.Visibility = own.Visibility;
+    w.ShallowColor = own.ShallowColor;
+    w.RefractionStrength = own.RefractionStrength;
+    w.SunDirection = LightDirection;                // the directional light's broadcast (DirectionalLight.BroadcastLightParams)
+    w.SunIntensity = LightIntensity;
+    w.SunColor = LightColor;
+    w.EdgeFoam = own.EdgeFoam;
+    w.RapidsFoam = own.RapidsFoam;
+    w.SlopeSRV = WaterSlopeSRV;
+    w.NoiseSRV = WaterNoiseSRV;
+    w.DepthGBufferSRV = WaterDepthGBufferSRV;
+    w.CompositeSRV = WaterCompositeSRV;
+    w.InvViewportSize = WaterInvViewportSize;
+    w.TileScaleA = WaterTileScaleA;
+    w.TileScaleB = WaterTileScaleB;
+    w.BandA = WaterBandA;
+    w.BandB = WaterBandB;
+    w.Flowing = own.Flowing;
+    w.Ice = own.Ice;
+    w.SnowCover = WaterSnowCover;
+    w.ShoreField = own.ShoreField;
+    w.ShoreOrigin = own.ShoreOrigin;
+    w.ShoreSize = own.ShoreSize;
+    w.SnowAlong = WaterSnowAlong;
+    w.NearestDepthSRV = WaterNearestDepthSRV;
+    w.NearestDepthMips = WaterNearestDepthMips;
+    w.SceneColourSRV = WaterSceneColourSRV;
+    w.SceneColourMips = WaterSceneColourMips;
+    w.RipplesSRV = WaterRipplesSRV;
+    w.RipplesOrigin = WaterRipplesOrigin;
+    w.RipplesSpan = WaterRipplesSpan;
+    w.HullsSRV = WaterHullsSRV;
+    w.HullCount = WaterHullCount;
+    w._hullPad = 0.0;
+    return w;
+}
 
 SamplerState WaterSampler : register(s0);
 
@@ -242,7 +314,7 @@ struct VSOutput
     float3 WorldPos : TEXCOORD0;
     float2 UV : TEXCOORD1;             // rivers: x = meters along the spline, y = meters across
     float Depth : TEXCOORD2;
-    nointerpolation uint InstanceIdx : TEXCOORD3;
+    nointerpolation uint InstanceSlot : TEXCOORD3;   // its instance slot (InstanceDescriptor.CustomDataIdx): WaterAt
     float4 SkyAmbient : TEXCOORD4;     // rgb: the sky's light on a level surface (SkyAmbient(up), the sky probe), constant per frame
     float3 Flow : TEXCOORD5;           // rivers: xy = world xz direction of the current, z = drop per meter
 };
@@ -279,7 +351,7 @@ VSOutput VS(uint primitiveVertexID : SV_VertexID, uint instanceID : SV_InstanceI
     output.UV = uvs[vertexID];
     output.Position = mul(mul(float4(worldPos, 1.0), View), Projection);
     output.Depth = output.Position.w;
-    output.InstanceIdx = idx;
+    output.InstanceSlot = desc.CustomDataIdx;
     output.SkyAmbient = float4(SkyAmbient(float3(0, 1, 0)), 1.0);
     return output;
 }
@@ -293,8 +365,7 @@ PSOutput PS(VSOutput input, bool front : SV_IsFrontFace)
 {
     PSOutput output;
 
-    StructuredBuffer<WaterData> waterData = ResourceDescriptorHeap[WaterDataIdx];
-    WaterData water = waterData[input.InstanceIdx];
+    WaterData water = WaterAt(input.InstanceSlot);
 
     float3 camPos = ViewInverse[3].xyz;
     float3 worldPos = input.WorldPos;
