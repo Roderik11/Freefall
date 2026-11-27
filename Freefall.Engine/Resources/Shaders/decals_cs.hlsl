@@ -44,6 +44,7 @@ cbuffer PushConstants : register(b3)
 #include "weather_cover.hlsli"
 #include "weather_frames.hlsli"
 #include "water_hulls.hlsli"
+#include "hull_outside.hlsli"
 
 // ── The space the weather's patterns are laid in: the world's, or a moving thing's (Components/WeatherFrame.cs) ──
 // weather_frames.hlsli, read with this pass's push constants
@@ -78,9 +79,9 @@ float HullNoise(float x)
 // station (in the hull's frame), its top ragged along the hull and run down in streaks where it is drying; and how much
 // of a running film is on it (y, 0..1): under the line the water has just been to (WaterHull.Fresh), and in thin
 // rivulets over that line, the water the top left still running down to it; and where a drop of it stands (z, 0..1), on
-// the film and at each rivulet's running head, with its roughness (w). Only on the outside of its planking (within a hand
-// of the shape's half-breadth there), not on its deck or inside its bulwarks
-float4 HullWetness(float3 p)
+// the film and at each rivulet's running head, with its roughness (w). Only on the outside of its planking, not on its
+// deck, inside its bulwarks or on what stands within them: n is the surface's normal (world), turned to the eye
+float4 HullWetness(float3 p, float3 n)
 {
     if (HullsSrvIdx == 0 || HullWetSrvIdx == 0)
         return 0.0;
@@ -96,18 +97,9 @@ float4 HullWetness(float3 p)
             continue;
         float4 w = float4(p, 1.0);
         float3 l = float3(dot(hulls[i].Row0, w), dot(hulls[i].Row1, w), dot(hulls[i].Row2, w));
-        float x0 = hulls[i].X0, x1 = hulls[i].X1, y0 = hulls[i].Bottom, y1 = hulls[i].Top;
-        if (l.x <= x0 || l.x >= x1 || l.y <= y0 || y1 <= y0)
-            continue;
-        float fx = (l.x - x0) / (x1 - x0) * (HULL_STATIONS - 1);
-        float fy = saturate((l.y - y0) / (y1 - y0)) * (HULL_LEVELS - 1);
-        uint ix = min((uint)fx, HULL_STATIONS - 2), iy = min((uint)fy, HULL_LEVELS - 2);
-        float tx = fx - ix, ty = fy - iy;
-        uint at = iy * HULL_STATIONS + ix;
-        float b = lerp(lerp(hulls[i].Breadth[at], hulls[i].Breadth[at + 1], tx),
-                       lerp(hulls[i].Breadth[at + HULL_STATIONS], hulls[i].Breadth[at + HULL_STATIONS + 1], tx), ty);
-        float az = abs(l.z);
-        if (b <= 0.05 || az < b - 0.25 || az > b + 0.35)
+        uint ix;
+        float tx;
+        if (!HullOutside(hulls, i, l, n, ix, tx))
             continue;
         uint side = l.z >= 0.0 ? 0u : 1u;   // port (+z) first
         uint row = i * 4u * HULL_STATIONS + side * HULL_STATIONS;           // the wet lines, then the fresh ones
@@ -971,8 +963,16 @@ void CSDecals(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : S
             }
         }
     }
-    // A ship's hull wet where the water has reached up its side (meshes only: the hulls are)
-    float4 hull = HullCount > 0u && surfaceClass == 0u ? HullWetness(rel + CamPos) : 0.0;
+    // A ship's hull wet where the water has reached up its side (meshes only: the hulls are), on the outside of its
+    // planking as its own shape faces (the mesh's normal without the normal map, else the depth's), turned to the eye
+    float4 hull = 0.0;
+    if (HullCount > 0u && surfaceClass == 0u)
+    {
+        float3 hullN = geo, meshN;
+        if (UnpackShapeNormal(s.Normal.w, meshN))
+            hullN = dot(meshN, geo) < 0.0 ? -meshN : meshN;
+        hull = HullWetness(rel + CamPos, hullN);
+    }
     // (also where footprints lie in dry weather: what they do there is the ground's to say)
     if (f.WeatherOn != 0u || s.Print > 0.0 || hull.x > 0.0)
     {

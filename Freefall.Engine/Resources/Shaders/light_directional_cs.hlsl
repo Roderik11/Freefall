@@ -29,6 +29,7 @@ cbuffer PushConstants : register(b3)
 #include "common.fx"
 #include "sky_common.fx"
 #include "water_hulls.hlsli"
+#include "hull_outside.hlsli"
 #include "caustics.hlsli"
 
 // Light params from ObjectConstants (Slot 2, b1)
@@ -138,7 +139,8 @@ float ContactShadow(float3 worldPos, float3 lightDir, float2 screenPos, float li
 // Over the physical (a flat sea's Fresnel): at 1 it added about a per cent of the sun on a sunlit side and was not seen;
 // a rough sea throws more of the light sideways, and its play is what tells the eye the hull is on the water
 #define HULL_WATER_LIGHT_GAIN 8.0
-float HullWaterLight(float3 p)
+// n: the surface's normal (world), as the G-buffer has it: which side of the planking it is (hull_outside.hlsli)
+float HullWaterLight(float3 p, float3 n)
 {
     if (HullsSrvIdx == 0 || HullSeaSrvIdx == 0 || HullCount == 0u)
         return 0.0;
@@ -154,18 +156,10 @@ float HullWaterLight(float3 p)
             continue;
         float4 w = float4(p, 1.0);
         float3 l = float3(dot(hulls[i].Row0, w), dot(hulls[i].Row1, w), dot(hulls[i].Row2, w));
-        float x0 = hulls[i].X0, x1 = hulls[i].X1, y0 = hulls[i].Bottom, y1 = hulls[i].Top;
-        if (l.x <= x0 || l.x >= x1 || l.y <= y0 || l.y >= y1)
-            continue;
-        float fx = (l.x - x0) / (x1 - x0) * (HULL_STATIONS - 1);
-        float fy = saturate((l.y - y0) / (y1 - y0)) * (HULL_LEVELS - 1);
-        uint ix = min((uint)fx, HULL_STATIONS - 2), iy = min((uint)fy, HULL_LEVELS - 2);
-        float tx = fx - ix, ty = fy - iy;
-        uint at = iy * HULL_STATIONS + ix;
-        float b = lerp(lerp(hulls[i].Breadth[at], hulls[i].Breadth[at + 1], tx),
-                       lerp(hulls[i].Breadth[at + HULL_STATIONS], hulls[i].Breadth[at + HULL_STATIONS + 1], tx), ty);
-        float az = abs(l.z);
-        if (b <= 0.05 || az < b - 0.25 || az > b + 0.35)
+        float y1 = hulls[i].Top;
+        uint ix;
+        float tx;
+        if (l.y >= y1 || !HullOutside(hulls, i, l, n, ix, tx))
             continue;
         float over = l.y - lerp(sea[i * HULL_STATIONS + ix], sea[i * HULL_STATIONS + ix + 1], tx);
         if (over <= 0.0)
@@ -466,7 +460,7 @@ void CSDirectionalLight(uint3 dispatchThreadId : SV_DispatchThreadID)
     // most. The hull's own shadow does not stop it (it comes from the water out from it), a cloud's or the terrain's does
     if (HullCount > 0u && L.y > 0.0 && vegetation < 1.0)
     {
-        float fromWater = HullWaterLight(worldPos.xyz + CamPos);
+        float fromWater = HullWaterLight(worldPos.xyz + CamPos, normal);
         if (fromWater > 0.0)
         {
             float3 mirrored = float3(L.x, -L.y, L.z);
