@@ -33,7 +33,9 @@ namespace Freefall.Graphics
     public static partial class Impostors
     {
         /// <summary>Bump when the capture or the atlases' contents change: every cached impostor is captured again.</summary>
-        private const int CacheVersion = 4;   // 2: named by the mesh where a prefab is one mesh; 3 held strips of each view (taken out again: measured slower); 4: as 2
+        // 2: named by the mesh where a prefab is one mesh; 3 held strips of each view (taken out again: measured slower);
+        // 4: as 2; 5: a file says what it was captured from (CacheInputs), for a build's scan
+        private const int CacheVersion = 5;
 
         private const int CacheMagic = 0x31504D49;   // "IMP1"
 
@@ -53,6 +55,127 @@ namespace Freefall.Graphics
         {
             // A mesh built again while the editor runs (a tree's generator): what was captured from it is stale
             Mesh.DrawPartsChanged += OnMeshChanged;
+            // What a scene draws with, noted when its load is done (Ready: generated too; Loaded comes before the
+            // generators run, and the list written then was empty): a build's scan checks the cache against it
+            Freefall.Base.SceneManager.Ready += load => NoteUse(load.Scene);
+        }
+
+        // ── For a build (Freefall.Editor Publishing/DependencyScanner) ──
+        //
+        // No asset names an impostor: the world cells ask for one by what a placement is made of. So a cache file says
+        // what it was captured from, and a build packs every file whose prefab or mesh and materials it holds. A pack
+        // finds an artifact by its file's name, which is the key the game works out for itself (CacheKeyOf), and a
+        // published game takes what its packs hold without the stamp (it has no Cache folder to compare with).
+
+        /// <summary>What a cache file was captured from: the prefab or mesh (<see cref="Source"/>), the materials it
+        /// was drawn with, and everything its stamp is taken from (those, its meshes and its textures).</summary>
+        private readonly record struct CacheInputs(string Source, string[] Materials, string[] StampGuids);
+
+        /// <summary>A cache file's account of itself. <see cref="Current"/>: of this version, captured with the
+        /// settings of now, and nothing it was captured from imported since.</summary>
+        public readonly record struct CachedImpostor(string Key, string Path, string Name, string Source, string[] Materials, bool Current, long Bytes);
+
+        /// <summary>Every impostor in the project's Cache folder. Reads each file's head; any thread.</summary>
+        public static List<CachedImpostor> Cached()
+        {
+            var found = new List<CachedImpostor>();
+            string? root = AssetDatabase.Project?.CacheDirectory;
+            if (root == null || !Directory.Exists(root)) return found;
+            foreach (string path in Directory.EnumerateFiles(root, "*.impostor", SearchOption.AllDirectories))
+            {
+                try
+                {
+                    using var reader = new BinaryReader(File.OpenRead(path));
+                    if (reader.ReadInt32() != CacheMagic || reader.ReadInt32() != CacheVersion) continue;   // of another version: nobody reads it
+                    long stamp = reader.ReadInt64();
+                    int frames = reader.ReadInt32(), tile = reader.ReadInt32();
+                    reader.ReadSingle(); reader.ReadSingle();
+                    var head = ReadInputs(reader, out string name, out bool hemi, out int samples, out int dilate);
+                    int baseTile = hemi ? UprightTile : FreeTile;
+                    bool current = samples == Math.Clamp(Supersample, 1, 6) && dilate == Dilate
+                        && frames == Math.Clamp(hemi ? Frames : FreeFrames, 2, 32)
+                        && (tile == baseTile || tile == baseTile / 2 || tile == baseTile / 4)
+                        && StampOf(head.StampGuids) == stamp;
+                    found.Add(new CachedImpostor(System.IO.Path.GetFileNameWithoutExtension(path), path, name, head.Source, head.Materials,
+                        current, new FileInfo(path).Length));
+                }
+                catch (Exception) { }   // half written, or not one of ours
+            }
+            return found;
+        }
+
+        // A file's account of what it was captured from, after its surface values
+        private static void WriteInputs(BinaryWriter writer, string name, bool hemi, CacheInputs inputs)
+        {
+            writer.Write(name);
+            writer.Write(hemi);
+            writer.Write(Math.Clamp(Supersample, 1, 6));
+            writer.Write(Dilate);
+            writer.Write(inputs.Source);
+            writer.Write(inputs.Materials.Length);
+            foreach (string m in inputs.Materials) writer.Write(m ?? "");
+            writer.Write(inputs.StampGuids.Length);
+            foreach (string g in inputs.StampGuids) writer.Write(g ?? "");
+        }
+
+        private static CacheInputs ReadInputs(BinaryReader reader, out string name, out bool hemi, out int samples, out int dilate)
+        {
+            name = reader.ReadString();
+            hemi = reader.ReadBoolean();
+            samples = reader.ReadInt32();
+            dilate = reader.ReadInt32();
+            string source = reader.ReadString();
+            var materials = new string[Math.Clamp(reader.ReadInt32(), 0, 4096)];
+            for (int i = 0; i < materials.Length; i++) materials[i] = reader.ReadString();
+            var stampGuids = new string[Math.Clamp(reader.ReadInt32(), 0, 65536)];
+            for (int i = 0; i < stampGuids.Length; i++) stampGuids[i] = reader.ReadString();
+            return new CacheInputs(source, materials, stampGuids);
+        }
+
+        // The impostors a scene draws with once it has loaded (the editor): Library/Impostors/<scene>.txt, a line a key
+        // with its name. Captures still being compressed have no file yet; the list has their keys all the same.
+        private static void NoteUse(SceneAsset? scene)
+        {
+            if (!Engine.HostedByEditor)
+            {
+                // A game's log says where a scene's impostors came from (player.log)
+                int held = All().Count;
+                if (held > 0)
+                    Debug.LogAlways($"[Impostors] {scene?.Name}: {held} in use, {LoadedFromCache} read from the packs in {LoadMsTotal:0} ms so far, " +
+                                    $"{CaptureMsTotal:0} ms of captures at run time so far");
+                return;
+            }
+            if (scene == null || string.IsNullOrEmpty(scene.Guid) || AssetDatabase.Project == null) return;
+            try
+            {
+                var lines = new SortedSet<string>(StringComparer.Ordinal);
+                foreach (var i in All())
+                    if (i.Holds > 0 && i.CacheKey != null) lines.Add(i.CacheKey + "\t" + i.Name);
+                string folder = Path.Combine(AssetDatabase.Project.LibraryDirectory, "Impostors");
+                Directory.CreateDirectory(folder);
+                File.WriteAllLines(Path.Combine(folder, scene.Guid + ".txt"), lines);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("Impostors", $"The list of '{scene.Name}'s impostors was not written: {ex.Message}");
+            }
+        }
+
+        /// <summary>The impostors a scene drew with when the editor last loaded it (key, name); null when it never
+        /// noted any.</summary>
+        public static List<(string Key, string Name)>? UsedBy(string sceneGuid)
+        {
+            string? library = AssetDatabase.Project?.LibraryDirectory;
+            if (library == null || string.IsNullOrEmpty(sceneGuid)) return null;
+            string path = Path.Combine(library, "Impostors", sceneGuid + ".txt");
+            if (!File.Exists(path)) return null;
+            var used = new List<(string, string)>();
+            foreach (string line in File.ReadAllLines(path))
+            {
+                int tab = line.IndexOf('\t');
+                if (tab > 0) used.Add((line[..tab], line[(tab + 1)..]));
+            }
+            return used;
         }
 
         private static void OnMeshChanged(Mesh mesh)
@@ -99,19 +222,24 @@ namespace Freefall.Graphics
             return Path.Combine(root, key[..2], key + ".impostor");
         }
 
-        // When what it is captured from was last imported: the newest cache file among them. 0 without a project (a
-        // published game takes what its packs hold).
-        private static long StampOf(string sourceGuid, List<Piece> draws, List<Material> materials)
+        // What its stamp is taken from: the prefab or mesh, its meshes, its materials and their textures
+        private static List<string> StampGuidsOf(string sourceGuid, List<Piece> draws, List<Material> materials)
         {
-            if (AssetDatabase.Project == null) return 0;
-            var guids = new HashSet<string> { sourceGuid };
+            var guids = new SortedSet<string>(StringComparer.Ordinal) { sourceGuid };
             foreach (var d in draws) if (!string.IsNullOrEmpty(d.Mesh.Guid)) guids.Add(d.Mesh.Guid);
             foreach (var m in materials)
             {
-                guids.Add(m.Guid);
+                if (!string.IsNullOrEmpty(m.Guid)) guids.Add(m.Guid);
                 foreach (var texture in m.Textures.Values)
                     if (texture != null && !string.IsNullOrEmpty(texture.Guid)) guids.Add(texture.Guid);
             }
+            return guids.ToList();
+        }
+
+        // When what it is captured from was last imported: the newest cache file among them. 0 without a project.
+        private static long StampOf(IEnumerable<string> guids)
+        {
+            if (AssetDatabase.Project == null) return 0;
             long stamp = 0;
             foreach (string guid in guids)
             {
@@ -137,9 +265,11 @@ namespace Freefall.Graphics
                 using (var reader = new BinaryReader(stream))
                 {
                     if (reader.ReadInt32() != CacheMagic || reader.ReadInt32() != CacheVersion) return false;
-                    if (reader.ReadInt64() != stamp) return false;
+                    // A published game takes what its packs hold: it has no Cache folder to take a stamp from
+                    if (reader.ReadInt64() != stamp && Engine.HostedByEditor) return false;
                     if (reader.ReadInt32() != imp.Frames || reader.ReadInt32() != imp.Tile) return false;
                     imp.Surface = new Vector2(reader.ReadSingle(), reader.ReadSingle());
+                    ReadInputs(reader, out _, out _, out _, out _);
                     int colourBytes = reader.ReadInt32(), shapeBytes = reader.ReadInt32();
                     if (colourBytes <= 0 || shapeBytes <= 0) return false;
                     colour = reader.ReadBytes(colourBytes);
@@ -174,7 +304,7 @@ namespace Freefall.Graphics
         }
 
         // After a capture: the atlases compressed on a worker and written to the cache; the main thread takes them (Pump)
-        private static void QueueCompression(Impostor imp, string key, long stamp, List<byte[]> colour, List<byte[]> shape, int size)
+        private static void QueueCompression(Impostor imp, string key, long stamp, List<byte[]> colour, List<byte[]> shape, int size, CacheInputs inputs)
         {
             string? texconv = TexconvPath();
             if (texconv == null || AssetDatabase.Project == null) return;
@@ -182,6 +312,7 @@ namespace Freefall.Graphics
             var surface = imp.Surface;
             int frames = imp.Frames, tile = imp.Tile;
             string name = imp.Name;
+            bool hemi = imp.Hemi;
             Interlocked.Increment(ref s_compressing);
             Task.Run(() =>
             {
@@ -201,6 +332,7 @@ namespace Freefall.Graphics
                         writer.Write(tile);
                         writer.Write(surface.X);
                         writer.Write(surface.Y);
+                        WriteInputs(writer, name, hemi, inputs);
                         writer.Write(colourDds.Length);
                         writer.Write(shapeDds.Length);
                         writer.Write(colourDds);

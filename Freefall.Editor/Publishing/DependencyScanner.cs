@@ -315,6 +315,35 @@ namespace Freefall.Editor.Publishing
             if (notImported > MaxWarningsPerKind)
                 scan.Warnings.Add($"... and {notImported - MaxWarningsPerKind} more not imported");
 
+            // Impostors (Graphics.Impostors): what the build's trees and rocks are drawn as far away. No asset names
+            // one, the world cells ask for it by what a placement is made of, so a cache file goes in when the prefab or
+            // mesh it was captured from and every material it was drawn with are in the build. One captured before any
+            // of that was imported again stays out: the game would show the old picture.
+            var packedImpostors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var staleImpostors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var cached in Freefall.Graphics.Impostors.Cached().OrderBy(c => c.Name, StringComparer.OrdinalIgnoreCase).ThenBy(c => c.Key, StringComparer.Ordinal))
+            {
+                if (!reached.TryGetValue(cached.Source, out var source) || !cached.Materials.All(reached.ContainsKey)) continue;
+                if (!cached.Current) { staleImpostors.Add(cached.Key); continue; }
+                Reach(cached.Key, source, null, cached.Path, "Impostor");
+                if (reached.TryGetValue(cached.Key, out var packed)) packed.Name = cached.Name + " impostor";
+                packedImpostors.Add(cached.Key);
+            }
+            queue.Clear();   // nothing to follow from them
+            // What each scene drew with when the editor last loaded it, against what goes in
+            foreach (var scene in scan.Scenes.ToList())
+            {
+                var used = Freefall.Graphics.Impostors.UsedBy(scene.Guid);
+                if (used == null) continue;
+                var lacking = used.Where(u => !packedImpostors.Contains(u.Key)).ToList();
+                if (lacking.Count == 0) continue;
+                int stale = lacking.Count(u => staleImpostors.Contains(u.Key));
+                scan.Warnings.Add($"Impostors: {scene.Name} drew with {used.Count} when it was last loaded; not in the build: {lacking.Count} " +
+                                  $"({stale} out of date, {lacking.Count - stale} not in the Cache, a material swap made in code among them perhaps): " +
+                                  string.Join(", ", lacking.Select(u => u.Name).Distinct().Take(12)) + (lacking.Count > 12 ? ", ..." : "") +
+                                  $". Load {scene.Name} in the editor and wait for its atlases to be compressed; the game captures what is missing at its start, uncompressed.");
+            }
+
             // What [NotInBuild] members alone named: unless something else reached it, it stays out
             foreach (var token in left)
             {

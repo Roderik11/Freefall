@@ -514,7 +514,8 @@ namespace Freefall.Graphics
             string? key = CacheKeyOf(sourceGuid, impostor, materials);
             if (key != null && s_byKey.TryGetValue(key, out var same)) return same;
             impostor.CacheKey = key;
-            long stamp = key != null ? StampOf(sourceGuid, draws, materials) : 0;
+            var stampGuids = key != null ? StampGuidsOf(sourceGuid, draws, materials) : null;
+            long stamp = stampGuids != null ? StampOf(stampGuids) : 0;
             if (key != null && TryLoadCached(key, stamp, impostor))
             {
                 impostor.CaptureMs = watch.Elapsed.TotalMilliseconds;
@@ -542,7 +543,13 @@ namespace Freefall.Graphics
             impostor.Material = new Material(new Effect("gbuffer_impostor"));
             impostor.Material.SetTexture("Albedo", impostor.Colour);
             impostor.Material.SetTexture("Normal", impostor.Shape);
-            if (key != null) QueueCompression(impostor, key, stamp, atlases.Colour, atlases.Shape, atlases.Size);
+            if (key != null)
+                QueueCompression(impostor, key, stamp, atlases.Colour, atlases.Shape, atlases.Size,
+                    new CacheInputs(sourceGuid, materials.Select(m => m.Guid).ToArray(), stampGuids!.ToArray()));
+            // A published game has no texconv and should not need one: what it captures itself was not in its packs
+            if (!Engine.HostedByEditor)
+                Debug.LogWarning("Impostors", $"'{name}' is not in the game's packs: captured at run time, uncompressed " +
+                    $"({impostor.VramBytes / 1048576.0:0.0} MiB, {watch.Elapsed.TotalMilliseconds:0} ms). Load its scene in the editor before publishing.");
             impostor.CaptureMs = watch.Elapsed.TotalMilliseconds;
             CaptureMsTotal += impostor.CaptureMs;
             int ss = Math.Clamp(Supersample, 1, 6);
