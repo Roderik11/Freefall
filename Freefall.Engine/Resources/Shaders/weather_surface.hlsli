@@ -165,6 +165,23 @@ bool SurfaceUnderSky(WeatherSurface s, float2 xz, out float height, out bool onS
     return found;
 }
 
+// The highest mesh over a place in the top-down slice, from one texel, unblended: for walking along a slanted way, where
+// a wall is a step in it. Very low where the slice holds nothing there or does not reach
+float MeshTopAt(WeatherSurface s, float2 xz)
+{
+    if (s.ShelterDepth == 0)
+        return -1e9;
+    float4 clip0 = mul(float4(xz.x, 0.0, xz.y, 1.0), s.ShelterVP);
+    float2 uv = float2(clip0.x * 0.5 + 0.5, 0.5 - clip0.y * 0.5);
+    if (any(uv < 0.0) || any(uv >= 1.0))
+        return -1e9;
+    Texture2DArray<float> depths = ResourceDescriptorHeap[s.ShelterDepth];
+    uint w, h, n;
+    depths.GetDimensions(w, h, n);
+    float depth = depths.Load(int4(int2(uv * float2(w, h)), s.ShelterSlice, 0));
+    return depth < 1.0 ? (depth - clip0.z) / s.ShelterVP._23 : -1e9;
+}
+
 // Whether a surface at `height` over a place is a lake's or a river's: the captures' water slice holds their surfaces
 // alone (SkyCapture.DrawWaters, drawn with the shelter slice: the same view), and a surface within `within` metres of it
 // is the water

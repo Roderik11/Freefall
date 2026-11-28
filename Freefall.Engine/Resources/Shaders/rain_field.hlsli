@@ -37,6 +37,8 @@ struct RainFrame
     uint Pad0;
     float StreakRadius;             // m: the sphere round a drop that holds its streak (culling)
     float Pad1;
+    row_major float4x4 ViewProjection;  // world -> clip as the depth G-buffer was drawn: what the screen shows is a
+                                        // surface for the rain too (rain_field_cs.hlsl ScreenContact)
 };
 
 #define FIELD_STEP 3.0      // each cascade's box is this many times the one inside it (RainField.Step)
@@ -67,7 +69,20 @@ struct RainSplash
     float Random;       // its own number, 0..1
     float Water;        // 1 = it struck water, 0 = hard ground
     float Fade;         // 0..1
-    float Pad;
+    float Lean;         // hard ground: how it struck. The whole part: the share of the drop's way that ran along the
+                        // surface, in 15ths (0 = square onto it); the fraction (/ 0.999): which way along it, as a
+                        // share of a turn in the splash's frame (SplashAxes: from x toward z)
 };
+
+// The two axes of a splash's frame square to its normal (Duff et al.): x and z, with the normal as y. The compute pass
+// and the draw must agree on them (RainSplash.Lean is an angle between them)
+void SplashAxes(float3 n, out float3 x, out float3 z)
+{
+    float s = n.z >= 0.0 ? 1.0 : -1.0;
+    float a = -1.0 / (s + n.z);
+    float c = n.x * n.y * a;
+    x = float3(1.0 + s * n.x * n.x * a, s * c, -s * n.x);
+    z = float3(c, s + n.y * n.y * a, -n.y);
+}
 
 #endif

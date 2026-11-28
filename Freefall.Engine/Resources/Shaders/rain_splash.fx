@@ -43,6 +43,10 @@ struct VSOutput
     nointerpolation float3 KeyLight : TEXCOORD7;    // the sun's or the moon's light on it (illuminance, pre-exposed)
     nointerpolation float3 ToKeyLight : TEXCOORD8;  // the way to it, in the splash's frame
     nointerpolation float SkyVisible : TEXCOORD9;   // how much sky it sees past the terrain
+    nointerpolation float4 Foot : TEXCOORD10;       // its foot in the world and its size (m): a pixel's depth is taken
+                                                    // where its water is, not at the quad
+    nointerpolation float3 Lean : TEXCOORD11;       // hard ground: the way the drop went along the surface (xy, in the
+                                                    // frame's xz) and how much of its way that was (z)
 };
 
 // The stronger of the sun's and the moon's light at a place off the surfaces, through the air, the clouds and their
@@ -65,16 +69,6 @@ void KeyLightAt(float3 relPos, out float3 E, out float3 toLight)
     toLight = bySun ? A.SunDirection : A.MoonDirection;
 }
 
-// Two axes square to a unit axis (Duff et al.)
-void AxesAround(float3 n, out float3 t, out float3 b)
-{
-    float s = n.z >= 0.0 ? 1.0 : -1.0;
-    float a = -1.0 / (s + n.z);
-    float c = n.x * n.y * a;
-    t = float3(1.0 + s * n.x * n.x * a, s * c, -s * n.x);
-    b = float3(c, s + n.y * n.y * a, -n.y);
-}
-
 VSOutput DrawVS(uint vertexID, uint instanceID, bool lit)
 {
     VSOutput output = (VSOutput)0;
@@ -84,7 +78,7 @@ VSOutput DrawVS(uint vertexID, uint instanceID, bool lit)
 
     float3 axisY = normalize(s.Normal);
     float3 axisX, axisZ;
-    AxesAround(axisY, axisX, axisZ);
+    SplashAxes(axisY, axisX, axisZ);
     float3x3 frame = float3x3(axisX, axisY, axisZ);
 
     // A quad facing the camera round the sphere that holds the whole splash, a pixel and a half wider for its outline
@@ -100,6 +94,9 @@ VSOutput DrawVS(uint vertexID, uint instanceID, bool lit)
     output.Eye = mul(frame, CamPos - s.Position) / max(s.Size, 1e-4);
     output.Ray = mul(frame, worldPos - CamPos);
     output.State = float4(s.Age, s.Random, s.Water, s.Fade);
+    output.Foot = float4(s.Position, s.Size);
+    float turn = frac(s.Lean) / 0.999 * 6.283185;
+    output.Lean = float3(cos(turn), sin(turn), floor(s.Lean) / 15.0);
     output.AxisX = axisX;
     output.AxisY = axisY;
     output.AxisZ = axisZ;
@@ -116,37 +113,78 @@ VSOutput DrawVS(uint vertexID, uint instanceID, bool lit)
 VSOutput VS(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID) { return DrawVS(vertexID, instanceID, true); }
 VSOutput VS_Coverage(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID) { return DrawVS(vertexID, instanceID, false); }
 
-float4 SplashPixel(VSOutput input, bool fogged)
+// The splash's colour at a pixel, and where its water lies there: the depth the pixel is tested with (SV_Depth) and its
+// view depth. The quad's own depth is a flat card's through the middle of the splash: tested with that, a splash on a
+// wall seen along the wall had half its card inside the wall and was cut away, and showed only seen face on ("i can
+// only see the wall splashes when viewed along the rain direction", user). A centimetre toward the eye, so its foot
+// does not fight the surface it stands on
+float4 SplashPixel(VSOutput input, bool fogged, out float depth, out float viewDepth)
 {
     float4 color;
-    if (!SplashColor(input.Eye, normalize(input.Ray), float3x3(input.AxisX, input.AxisY, input.AxisZ), input.State.xyz,
-                     input.KeyLight, input.ToKeyLight, input.SkyVisible, color))
+    float3 hit;
+    float3x3 frame = float3x3(input.AxisX, input.AxisY, input.AxisZ);
+    if (!SplashColor(input.Eye, normalize(input.Ray), frame, input.State.xyz, input.Lean, input.KeyLight, input.ToKeyLight,
+                     input.SkyVisible, color, hit))
         discard;
     color *= input.State.w;
     if (max(color.a, max(color.r, max(color.g, color.b))) < 0.004)
         discard;
+    float3 world = input.Foot.xyz + mul(hit, frame) * input.Foot.w;
+    world += normalize(CamPos - world) * 0.01;
+    float4 clip = mul(float4(world, 1.0), ViewProjection);
+    depth = clip.z / clip.w;
+    viewDepth = clip.w;
     // The air in front dims the splash's own light and adds its haze over the part of the background it hides
     if (fogged && FogEnabled > 0.0 && AtmosphereIdx != 0)
     {
-        float4 fog = AtmosphereFog(input.Position.xy, input.Depth, input.SkyVisible);
+        float4 fog = AtmosphereFog(input.Position.xy, viewDepth, input.SkyVisible);
         color.rgb = color.rgb * fog.a + fog.rgb * color.a;
     }
     return color;
 }
 
-float4 PS(VSOutput input) : SV_Target0
+struct SplashTarget
 {
-    return SplashPixel(input, true);
+    float4 Color : SV_Target0;
+    float Depth : SV_Depth;
+};
+
+struct SplashMomentTargets
+{
+    OITMomentTargets Targets;
+    float Depth : SV_Depth;
+};
+
+struct SplashOITTargets
+{
+    OITTargets Targets;
+    float Depth : SV_Depth;
+};
+
+SplashTarget PS(VSOutput input)
+{
+    SplashTarget o;
+    float viewDepth;
+    o.Color = SplashPixel(input, true, o.Depth, viewDepth);
+    return o;
 }
 
-OITMomentTargets PS_OITMoments(VSOutput input)
+SplashMomentTargets PS_OITMoments(VSOutput input)
 {
-    return OITMoments(SplashPixel(input, false).a, input.Depth);
+    SplashMomentTargets o;
+    float viewDepth;
+    float alpha = SplashPixel(input, false, o.Depth, viewDepth).a;
+    o.Targets = OITMoments(alpha, viewDepth);
+    return o;
 }
 
-OITTargets PS_OIT(VSOutput input)
+SplashOITTargets PS_OIT(VSOutput input)
 {
-    return OITAccumulate(SplashPixel(input, true), input.Depth, input.Position.xy);
+    SplashOITTargets o;
+    float viewDepth;
+    float4 color = SplashPixel(input, true, o.Depth, viewDepth);
+    o.Targets = OITAccumulate(color, viewDepth, input.Position.xy);
+    return o;
 }
 
 technique11 RainSplash

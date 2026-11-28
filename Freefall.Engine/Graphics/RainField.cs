@@ -49,7 +49,7 @@ namespace Freefall.Graphics
         private const int DropStride = 32;      // rain_field.hlsli RainDrop
         private const int SplashStride = 48;    // rain_field.hlsli RainSplash
 
-        /// <summary>Must match RainFrame in rain_field.hlsli (224 bytes).</summary>
+        /// <summary>Must match RainFrame in rain_field.hlsli (288 bytes).</summary>
         [StructLayout(LayoutKind.Sequential)]
         private struct Frame
         {
@@ -64,6 +64,7 @@ namespace Freefall.Graphics
             public Vector3 Eye; public float DeltaTime;
             public uint SplashStride; public float SplashLife; public float SplashSize; public float SplashShare;
             public uint NowMs; public uint Pad0; public float StreakRadius; public float Pad1;
+            public Matrix4x4 ViewProjection;    // the one the depth G-buffer was drawn with
         }
 
         private static ComputeShader? _compute;
@@ -135,8 +136,8 @@ namespace Freefall.Graphics
             var device = Engine.Device;
             if (_compute == null)
             {
-                if (Marshal.SizeOf<Frame>() != 224)
-                    throw new InvalidOperationException("RainField.Frame must match RainFrame in rain_field.hlsli (224 bytes)");
+                if (Marshal.SizeOf<Frame>() != 288)
+                    throw new InvalidOperationException("RainField.Frame must match RainFrame in rain_field.hlsli (288 bytes)");
                 _compute = new ComputeShader("rain_field_cs.hlsl");
                 _kBegin = _compute.FindKernel("CSBegin");
                 _kClearImpacts = _compute.FindKernel("CSClearImpacts");
@@ -218,6 +219,7 @@ namespace Freefall.Graphics
                 SplashShare = 1f,
                 NowMs = RainImpacts.NowMs,
                 StreakRadius = 0.5f,
+                ViewProjection = camera.ViewProjection,
             };
 
             cmd.SetComputeRootConstantBufferView(1, renderer.FrustumConstantsAddress);    // b0 FrustumPlanes
@@ -226,6 +228,18 @@ namespace Freefall.Graphics
             cs.SetPushConstant("DropsUAV", _drops!.UavIndex);
             cs.SetPushConstant("SplashesUAV", _splashes!.UavIndex);
             cs.SetPushConstant("ArgsUAV", _args!.UavIndex);
+
+            // What the screen shows is a surface for the rain too: what moves is in no capture (a ship, a character), so
+            // by the captures alone it fell through decks and nothing splashed on them. This frame's depth and normals,
+            // still bound as render targets in this pass (the G-buffer fill): readable for the dispatch
+            bool screen = renderer.DepthGBuffer != null && renderer.Normals != null;
+            if (screen)
+            {
+                cmd.ResourceBarrierTransition(renderer.DepthGBuffer!.Native, ResourceStates.RenderTarget, ResourceStates.NonPixelShaderResource);
+                cmd.ResourceBarrierTransition(renderer.Normals!.Native, ResourceStates.RenderTarget, ResourceStates.NonPixelShaderResource);
+            }
+            cs.SetPushConstant("Depth", screen ? renderer.DepthGBuffer!.BindlessIndex : 0u);
+            cs.SetPushConstant("Normals", screen ? renderer.Normals!.BindlessIndex : 0u);
 
             // Where the rain strikes the water (water.fx's rings are born there): written by the first view of a tick,
             // emptied first when it was made or long idle
@@ -249,6 +263,11 @@ namespace Freefall.Graphics
             _args.UAVBarrier(cmd);
             cs.Dispatch(_kField, cmd, (uint)(_cascades * _dropsPerCascade + 63) / 64);
             if (impacts != 0) RainImpacts.End(cmd);   // read by the water's draws, later this frame
+            if (screen)
+            {
+                cmd.ResourceBarrierTransition(renderer.DepthGBuffer!.Native, ResourceStates.NonPixelShaderResource, ResourceStates.RenderTarget);
+                cmd.ResourceBarrierTransition(renderer.Normals!.Native, ResourceStates.NonPixelShaderResource, ResourceStates.RenderTarget);
+            }
 
             // Hand the lists to the draws (these transitions also order them after the dispatch)
             _drops.Transition(cmd, ResourceStates.NonPixelShaderResource);

@@ -52,6 +52,8 @@ cbuffer PushConstants : register(b3)
     uint SplashesUAVIdx;    // 2  RWStructuredBuffer<RainSplash>: this view's splashes
     uint ArgsUAVIdx;        // 3  RWStructuredBuffer<uint>: DrawInstanced arguments, the streaks' then the splashes'
     uint ImpactsUAVIdx;     // 4  RWStructuredBuffer<uint>: where the rain strikes the water (RainImpacts); 0 = not written
+    uint DepthIdx;          // 5  Texture2D<float>: this frame's view depth of the opaque scene (0 = sky); 0 = none
+    uint NormalsIdx;        // 6  Texture2D: its world normals; 0 = none
 };
 
 #define FIELD_EDGE 0.3             // the outer share of a box over which its drops fade into the next cascade's
@@ -62,6 +64,18 @@ cbuffer PushConstants : register(b3)
 #define STRIKE_REACH 23.0           // m from the eye a strike rings the water (inside the impacts' 24: they wrap past)
 #define SURFACE_BIAS 0.03           // m a drop passes into the surface before it is gone
 #define SLOPE_STEP 0.15             // m: the surface's slope under a splash, taken over this far
+#define WAY_UP 20.0                 // m over a drop its slanted way is walked back up for what it met on it (WayStrike)
+#define WAY_STEP 1.0                // m along the ground between the places asked on it ...
+#define WAY_STEPS 32.0              // ... and how many at most
+#define WALL_PAST 0.6               // m past a wall's side found on it that the screen is asked for the wall itself
+#define WALL_BEFORE 0.8             // ... and m before it
+#define SCREEN_REACH 24.0           // m up a drop's way from the surface under the sky that the screen is asked over
+#define SCREEN_STEPS 24             // places asked on that way at most, before the halving
+#define SCREEN_FINE 0.2             // m: the shortest step down it ...
+#define SCREEN_COARSE 3.0           // ... and the longest, far from anything
+#define SCREEN_THICK 0.3            // m behind what the screen shows that still counts as having passed through it
+#define SCREEN_UNDER 0.1            // m under the shown surface, along its normal, that does too ...
+#define SCREEN_NEAR 0.7             // ... within this far of the shown place
 #define SPLASH_GROW 0.03            // a splash is this much larger a metre past 8 m from the eye
 
 uint FieldHash(uint input)
@@ -188,6 +202,171 @@ void RingWater(RainFrame F, float2 xz, uint pick)
     impacts[at] = now | (inCell.x << 20) | (inCell.y << 26);
 }
 
+// ────────────── A slanted way ──────────────
+// In a wind the rain falls at a slant, and the surface under the sky straight under a drop is not what it falls onto: it
+// may meet a wall's side on the way, or have passed through a tower before and be in its lee, where no rain falls. Taken
+// straight under the drop alone, a wall was struck only by drops that happened to sit past the tower, which showed from
+// one side and not from another ("i can only see the wall splashes when viewed along the rain direction", user).
+
+// Where a drop's way first meets a mesh of the top-down slice, coming from above: walked from WAY_UP metres over the
+// drop (or over the surface straight under it, `under`, if that is higher) down to the lower of the two, a place every
+// WAY_STEP metres along the ground, then halved. wall: it went into the mesh's side (the mesh stands well over the
+// way there), which faces `normal` (down the slice's heights round the place). False: it meets none on that stretch,
+// or falls too straight for it to matter
+bool WayStrike(WeatherSurface s, float3 position, float3 fall, float under, out float3 strike, out bool wall, out float3 normal)
+{
+    strike = position;
+    wall = false;
+    normal = float3(0.0, 1.0, 0.0);
+    float slant = length(fall.xz) / max(-fall.y, 1e-3);     // metres along the ground a metre of fall
+    if (slant < 0.03)
+        return false;
+    float top = max(position.y, under) + WAY_UP, bottom = min(position.y, under);
+    float steps = clamp(ceil((top - bottom) * slant / WAY_STEP), 1.0, WAY_STEPS);
+    float drop = (top - bottom) / steps, over = top;
+    for (float i = 0.0; i <= steps; i += 1.0)
+    {
+        float y = top - drop * i;
+        float3 p = position + fall * ((y - position.y) / fall.y);
+        if (y < MeshTopAt(s, p.xz) - 0.05)
+        {
+            if (i == 0.0)
+                return false;           // it starts under something higher than this looks: the place straight under it stands
+            float lo = y;
+            for (uint k = 0; k < 4; k++)
+            {
+                float mid = 0.5 * (over + lo);
+                float3 m = position + fall * ((mid - position.y) / fall.y);
+                if (mid < MeshTopAt(s, m.xz) - 0.05)
+                    lo = mid;
+                else
+                    over = mid;
+            }
+            strike = position + fall * ((0.5 * (over + lo) - position.y) / fall.y);
+            float3 inside = position + fall * ((lo - position.y) / fall.y);
+            wall = MeshTopAt(s, inside.xz) - lo > 0.4;
+            if (wall)
+            {
+                // Its side faces down the heights round the place (no higher than a couple of metres over it counts)
+                const float e = 0.35;
+                float cap = strike.y + 2.0;
+                float2 rise = float2(
+                    min(MeshTopAt(s, strike.xz + float2(e, 0.0)), cap) - min(MeshTopAt(s, strike.xz - float2(e, 0.0)), cap),
+                    min(MeshTopAt(s, strike.xz + float2(0.0, e)), cap) - min(MeshTopAt(s, strike.xz - float2(0.0, e)), cap));
+                rise = clamp(rise, -4.0, 4.0);
+                float2 out2 = dot(rise, rise) > 0.01 ? -normalize(rise) : -normalize(fall.xz);
+                normal = float3(out2.x, 0.0, out2.y);
+            }
+            return true;
+        }
+        over = y;
+    }
+    return false;
+}
+
+// ────────────── What the screen shows (the depth G-buffer) ──────────────
+// The top-down capture holds only what stands still: what moves is left out of it (MeshRenderer.InSkyCaptures off: a ship
+// sailing out from under its own capture), as are characters. By the capture alone the rain fell through decks to the sea
+// under them and nothing splashed on a ship ("i noticed there are no splashes on ships ... could it do both?", user).
+// So where it is on the screen, the opaque scene's depth is asked too.
+
+// How far a place lies in front of what the screen shows there, in metres of view depth (under 0: behind it). False off
+// the screen
+bool ScreenAhead(RainFrame F, float3 p, out float ahead, out int2 pixel)
+{
+    ahead = 0.0;
+    pixel = 0;
+    float4 clip = mul(float4(p, 1.0), F.ViewProjection);
+    if (clip.w <= 0.1)
+        return false;
+    float2 uv = float2(clip.x, -clip.y) / clip.w * 0.5 + 0.5;
+    if (any(uv < 0.0) || any(uv >= 1.0))
+        return false;
+    Texture2D<float> depth = ResourceDescriptorHeap[DepthIdx];
+    uint w, h;
+    depth.GetDimensions(w, h);
+    pixel = int2(uv * float2(w, h));
+    float scene = depth.Load(int3(pixel, 0));
+    ahead = scene > 0.001 ? scene - clip.w : 1e6;       // 0 = the sky: nothing there
+    return true;
+}
+
+// The highest place on a drop's way down to `foot` (where it meets the surface under the sky) at which it passes through
+// what the screen shows: walked down from `reach` metres up the way, in steps of half its distance from the scene behind
+// it; where it goes from in front of the scene to behind it, or the other way (a sail seen from below), the place is
+// found by halving. It is a surface only if the side behind lies right behind it (SCREEN_THICK): else the drop went
+// behind something nearer the eye, a mast, and falls on. fall: its way, a unit vector
+bool ScreenContact(RainFrame F, float3 foot, float3 fall, float reach, out float3 place, out float3 normal)
+{
+    place = foot;
+    normal = float3(0.0, 1.0, 0.0);
+    float up = reach, upBefore = reach, aheadBefore = 0.0;
+    bool before = false;                // the place before was on the screen
+    for (uint i = 0; i < SCREEN_STEPS && up > SCREEN_FINE; i++)
+    {
+        float ahead;
+        int2 pixel;
+        bool on = ScreenAhead(F, foot - fall * up, ahead, pixel);
+        if (on && before && (ahead > 0.0) != (aheadBefore > 0.0))
+        {
+            float hi = upBefore, lo = up, aheadHi = aheadBefore, aheadLo = ahead;
+            for (uint k = 0; k < 9; k++)
+            {
+                float mid = 0.5 * (hi + lo), a;
+                int2 at;
+                if (!ScreenAhead(F, foot - fall * mid, a, at))
+                    break;
+                if ((a > 0.0) == (aheadHi > 0.0))
+                {
+                    hi = mid;
+                    aheadHi = a;
+                }
+                else
+                {
+                    lo = mid;
+                    aheadLo = a;
+                }
+            }
+            // The place just behind what the screen shows, what is shown there and how that faces
+            float3 hidden = foot - fall * (aheadHi > 0.0 ? lo : hi);
+            float behind;
+            int2 at;
+            if (!ScreenAhead(F, hidden, behind, at))
+                return false;
+            Texture2D<float> depth = ResourceDescriptorHeap[DepthIdx];
+            float3 toHidden = hidden - F.Eye;
+            float4 clip = mul(float4(hidden, 1.0), F.ViewProjection);
+            float3 shown = F.Eye + toHidden * (depth.Load(int3(at, 0)) / clip.w);
+            float3 faces = float3(0.0, 1.0, 0.0);
+            if (NormalsIdx != 0)
+            {
+                Texture2D normals = ResourceDescriptorHeap[NormalsIdx];
+                float3 n = normals.Load(int3(at, 0)).xyz;
+                float nl = length(n);
+                if (nl > 0.1)
+                    faces = n / nl;
+            }
+            // A surface the drop went into, if that place lies right behind what is shown along the view (SCREEN_THICK),
+            // or right under the shown surface itself and near it (SCREEN_UNDER, SCREEN_NEAR). The second is for faces
+            // seen along themselves: just inside the edge of a round tower a place 2 cm deep lies 0.4 m behind the wall
+            // along the view, and by the first alone no wall seen from its side took a splash ("i can only see the wall
+            // splashes when viewed along the rain direction", user). Else the drop went behind something nearer the eye
+            if (-behind < SCREEN_THICK
+                || (abs(dot(hidden - shown, faces)) < SCREEN_UNDER && distance(hidden, shown) < SCREEN_NEAR))
+            {
+                place = foot - fall * (0.5 * (hi + lo));
+                normal = faces;
+                return true;
+            }
+        }
+        before = on;
+        aheadBefore = ahead;
+        upBefore = up;
+        up -= on ? clamp(abs(ahead) * 0.5, SCREEN_FINE, SCREEN_COARSE) : SCREEN_COARSE;
+    }
+    return false;
+}
+
 WeatherSurface FieldSurface(RainFrame F)
 {
     WeatherSurface s;
@@ -285,6 +464,39 @@ void CSField(uint3 id : SV_DispatchThreadID)
     float height;
     bool onSea;
     bool known = SurfaceUnderSky(surface, d.position.xz, height, onSea);
+
+    // What the screen shows on the drop's way down to that surface is a surface too (ScreenContact): a ship's deck, a
+    // character, a cart. The highest such place takes over as the surface the drop falls onto: it is not drawn under it
+    // and strikes there
+    // In a wind its way is a slant: the first mesh that way meets from above is its surface, a wall's side too, and a
+    // drop past it is in its lee (WayStrike). The two nearer cascades only: past them a splash is a speck either way
+    float3 fall = normalize(d.velocity);
+    bool onWall = false;
+    float3 wayPlace = 0.0, wallNormal = float3(0.0, 1.0, 0.0);
+    bool onWay = known && cascade < 2u && WayStrike(surface, d.position, fall, height, wayPlace, onWall, wallNormal);
+    if (onWay)
+    {
+        height = wayPlace.y;
+        onSea = false;
+    }
+
+    bool onScreen = false;
+    float3 screenPlace = 0.0, screenNormal = float3(0.0, 1.0, 0.0);
+    if (DepthIdx != 0 && known)
+    {
+        // A wall's side found on the way is only as exact as the slice's texels (0.25 m): the screen is asked on a
+        // little past it too, and puts the place on the wall as it is drawn
+        float3 foot = d.position + fall * ((height - d.position.y) / fall.y) + fall * (onWall ? WALL_PAST : 0.0);
+        // (For a wall only the stretch round it: walked from 24 m up, the steps ran out before they reached a wall high
+        // on a tower, and only its foot took splashes)
+        if (onWall)
+            onScreen = InView(foot, 2.0) && ScreenContact(F, foot, fall, WALL_PAST + WALL_BEFORE, screenPlace, screenNormal);
+        else if (InView(foot - fall * (0.5 * SCREEN_REACH), 0.5 * SCREEN_REACH + 1.0))
+            onScreen = ScreenContact(F, foot, fall, SCREEN_REACH, screenPlace, screenNormal);
+        if (onScreen)
+            height = screenPlace.y;
+    }
+
     // A sheet is drawn while any of it stands over the surface: its lower part ends on the ground or the water by depth
     if (seen && (sheet ? keep > 0.02 : falls > 0.0) && (!known || d.position.y + halfLength > height - SURFACE_BIAS))
     {
@@ -312,10 +524,15 @@ void CSField(uint3 id : SV_DispatchThreadID)
     float since = (under - floor(under / d.height) * d.height) / d.speed;
     if (since >= max(F.SplashLife, F.DeltaTime))
         return;
-    float2 xz = d.position.xz - d.velocity.xz * since;
+    // Where: its way at that height (the drop in the box may be a whole box height further along it)
+    float2 xz = (d.position + fall * ((height - d.position.y) / fall.y)).xz;
     float there;
     bool seaThere;
-    if (SurfaceUnderSky(surface, xz, there, seaThere) && abs(there - height) < 0.5)
+    if (onScreen)
+        xz = screenPlace.xz;
+    else if (onWay)
+        xz = wayPlace.xz;
+    else if (SurfaceUnderSky(surface, xz, there, seaThere) && abs(there - height) < 0.5)
     {
         since = max(since + (there - height) / d.speed, 0.0);
         height = there;
@@ -323,13 +540,21 @@ void CSField(uint3 id : SV_DispatchThreadID)
     }
     else
         xz = d.position.xz;
-    bool onWater = onSea || LakeOrRiverAt(surface, xz, height, 0.15);
+    bool onWater = !onScreen && !onWall && (onSea || LakeOrRiverAt(surface, xz, height, 0.15));
 
     // Struck within this frame: the ring on the water starts
     if (rings && onWater && since < F.DeltaTime && all(abs(xz - F.Eye.xz) < STRIKE_REACH))
         RingWater(F, xz, d.id);
 
-    if (!makesSplash || FieldRand(d.id + 8u) >= F.SplashShare)
+    // On what the screen shows, a splash only off the face the drop strikes, whichever way it stands: a wall the wind
+    // drives the rain into splashes too ("rain that hits the walls gets not splashes", user; until then nothing steeper
+    // than 0.3 up did). Not where the drop comes out through a face from behind (a tower's lee side, whose far side it
+    // entered out of sight; a sail seen from below): it ends there, but it struck the other side
+    if (!makesSplash || FieldRand(d.id + 8u) >= F.SplashShare || (onScreen && dot(screenNormal, fall) > -0.05))
+        return;
+    // A wall's side the screen does not show where the slice has it is turned away or hidden: no splash to see, and
+    // by the slice alone it would stand up to a texel off the wall, in the air or inside it
+    if (onWall && !onScreen)
         return;
     // On hard ground the splash is over in half the time
     float life = F.SplashLife * (onWater ? 1.0 : 0.5) * lerp(0.75, 1.0, FieldRand(d.id + 6u));
@@ -344,19 +569,34 @@ void CSField(uint3 id : SV_DispatchThreadID)
     splash.Random = FieldRand(d.id + 9u);
     splash.Water = onWater ? 1.0 : 0.0;
     splash.Fade = d.flat * falls;
-    splash.Pad = 0.0;
+    splash.Lean = 0.0;
     if (!InView(splash.Position + float3(0.0, 0.5 * splash.Size, 0.0), splash.Size))
         return;
     // It stands on the surface as the surface lies there: a wave's flank, a roof's pitch, a bank (the surface a step to
     // each side; a wall's edge within the step counts as no steeper than a 56° slope)
-    splash.Normal = float3(0.0, 1.0, 0.0);
+    // What the screen shows there has its normal in the G-buffer; a wall's side found on the way faces as the slice's
+    // heights fall
+    splash.Normal = onScreen ? screenNormal : wallNormal;
     float aside, ahead;
     bool seaAside, seaAhead;
-    if (SurfaceUnderSky(surface, xz + float2(SLOPE_STEP, 0.0), aside, seaAside)
+    if (!onScreen && !onWall && SurfaceUnderSky(surface, xz + float2(SLOPE_STEP, 0.0), aside, seaAside)
         && SurfaceUnderSky(surface, xz + float2(0.0, SLOPE_STEP), ahead, seaAhead))
     {
         float2 slope = clamp(float2(aside - height, ahead - height) / SLOPE_STEP, -1.5, 1.5);
         splash.Normal = normalize(float3(-slope.x, 1.0, -slope.y));
+    }
+    // On hard ground the water goes on the way the drop came: how much of its way ran along the surface, and which
+    // way (rain driven into a wall is thrown down it, not out of it in a ring)
+    if (!onWater)
+    {
+        // Larger than on water, and twice the size on a wall: it has no jet to show it, only its spray, and a wall is
+        // looked at from farther off and face on (at the water's size it was a pixel or two)
+        splash.Size *= lerp(2.0, 1.4, saturate(splash.Normal.y));
+        float3 along = fall - splash.Normal * dot(fall, splash.Normal);
+        float3 axisX, axisZ;
+        SplashAxes(splash.Normal, axisX, axisZ);
+        float turn = atan2(dot(along, axisZ), dot(along, axisX)) / 6.283185;
+        splash.Lean = floor(saturate(length(along)) * 15.0) + frac(turn + 1.0) * 0.999;
     }
     RWStructuredBuffer<uint> args = ResourceDescriptorHeap[ArgsUAVIdx];
     uint at;
