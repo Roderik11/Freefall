@@ -285,9 +285,16 @@ namespace Freefall.World
             {
                 float side = CellSize * LongSquareCells;
                 var (ex, ez) = LongKeyOf(KeyOf(eye.X, eye.Z));
-                int around = (int)MathF.Ceiling((LongestRing + RingMargin) * Leave / side) + 1;
-                for (int qz = ez - around; qz <= ez + around; qz++)
-                    for (int qx = ex - around; qx <= ex + around; qx++)
+                int around = (int)MathF.Min(MathF.Ceiling((LongestRing + RingMargin) * Leave / side), 1 << 20) + 1;
+                // Only the squares the grid has: a ring made under the world map bake's LODScale of 1000 (a town piece's
+                // cull distance times 1000) reached thousands of kilometres, and every look walked millions of empty
+                // squares for 19 s (2026-11-28)
+                var (sx0, sz0) = LongKeyOf(KeyMin);
+                var (sx1, sz1) = LongKeyOf(KeyMax);
+                int qx0 = Math.Max(ex - around, sx0), qx1 = Math.Min(ex + around, sx1);
+                int qz0 = Math.Max(ez - around, sz0), qz1 = Math.Min(ez + around, sz1);
+                for (int qz = qz0; qz <= qz1; qz++)
+                    for (int qx = qx0; qx <= qx1; qx++)
                     {
                         if (!LongSquares.TryGetValue((qx, qz), out var square)) continue;
                         // Its cells' centres, and its slices' heights: all of it out of reach, none of it looked at
