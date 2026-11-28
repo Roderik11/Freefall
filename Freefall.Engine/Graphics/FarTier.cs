@@ -6,24 +6,25 @@ namespace Freefall.Graphics
 {
     /// <summary>
     /// The far tier: placements nearer than <see cref="From"/> metres to the camera are drawn as instances of their own
-    /// (CommandBuffer.AddPersistent with farTier), further away by merged far meshes (<see cref="Mesh.CellFade"/>). Over
-    /// <see cref="Band"/> metres the two dither into each other cell by cell, on the blue noise of the LOD crossfade, so
-    /// together they cover each pixel once (common.fx FarTierShows); shadows switch at half way. Set into every effect's
-    /// scene constants by the camera. <see cref="Band"/> 0 = no far tier: instances draw everywhere, far meshes nowhere.
+    /// (CommandBuffer.AddPersistent with farTier), further away by the far forest's forms (<see cref="FarForest"/>: a
+    /// tree's cards, anything's impostor). Over <see cref="Band"/> metres the two dither into each other cell by cell,
+    /// on the blue noise of the LOD crossfade, so together they cover each pixel once (common.fx FarTierShows); shadows
+    /// switch at half way. By true distance since 2026-11-28 (a cell's centre at the placement's own height). Set into
+    /// every effect's scene constants by the camera. <see cref="Band"/> 0 = no far tier: instances draw everywhere,
+    /// the far forms nowhere.
     ///
     /// <para><b>Profiles</b> (WORLD_CELLS_PLAN.md stage 4): a generator may hand over to its far form at another distance
     /// (<c>PCGComponent.Ring</c>). Each distance is a profile, at most <see cref="MaxProfiles"/>; profile 0 is
     /// <see cref="From"/> itself. Its band is <see cref="Band"/> scaled with its distance. A draw names its profile: an
-    /// instance in bits 8–13 of <c>InstanceDescriptor.MeshPartIdx</c>, a far mesh's part in bits 8–13 of its
-    /// <c>MeshPartEntry.Flags</c> (<see cref="MeshPart.FarProfile"/>), the far forest per kind. The shaders read the
+    /// instance in bits 8–13 of <c>InstanceDescriptor.MeshPartIdx</c>, the far forest per kind. The shaders read the
     /// table (from, band) through <c>SceneConstants.FarTierProfilesIdx</c>.</para>
     /// </summary>
     public static class FarTier
     {
-        /// <summary>Metres from the camera (level) where the far meshes start to take over: profile 0.</summary>
+        /// <summary>Metres from the camera where the far forms start to take over: profile 0.</summary>
         public static float From = 800f;
 
-        /// <summary>Metres over which instances and far meshes dither into each other at <see cref="From"/>; 0 = off. The
+        /// <summary>Metres over which instances and far forms dither into each other at <see cref="From"/>; 0 = off. The
         /// world cells (<see cref="Freefall.World.WorldCellSystem"/>) set it to <see cref="DefaultBand"/> while any generator
         /// keeps its placements in cells, and back to 0 when none does.</summary>
         public static float Band;
@@ -34,7 +35,7 @@ namespace Freefall.Graphics
         /// <summary>
         /// Metres round the camera (level) within which every kind of the world cells keeps its instances and nothing takes
         /// a far form; 0 = off, the far tier as usual. While above 0 the world cells hold <see cref="Band"/> at 0 (instances
-        /// draw at any distance; far meshes and the far forest nowhere) and every kind's ring reaches at least this far. For
+        /// draw at any distance; the far forest nowhere) and every kind's ring reaches at least this far. For
         /// the world map's bake, which draws a chunk up to 1 km wide from straight above: a tree kind hands over where its
         /// coarsest LOD starts, as near as 128 m, so the chunk's corners showed far forms.
         /// </summary>

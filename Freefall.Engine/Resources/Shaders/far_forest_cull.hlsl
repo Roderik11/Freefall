@@ -62,6 +62,7 @@ cbuffer FarForestView : register(b4)
     uint HiZTexture;            // the camera's Hi-Z pyramid (linear depth, farthest of 2x2); 0 = none
     float2 HiZSize;
     uint HiZMipCount;
+    float LodFactor;            // LODScale x sqrt(FoVFactor): x FarKind.HandTerm x a tree's scale = where its mesh's last LOD starts
 };
 
 #include "far_forest.hlsli"
@@ -76,14 +77,28 @@ struct CascadeData
 };
 
 // The far side's share of a cell for a far tier profile, quantized as common.fx FarTierShows does (0..127)
-uint FarShare(float2 cellCentre, uint profile)
+uint FarShare(float3 cellCentre, uint profile)
 {
     StructuredBuffer<float2> profiles = ResourceDescriptorHeap[ProfilesIdx];
     float2 p = profiles[profile];   // (from, band)
     if (p.y <= 0.0)
         return 0u;
-    float share = saturate((length(cellCentre - CamPos.xz) - p.x) / p.y);
+    float share = saturate((length(cellCentre - CamPos) - p.x) / p.y);
     return (uint)(share * 127.0 + 0.5);
+}
+
+// A tree's cell as common.fx FarTierCellOf gives it: the cell's centre at the tree's own height
+float3 TreeCell(FarCell c, FarTree t)
+{
+    return float3(c.Centre.x, t.Position.y, c.Centre.y);
+}
+
+// A cell's centre at the end of its box's height that is farther from the camera: what shows no share from there,
+// shows none from anywhere in the cell
+float3 CellFarEnd(FarCell c)
+{
+    float y = abs(c.Min.y - CamPos.y) > abs(c.Max.y - CamPos.y) ? c.Min.y : c.Max.y;
+    return float3(c.Centre.x, y, c.Centre.y);
 }
 
 // A sphere against the view's sides (clip space), in front of the camera
@@ -197,7 +212,7 @@ void CSCullCells(uint3 id : SV_DispatchThreadID)
     FarCell c = cells[id.x];
 
     // Nearer than the band of its nearest hand-over, its instances draw all of it
-    if (FarShare(c.Centre, c.Profile) == 0u) return;
+    if (c.ByLod == 0u && FarShare(CellFarEnd(c), c.Profile) == 0u) return;
 
     float3 centre = (c.Min + c.Max) * 0.5;
     float radius = length(c.Max - c.Min) * 0.5 * max(MaxGrow, 1.0);   // its trees may grow (thinning)
@@ -227,24 +242,43 @@ void CSCullTrees(uint3 group : SV_GroupID, uint gi : SV_GroupIndex)
         FarTree t = trees[index];
         uint kind = FarTreeKind(t);
         FarKind k = kinds[kind];
-        if (k.Profile != c.Profile && FarShare(c.Centre, k.Profile) == 0u) continue;   // its own instances still draw it
         float3 centre; float radius;
         TreeSphere(t, k, centre, radius);
         float distance = max(length(centre - CamPos), 1.0);
-        float grow;
-        if (Thinned(t, k, distance, grow)) continue;
-        centre = t.Position + (centre - t.Position) * grow;
-        radius *= grow;
+        uint bits;
+        if (k.HandTerm > 0.0)
+        {
+            // In place of its mesh's last LOD: from just before that LOD would start, by its own distance
+            float from = k.HandTerm * FarTreeScale(t) * LodFactor;
+            float share = saturate((distance - FAR_LOD_FROM * from) / max((FAR_LOD_FULL - FAR_LOD_FROM) * from, 1.0));
+            // and past the ring its instances end at, whatever its LOD (far_forest.hlsli FAR_IMPOSTOR_RING)
+            if ((k.Impostor & FAR_IMPOSTOR_RING) != 0u)
+                share = max(share, (float)FarShare(TreeCell(c, t), k.Profile) / 127.0);
+            if (share <= 0.0) continue;
+            bits = max((uint)(share * 255.0 + 0.5), 1u);
+        }
+        else
+        {
+            if (FarShare(TreeCell(c, t), k.Profile) == 0u) continue;   // its own instances still draw it
+            float grow;
+            if (Thinned(t, k, distance, grow)) continue;
+            centre = t.Position + (centre - t.Position) * grow;
+            radius *= grow;
+            bits = FarGrowBits(grow, 255u);
+        }
         if (!InView(centre, radius)) continue;
         if (radius * PixelsPerMetre / distance < MinPixels) continue;
 
         uint slot;
         args.InterlockedAdd(kind * FAR_COMMAND_UINTS * 4u + FAR_COMMAND_INSTANCES, 1u, slot);
-        visible[k.VisibleBase + slot] = index | (FarGrowBits(grow, 255u) << 24);
+        visible[k.VisibleBase + slot] = index | (bits << 24);
     }
 }
 
 // ─── The sun's cascades ──────────────────────────────────────────────────────
+
+// Metres past a tree (towards the camera and away) within which its shadow is looked for
+#define FAR_SHADOW_REACH 60.0
 
 [numthreads(64, 1, 1)]
 void CSResetShadow(uint3 id : SV_DispatchThreadID)
@@ -278,7 +312,7 @@ void CSCullShadowCells(uint3 id : SV_DispatchThreadID)
     FarCell c = cells[id.x];
 
     // The far side casts from half way through the band (the instances before): the nearest hand-over's for the cell
-    if (FarShare(c.Centre, c.Profile) < 64u) return;
+    if (c.ByLod == 0u && FarShare(CellFarEnd(c), c.Profile) < 64u) return;
 
     float3 centre = (c.Min + c.Max) * 0.5;
     float radius = length(c.Max - c.Min) * 0.5;
@@ -319,18 +353,38 @@ void CSCullShadowTrees(uint3 group : SV_GroupID, uint gi : SV_GroupIndex)
         FarTree t = trees[index];
         uint kind = FarTreeKind(t);
         FarKind k = kinds[kind];
-        if (k.Profile != c.Profile && FarShare(c.Centre, k.Profile) < 64u) continue;   // its own instances still cast
         float3 centre; float radius;
         TreeSphere(t, k, centre, radius);
-        // The trees the camera keeps cast, grown as it draws them (thinned by its distance)
-        float grow;
-        if (Thinned(t, k, max(length(centre - CamPos), 1.0), grow)) continue;
-        centre = t.Position + (centre - t.Position) * grow;
-        radius *= grow;
+        float grow = 1.0;
+        if (k.HandTerm > 0.0)
+        {
+            // In place of its mesh's last LOD: it casts from where the mesh stops, or from half way through the
+            // band of the ring its instances end at
+            bool casts = length(centre - CamPos) >= FAR_LOD_FULL * k.HandTerm * FarTreeScale(t) * LodFactor;
+            if (!casts && (k.Impostor & FAR_IMPOSTOR_RING) != 0u)
+                casts = FarShare(TreeCell(c, t), k.Profile) >= 64u;
+            if (!casts) continue;
+        }
+        else
+        {
+            if (FarShare(TreeCell(c, t), k.Profile) < 64u) continue;   // its own instances still cast
+            // The trees the camera keeps cast, grown as it draws them (thinned by its distance)
+            if (Thinned(t, k, max(length(centre - CamPos), 1.0), grow)) continue;
+            centre = t.Position + (centre - t.Position) * grow;
+            radius *= grow;
+        }
         uint growBits = FarGrowBits(grow, 127u) << 22;
+        // A cascade is read by what lies in its slice of view depth, and a far tree's shadow falls near the tree: only
+        // the cascades whose slice comes within FAR_SHADOW_REACH of it take it. The cascades' squares overlap widely
+        // (two of four had the same radius), so without this a tree was listed for nearly all of them, more than its
+        // kind's list has room for (FarForest.ShadowEntriesPerTree), and which of them were then drawn changed from
+        // frame to frame: the shadows flickered (seen on rock impostors, 2026-11-28).
+        float viewDepth = length(centre - CamPos);
         for (uint s = 0; s < CascadeCount; s++)
         {
             if ((mask & (1u << s)) == 0u) continue;
+            float2 slice = cascades[s].SplitDistances.xy;
+            if (viewDepth + radius + FAR_SHADOW_REACH < slice.x || viewDepth - radius - FAR_SHADOW_REACH > slice.y) continue;
             float reach;
             if (!InCascade(cascades[s].VP, centre, radius, reach)) continue;
             if (s > 0u && 2.0 * reach < MinCasterClip) continue;   // a texel or two: screen-space shadows carry it

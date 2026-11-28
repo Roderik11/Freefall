@@ -64,7 +64,7 @@ namespace Freefall.Editor.Commands
 
             void Check(Component? owner, Entity? entity, Freefall.Graphics.Mesh mesh, Matrix4x4 world)
             {
-                if (mesh == null || mesh.CellFade) return;
+                if (mesh == null) return;
                 if (Ignored(mesh.Name) || Ignored((owner?.Entity ?? entity)?.Name)) return;
                 var box = mesh.BoundingBox;
                 var lo = box.Min; var hi = box.Max;

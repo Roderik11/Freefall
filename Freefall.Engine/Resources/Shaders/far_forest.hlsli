@@ -5,17 +5,22 @@
 #ifndef FAR_FOREST_HLSLI
 #define FAR_FOREST_HLSLI
 
-// One tree: its world position, and packed: yaw (10 bits, of a turn), scale across (7 bits) and up (7 bits, in
-// FAR_TREE_SCALE_STEP), its kind (8 bits)
+// One tree: its world position, and packed: yaw (8 bits, of a turn), scale across (7 bits) and up (7 bits, in
+// FAR_TREE_SCALE_STEP), its kind (10 bits). Turn: for a kind that is turned freely (an impostor of the whole sphere, a
+// rock), its turn in place of the yaw (FarTreeTurn)
 struct FarTree
 {
     float3 Position;
     uint Packed;
+    uint Turn;
 };
 
 // A kind of tree: the part it draws (the coarsest LOD's cards) and its indices (an indexed draw: a card's corners are
 // shaded once), where its lists start in the visible buffer and the shadow buffer, its material, the part's bounding
-// sphere (centre height, radius) and its crown's half width (the part's box across) in the tree's own frame
+// sphere (centre height, radius) and its crown's half width (the part's box across) in the tree's own frame.
+// An impostor kind (Graphics.Impostor, impostor.hlsli) draws a quad instead and brings what its atlas holds: its views
+// a side and flags, a view's size in texels, the window every view was taken in (centre, half size, the depth range)
+// and the two surface values its atlas does not hold.
 struct FarKind
 {
     uint MeshPartId;
@@ -32,8 +37,31 @@ struct FarKind
     uint BaseIndex;           // the part's first index
     float HalfWidth;          // what thinning measures on screen
     uint Profile;             // the far tier profile it hands over at (common.fx FarTierProfile; 0 = FarTierFrom)
-    uint2 _pad;
+    uint Impostor;            // 0 = cards; else views a side (low 8 bits) | FAR_IMPOSTOR_*
+    float ImpostorTile;
+    float3 ImpostorCentre;
+    float ImpostorDepth;
+    float2 ImpostorHalfSize;
+    float2 ImpostorSurface;   // the G-buffer's Data.r and Data.g of its surface
+    float HandTerm;           // > 0: an impostor in place of its mesh's last LOD (below); 0: it hands over at its profile's ring alone
+    uint _kindPad;
 };
+
+// An impostor in place of a mesh's last LOD (a tree's, whose last LOD was its cards): it shows where that LOD would,
+// by the tree's own distance to the camera, not by a ring over the ground. The mesh's last LOD starts at
+// HandTerm x the tree's scale x LodFactor metres (LODScale x sqrt(FoVFactor), as cull_instances.hlsl switches); the
+// impostor dithers in from FAR_LOD_FROM of that and is whole by FAR_LOD_FULL, before the mesh leaves. Its share
+// rides in its list entry where a card's growth does.
+// With FAR_IMPOSTOR_RING it also shows past its profile's ring whatever its LOD (the larger share of the two): its
+// mesh is instances that end there (they dither out over the band, common.fx FarTierInstance). A great tree's
+// cards would start at 2 km and its instances end at 800 m: by its LOD alone it was gone in between (2026-11-28).
+// Without the flag the mesh is an entity, drawn at any distance (World.LooseTrees).
+#define FAR_LOD_FROM 0.8
+#define FAR_LOD_FULL 0.95
+
+#define FAR_IMPOSTOR_HEMI       (1u << 8)   // views of the upper half only: it stands upright and turns about up
+#define FAR_IMPOSTOR_VEGETATION (1u << 9)   // a plant: its own tint (TreeTint), the vegetation flag and translucency
+#define FAR_IMPOSTOR_RING       (1u << 10)  // with HandTerm: its mesh's instances end at its profile's ring (above)
 
 // Thinning (as the grass's plants, stochastic simplification): a tree whose crown is narrower on screen than ThinPixels
 // is kept with the share (width / ThinPixels)^2, so the trees per bit of screen stay the same however far, and a kept
@@ -51,6 +79,12 @@ uint FarGrowBits(float grow, uint levels)
 float FarGrowOf(uint bits, uint levels)
 {
     return 1.0 + (float)bits / (float)levels * FAR_GROW_RANGE;
+}
+
+// What a kind's list entry carries as growth: a tree in place of its mesh's last LOD never thins (its bits are its share)
+float FarEntryGrow(float handTerm, uint bits, uint levels)
+{
+    return handTerm > 0.0 ? 1.0 : FarGrowOf(bits, levels);
 }
 
 // The tree's world matrix grown about its foot
@@ -79,22 +113,22 @@ struct FarCell
     uint Count;
     float2 Centre;
     uint Profile;
-    uint _pad;
+    uint ByLod;               // 1: it holds trees that hand over by their own distance: no ring decides for the cell
 };
 
 #define FAR_TREE_SCALE_STEP 0.025
 
 uint FarTreeKind(FarTree t)
 {
-    return t.Packed >> 24;
+    return t.Packed >> 22;
 }
 
 // The tree's world matrix: scale, then a turn about up, then its position (as the placement's)
 row_major float4x4 FarTreeWorld(FarTree t)
 {
-    float yaw = (float)(t.Packed & 0x3FFu) * (6.28318530718 / 1024.0);
-    float across = (float)((t.Packed >> 10) & 0x7Fu) * FAR_TREE_SCALE_STEP;
-    float up = (float)((t.Packed >> 17) & 0x7Fu) * FAR_TREE_SCALE_STEP;
+    float yaw = (float)(t.Packed & 0xFFu) * (6.28318530718 / 256.0);
+    float across = (float)((t.Packed >> 8) & 0x7Fu) * FAR_TREE_SCALE_STEP;
+    float up = (float)((t.Packed >> 15) & 0x7Fu) * FAR_TREE_SCALE_STEP;
     float s, c;
     sincos(yaw, s, c);
     return float4x4(c * across, 0, -s * across, 0,
@@ -103,10 +137,46 @@ row_major float4x4 FarTreeWorld(FarTree t)
                     t.Position.x, t.Position.y, t.Position.z, 1);
 }
 
+// A freely turned tree's turn (FarForest.PackTurn): which of x, y, z, w is the largest (2 bits) and the other three in
+// 10 bits each over ±1/√2
+float4 FarTreeTurn(uint packed)
+{
+    uint largest = packed >> 30;
+    float3 v = (float3(packed & 1023u, (packed >> 10) & 1023u, (packed >> 20) & 1023u) / 1023.0 * 2.0 - 1.0) * 0.70710678;
+    float w = sqrt(saturate(1.0 - dot(v, v)));
+    return largest == 0u ? float4(w, v.x, v.y, v.z)
+         : largest == 1u ? float4(v.x, w, v.y, v.z)
+         : largest == 2u ? float4(v.x, v.y, w, v.z)
+                         : float4(v.x, v.y, v.z, w);
+}
+
+// The world matrix of a tree that is turned freely: scale, then its turn, then its position
+row_major float4x4 FarTreeWorldTurned(FarTree t)
+{
+    float4 q = FarTreeTurn(t.Turn);
+    float across = (float)((t.Packed >> 8) & 0x7Fu) * FAR_TREE_SCALE_STEP;
+    float up = (float)((t.Packed >> 15) & 0x7Fu) * FAR_TREE_SCALE_STEP;
+    float xx = q.x * q.x, yy = q.y * q.y, zz = q.z * q.z;
+    float xy = q.x * q.y, xz = q.x * q.z, yz = q.y * q.z;
+    float wx = q.w * q.x, wy = q.w * q.y, wz = q.w * q.z;
+    float3 r0 = float3(1.0 - 2.0 * (yy + zz), 2.0 * (xy + wz), 2.0 * (xz - wy));
+    float3 r1 = float3(2.0 * (xy - wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz + wx));
+    float3 r2 = float3(2.0 * (xz + wy), 2.0 * (yz - wx), 1.0 - 2.0 * (xx + yy));
+    return float4x4(float4(r0 * across, 0), float4(r1 * up, 0), float4(r2 * across, 0), float4(t.Position, 1));
+}
+
+// The tree's world matrix as its kind turns it
+row_major float4x4 FarTreeWorldOf(FarTree t, FarKind k)
+{
+    if (k.Impostor != 0u && (k.Impostor & FAR_IMPOSTOR_HEMI) == 0u)
+        return FarTreeWorldTurned(t);
+    return FarTreeWorld(t);
+}
+
 // The larger of the two scales: what the bounding sphere grows by
 float FarTreeScale(FarTree t)
 {
-    return max((float)((t.Packed >> 10) & 0x7Fu), (float)((t.Packed >> 17) & 0x7Fu)) * FAR_TREE_SCALE_STEP;
+    return max((float)((t.Packed >> 8) & 0x7Fu), (float)((t.Packed >> 15) & 0x7Fu)) * FAR_TREE_SCALE_STEP;
 }
 
 #endif

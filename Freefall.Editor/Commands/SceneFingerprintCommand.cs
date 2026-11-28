@@ -103,8 +103,6 @@ namespace Freefall.Editor.Commands
             foreach (var component in transform.Entity.Components)
             {
                 if (component is not MeshRenderer { Enabled: true, Mesh: { } mesh }) continue;
-                // A world cells' far mesh stands in for records counted on their own
-                if (mesh.CellFade) continue;
                 Add(sum, mesh, transform.Matrix);
             }
 

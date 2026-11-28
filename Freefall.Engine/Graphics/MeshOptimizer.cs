@@ -32,8 +32,8 @@ namespace Freefall.Graphics
             byte* vertex_lock, nuint target_index_count, float target_error, uint options, float* result_error);
 
         /// <summary>
-        /// Simplify an indexed triangle list by position alone (no attributes): the world cells' far meshes, whose rock
-        /// shells are welded by position first. Same contract as <see cref="meshopt_simplifyWithAttributes"/>.
+        /// Simplify an indexed triangle list by position alone (no attributes). Same contract as
+        /// <see cref="meshopt_simplifyWithAttributes"/>. (Unused since the world cells' merged far meshes went, 2026-11-28.)
         /// </summary>
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
         public static extern nuint meshopt_simplify(

@@ -152,6 +152,9 @@ VSOutput VS(uint primitiveVertexID : SV_VertexID, uint instanceID : SV_InstanceI
     output.TransformSlot = slot;
     output.MeshPartIdx = desc.MeshPartIdx;
     output.LodFade = DrawEntryFade(packedIdx);
+    // The far tier's near side: it dithers out as its far form dithers in (common.fx FarTierInstance)
+    if (!FarTierInstance(desc.MeshPartIdx, World, output.LodFade))
+        output.Position = float4(0.0, 0.0, 0.0, 1.0);
     return output;
 }
 
@@ -204,6 +207,8 @@ ShadowVSOutput ShadowVertex(uint primitiveVertexID, uint instanceID, bool local)
     output.TexCoord = uvs[vertexID];
     output.TexCoord.y = 1 - output.TexCoord.y;
     output.MaterialID = desc.MaterialId;
+    if (!FarTierInstanceCasts(desc.MeshPartIdx, World))   // its far form casts from half way through the band
+        output.Position = float4(0.0, 0.0, 0.0, 1.0);
     return output;
 }
 

@@ -9,29 +9,31 @@ using Freefall.Graphics;
 
 namespace Freefall.World
 {
-    /// <summary>What stands in for an owner's placements past their ring (the far tier).</summary>
+    /// <summary>What stands in for an owner's placements past their ring (the far tier). The numbers are what scenes
+    /// and graphs hold: 2 was Merged (one far mesh a generator, dropped 2026-11-28 for the impostors).</summary>
     public enum FarForm
     {
-        /// <summary>From each part's material: a tree's cards (gbuffer_crossmesh) as a far forest, CliffRock shells merged
-        /// into a far mesh, nothing for the rest.</summary>
-        Auto,
-        /// <summary>The cards alone, as a far forest.</summary>
-        Cards,
-        /// <summary>Shells and cards merged into one far mesh.</summary>
-        Merged,
+        /// <summary>An impostor of each prefab that is a tree (its last LOD is cards) or a rock (a CliffRock shell):
+        /// a picture of it from every side as one quad a placement in the far forest (<see cref="Impostors"/>).
+        /// Nothing for the rest: it is drawn until it is too small to see.</summary>
+        Auto = 0,
+        /// <summary>A tree's own cards (its last LOD) in the far forest, as before the impostors.</summary>
+        Cards = 1,
         /// <summary>Nothing: the placements fade out at their ring.</summary>
-        None,
+        None = 3,
+        /// <summary>An impostor of each prefab, whatever it is made of.</summary>
+        Impostor = 4,
     }
 
-    /// <summary>A <c>SpawnPrefab</c> output's far form: the generator's, or one of its own.</summary>
+    /// <summary>A <c>SpawnPrefab</c> output's far form: the generator's, or one of its own (a <see cref="FarForm"/> + 1).</summary>
     public enum SpawnFar
     {
         /// <summary>The generator's (<see cref="PCGComponent.Far"/>).</summary>
-        Generator,
-        Auto,
-        Cards,
-        Merged,
-        None,
+        Generator = 0,
+        Auto = 1,
+        Cards = 2,
+        None = 4,
+        Impostor = 5,
     }
 
     /// <summary>
@@ -79,6 +81,7 @@ namespace Freefall.World
             public float RingSet;               // the ring asked for (owner's or output's), metres; 0 = Auto
             public float Ring;                  // metres its far side starts at (the profile's distance), resolved at End
             public FarForm Far;
+            public FarForm FarNow;              // what Far comes to, resolved with the ring: Auto is Impostor for trees and rocks, itself for the rest (no far form)
             public int Profile;                 // FarTier.ProfileFor(Ring)
             public float CullTerm;              // its renderers' largest radius / LODCullScreenSize: × scale × LODScale × √FoVFactor = where the GPU stops drawing it; 0 = never
             public float MaxScale;              // its placements' largest axis scale (in the output frame)
@@ -108,16 +111,12 @@ namespace Freefall.World
             public float MaxRing;               // the farthest any of its kinds reaches (from + band)
             public readonly List<Transform> Watched = new();  // its output and everything above it, whose moves it hears of
             public Action? OnMoved;
-            public readonly List<Slice> LongSlices = new();   // slices whose ring reaches past the far tier's (WorldCellSystem looks at them by distance)
             public int StatefulRecords;         // records with an id (their prefab keeps state)
+            public bool FarOwed;                // a kind of it got no impostor that may yet come (Impostors.MayYetCome): its far forms are made again shortly
             public Dictionary<int, int>? RecordSlots;   // record → an instance slot its owner keeps and writes (a lit window's)
             public List<int>? Slots;            // every instance slot handed over with a placement, record or live: freed when they go
             public Dictionary<int, ulong>? IdOverrides;   // ids of records that stand on the spot of an earlier one of the same prefab
 
-            public Entity? FarEntity;
-            public Mesh? FarMesh;
-            public long FarVertices, FarTriangles, FarParts, FarVram, FarCardTriangles;
-            public double FarBuildMs;
             public long InstanceDraws;
 
             public string Name => Component?.Entity?.Name ?? Uid.ToString();
@@ -141,13 +140,24 @@ namespace Freefall.World
             public readonly List<int> Records = new();
             public readonly List<Group> Groups = new(1);
             public Vector2 Min = new(float.MaxValue), Max = new(float.MinValue);   // world XZ of its placements
+            public float MinY = float.MaxValue, MaxY = float.MinValue;              // and their heights
             public bool Gone;                           // its owner ran again or was cleared
             public bool Near;                           // a viewer within A: its entities
             public Entity? Spawned;
             public List<Entity?>? Copies;               // its copies by record (null where none was made), while it is spawned
             public List<(Entity Copy, int Record)>? Stateful;   // its copies that keep state, while it is spawned
             public float MaxRing;                       // the farthest any of its groups is wanted from (its kinds' rings)
+            public Vector2 Centre;                      // its cell's centre (the look measures to it)
+            public bool Long;                           // it is in a LongSquare
             public int Stamp;                           // the look that last visited it
+            // What the last look that walked its groups found, kept while it holds (WorldCellSystem.Look): none of them
+            // enters or leaves its ring while the camera's squared distance stays in [StableFrom, StableTo), so the
+            // looks until then pass over them. LookedWith: the rings' key of that walk (0: walk them again; set to 0
+            // by whatever changes what a walk would find: instances made or dropped, the slice spawned or despawned).
+            public int LookedWith;
+            public float StableFrom, StableTo;
+            public bool GroupsWanted;                   // a group of it was in its ring or had instances
+            public bool InActive;                       // it is in Active
         }
 
         /// <summary>A slice's records of one kind: instanced together, while the camera is within the kind's ring.</summary>
@@ -170,6 +180,32 @@ namespace Freefall.World
         /// <summary>Slices holding or wanting entities or instances: a look visits these and the squares round the viewers, never the whole map.</summary>
         internal static readonly HashSet<Slice> Active = new();
 
+        /// <summary>
+        /// The slices wanted from further away than the far tier's ring (rocks, logs, bushes: drawn until the GPU drops
+        /// them, up to 4 km), by squares of <see cref="LongSquareCells"/> cells. A look visits the squares within the
+        /// longest of those rings and passes by a square out of its own slices' reach: through every owner's list it
+        /// touched some 26,000 slices of the whole-land woods, most of a look's 1.8 ms (2026-11-28).
+        /// </summary>
+        internal sealed class LongSquare
+        {
+            public readonly List<Slice> Slices = new();
+            public float MaxRing;                               // the farthest any slice it has held is wanted from
+            public float MinY = float.MaxValue, MaxY = float.MinValue;   // and their heights
+        }
+
+        internal const int LongSquareCells = 8;
+        internal static readonly Dictionary<(int, int), LongSquare> LongSquares = new();
+        internal static float LongestRing;   // over every square; back to 0 when none is left
+
+        internal static (int, int) LongKeyOf((int, int) cell) => (cell.Item1 >> 3, cell.Item2 >> 3);
+
+        /// <summary>Slices came or went (an owner was built or dropped) since the last look: the next one is due at
+        /// once, whether a viewer moved or not.</summary>
+        internal static volatile bool LookDue = true;
+
+        /// <summary>Counts every time a kind's ring is worked out: part of the key a look's kept findings hold under.</summary>
+        internal static int RingsVersion;
+
         internal static (int X, int Z) KeyMin = (int.MaxValue, int.MaxValue), KeyMax = (int.MinValue, int.MinValue);
         internal static IReadOnlyDictionary<(int, int), Cell> Cells => s_cells;
         internal static Dictionary<ulong, Owner>.ValueCollection Owners => s_owners.Values;   // a struct enumerator: a look allocates nothing
@@ -191,6 +227,9 @@ namespace Freefall.World
 
         // ── The API ──
 
+        // A far form a scene or a graph kept that is no more (2, Merged) reads as Auto
+        private static FarForm Known(FarForm far) => far is FarForm.Cards or FarForm.None or FarForm.Impostor ? far : FarForm.Auto;
+
         /// <summary>
         /// A spawner starts placing: whatever it placed before is let go of (entities, instances, far form), and what it
         /// places until <see cref="End"/> is kept in <paramref name="container"/>'s frame. Near cells' entities go under
@@ -207,7 +246,7 @@ namespace Freefall.World
                 Drop(o);
             o.Component = owner;
             o.Container = container;
-            o.Far = far;
+            o.Far = Known(far);
             o.Ring = ring;
             o.Open = true;
             o.Generation++;
@@ -276,7 +315,7 @@ namespace Freefall.World
                 return;
             }
             float kindRing = ring > 0f ? ring : o.Ring;   // 0 = Auto, resolved at End
-            var kindFar = far == SpawnFar.Generator ? o.Far : (FarForm)((int)far - 1);
+            var kindFar = far == SpawnFar.Generator ? o.Far : Known((FarForm)((int)far - 1));
             var key = (prefab, kindRing, kindFar, swap);
             if (!o.KindIndex.TryGetValue(key, out int index))
             {
@@ -314,13 +353,15 @@ namespace Freefall.World
         /// <summary>
         /// The ring of a kind: the one asked for; with Auto, where its coarsest LOD starts when its far form draws that LOD
         /// as it is (a tree's cards in a far forest: nothing changes on screen where it hands over), else the far tier's
-        /// own distance (merged shells, simplified, keep it). Worked out with the camera of the moment (its field of view,
+        /// own distance, or further out where an impostor's picture would be stretched (Impostors.Magnify). Worked out with the camera of the moment (its field of view,
         /// LODScale) and the kind's largest placement.
         /// </summary>
         private static void ResolveRing(Owner o, Kind k)
         {
             k.Coarse = false;
             k.NoFar = false;
+            // Auto: an impostor for a tree (its last LOD is cards) and a rock (CliffRock shells), nothing for the rest
+            k.FarNow = k.Far == FarForm.Auto && PrefabShapes.Of(k.Prefab).Length > 0 ? FarForm.Impostor : k.Far;
             float ring = k.RingSet > 0f ? k.RingSet : FarTier.From;
 
             // Nothing stands in for it far away (no far form, or none of its parts are what its far form takes): it is drawn
@@ -335,7 +376,7 @@ namespace Freefall.World
                 return;
             }
 
-            if (k.RingSet <= 0f && k.Far != FarForm.None)
+            if (k.RingSet <= 0f && k.FarNow != FarForm.None)
             {
                 float coarseTerm = 0f;
                 bool covered = true, shells = false, any = false;
@@ -346,38 +387,66 @@ namespace Freefall.World
                     coarseTerm = MathF.Max(coarseTerm, rd.CoarseTerm);
                     shells |= rd.CoarseShells;
                     if (rd.CoarseOther || rd.CoarseTerm <= 0f
-                        || rd.CoarseShells && k.Far is FarForm.Cards
-                        || rd.CoarseCards && k.Far is not (FarForm.Auto or FarForm.Cards or FarForm.Merged))
+                        || rd.CoarseShells && k.FarNow is FarForm.Cards
+                        || rd.CoarseCards && k.FarNow is not (FarForm.Auto or FarForm.Cards or FarForm.Impostor))
                         covered = false;
                 }
-                // Only where the far form is the coarsest LOD itself (cards): merged shells are simplified and lose their
-                // hidden faces, so they keep the far tier's distance, where they were judged
+                // Only where the far form is the coarsest LOD itself (cards), or a tree's impostor, which stands in
+                // for those cards from where they would start, if that is nearer than the far tier's distance (else the
+                // instances would have to reach that far: the great trees' cards start at 2 km). Rocks' impostors keep
+                // the far tier's distance
                 if (any && covered && !shells && coarseTerm > 0f)
                 {
                     float fovFactor = Camera.Main is { FoVFactor: > 0f } cam ? cam.FoVFactor : 5.8284f;   // 45° when there is no camera
                     // As the GPU switches, with room for its hysteresis
                     float coarse = coarseTerm * k.MaxScale * o.FrameScale * Engine.Settings.LODScale * MathF.Sqrt(fovFactor) * 1.1f;
-                    coarse = MathF.Max(2f * CellSize, MathF.Ceiling(coarse / 16f) * 16f);
                     if (coarse < ring)
                     {
-                        ring = coarse;
+                        ring = RingStep(MathF.Max(2f * CellSize, coarse));
                         k.Coarse = true;
                     }
                 }
             }
+            // An impostor is a picture of so many texels: it takes over no nearer than where the screen stretches them
+            // Impostors.Magnify times. A kit rock scaled to 80 m is over 300 pixels at the far tier's 800 m on a wide
+            // screen, five times its picture's 64 texels: it stays an instance until it is small enough.
+            if (k.FarNow == FarForm.Impostor && k.RingSet <= 0f && !k.Coarse && Impostors.Of(k.Prefab, k.Swap) is { } impostor)
+            {
+                float pixelsPerMetre = Camera.Main is { } view
+                    ? 0.5f * MathF.Max(view.Target?.Height ?? 1080, 1) * MathF.Abs(view.Projection.M22) : 1300f;
+                float sharp = 2f * MathF.Max(impostor.HalfWidth, impostor.HalfHeight) * k.MaxScale * o.FrameScale * pixelsPerMetre
+                            / (impostor.Tile * MathF.Max(Impostors.Magnify, 0.25f));
+                sharp = RingStep(sharp);
+                if (sharp > ring)
+                {
+                    ring = sharp;
+                    k.Coarse = false;
+                }
+            }
             k.Ring = ring;
             k.Profile = FarTier.ProfileFor(ring);
+            RingsVersion++;
+        }
+
+        // A ring worked out here, rounded up to one of a few steps (an eighth of an octave from 128 m, in whole 16 m):
+        // each distinct ring is a far tier profile, of which there are 64, and with every tree and rock kind at its own
+        // 16 m TestWorld asked for more ("all 64 far tier profiles taken", 102 times in one load, 2026-11-28)
+        private static float RingStep(float ring)
+        {
+            float steps = MathF.Ceiling(8f * MathF.Log2(MathF.Max(ring, 1f) / 128f) - 1e-3f);
+            return MathF.Ceiling(128f * MathF.Pow(2f, steps / 8f) / 16f - 1e-3f) * 16f;
         }
 
         // How far from the camera a kind's instances are wanted at most: its ring and band, or where the GPU stops drawing it
         private static float ReachOf(Kind k) => k.NoFar ? k.Ring : FarTier.FromOf(k.Profile) + FarTier.BandOf(k.Profile);
 
-        // Whether its far form takes any of its parts: cards (Auto, Cards, Merged) or CliffRock shells (Auto, Merged)
+        // Whether its far form takes any of its parts: cards take a tree's cards, an impostor whatever it is made of
         private static bool HasFarForm(Kind k)
         {
-            if (k.Far == FarForm.None) return false;
+            if (k.FarNow == FarForm.None) return false;
+            if (k.FarNow == FarForm.Impostor) return true;
             foreach (var part in PrefabShapes.Of(k.Prefab))
-                if (k.Far != FarForm.Cards || part.Kind == PrefabShapes.Kind.Card) return true;
+                if (k.FarNow != FarForm.Cards || part.Kind == PrefabShapes.Kind.Card) return true;
             return false;
         }
 
@@ -398,7 +467,7 @@ namespace Freefall.World
 
         private static float MaxAxisScale(in Matrix4x4 m) => PrefabShapes.MaxAxisScale(m);
 
-        /// <summary>The placing is done: the records go into their cells and the far form is made (the far mesh on workers).</summary>
+        /// <summary>The placing is done: the records go into their cells and the far form is made.</summary>
         public static void End(Component owner)
         {
             if (!s_owners.TryGetValue(owner.UID, out var o) || !o.Open) return;
@@ -417,6 +486,12 @@ namespace Freefall.World
 
         // Owners whose output (or something above it) moved since the last frame: re-sliced by the system
         private static readonly HashSet<Owner> s_moved = new();
+
+        private static volatile bool s_farFormsChanged;
+
+        /// <summary>What the far forms are made from changed (a mesh an impostor was captured from was built again):
+        /// every owner's rings and far forms are made again at the next update.</summary>
+        public static void FarFormsChanged() => s_farFormsChanged = true;
 
         // The owner hears of its output and everything above it moving (Transform.OnChanged is a transform's own change)
         private static void Watch(Owner o)
@@ -443,6 +518,23 @@ namespace Freefall.World
         /// </summary>
         internal static void ApplyMoves()
         {
+            if (s_farFormsChanged)
+            {
+                // What the far forms are made from changed: every owner's rings and far forms again
+                s_farFormsChanged = false;
+                foreach (var o in s_owners.Values.ToArray())
+                {
+                    if (o.Open || !o.Alive || o.Records.Count == 0) continue;
+                    Unslice(o);
+                    Build(o);
+                    Watch(o);
+                }
+                s_moved.Clear();
+                return;
+            }
+            if (s_owedIn > 0 && --s_owedIn == 0)
+                foreach (var o in s_owners.Values.ToArray())
+                    if (o.FarOwed && !o.Open && o.Alive && o.Records.Count > 0) MakeFarForms(o);   // sets FarOwed anew, and the wait
             if (s_moved.Count == 0) return;
             var moved = s_moved.ToArray();
             s_moved.Clear();
@@ -482,13 +574,15 @@ namespace Freefall.World
                         KeyMin = (Math.Min(KeyMin.X, key.Item1), Math.Min(KeyMin.Z, key.Item2));
                         KeyMax = (Math.Max(KeyMax.X, key.Item1), Math.Max(KeyMax.Z, key.Item2));
                     }
-                    byKey[key] = slice = new Slice { Owner = o, Cell = cell };   // a full slice: the next one of the same cell
+                    byKey[key] = slice = new Slice { Owner = o, Cell = cell, Centre = cell.Centre };   // a full slice: the next one of the same cell
                     cell.Slices.Add(slice);
                     o.Slices.Add(slice);
                 }
                 slice.Records.Add(i);
                 slice.Min = Vector2.Min(slice.Min, new Vector2(w.X, w.Z));
                 slice.Max = Vector2.Max(slice.Max, new Vector2(w.X, w.Z));
+                slice.MinY = MathF.Min(slice.MinY, w.Y);
+                slice.MaxY = MathF.Max(slice.MaxY, w.Y);
 
                 Group? group = null;
                 foreach (var g in slice.Groups) if (g.Kind == r.Kind) { group = g; break; }
@@ -499,28 +593,37 @@ namespace Freefall.World
 
             // The slices wanted from further away than the far tier's ring: the system looks at them by distance, not
             // through the grid round the camera (which reaches only as far as the far tier)
-            o.LongSlices.Clear();
             float shortReach = FarTier.From + FarTier.DefaultBand;
             foreach (var s in o.Slices)
             {
                 s.MaxRing = 0f;
                 foreach (var g in s.Groups) s.MaxRing = MathF.Max(s.MaxRing, ReachOf(o.Kinds[g.Kind]));
-                if (s.MaxRing > shortReach) o.LongSlices.Add(s);
+                if (s.MaxRing <= shortReach) continue;
+                var square = LongKeyOf(s.Cell.Key);
+                if (!LongSquares.TryGetValue(square, out var held)) LongSquares[square] = held = new LongSquare();
+                held.Slices.Add(s);
+                held.MaxRing = MathF.Max(held.MaxRing, s.MaxRing);
+                held.MinY = MathF.Min(held.MinY, s.MinY);
+                held.MaxY = MathF.Max(held.MaxY, s.MaxY);
+                LongestRing = MathF.Max(LongestRing, s.MaxRing);
+                s.Long = true;
             }
+            LookDue = true;
 
-            // Far forms: cards as a far forest per profile, shells (and Merged kinds' cards) in one far mesh
-            var shapes = o.Kinds.Select(k => k.Far == FarForm.None ? Array.Empty<PrefabShapes.Part>() : PrefabShapes.Of(k.Prefab)).ToArray();
-            if (o.Kinds.Any(k => k.Far is FarForm.Auto or FarForm.Cards)) BuildForests(o, shapes);
-            bool merges = false;
-            for (int k = 0; k < o.Kinds.Count && !merges; k++)
-            {
-                var far = o.Kinds[k].Far;
-                foreach (var p in shapes[k])
-                    if (p.Kind == PrefabShapes.Kind.Shell && far is FarForm.Auto or FarForm.Merged
-                        || p.Kind == PrefabShapes.Kind.Card && far == FarForm.Merged) { merges = true; break; }
-            }
-            if (merges) FarBuilder.Start(o, shapes);
+            MakeFarForms(o);
         }
+
+        // Far forms: impostors, and cards where asked for, as trees of the far forest
+        private static void MakeFarForms(Owner o)
+        {
+            var shapes = o.Kinds.Select(k => k.FarNow == FarForm.Cards ? PrefabShapes.Of(k.Prefab) : Array.Empty<PrefabShapes.Part>()).ToArray();
+            if (o.Kinds.Any(k => k.FarNow is FarForm.Cards or FarForm.Impostor)) BuildForests(o, shapes);
+            else Forest.Remove(o);
+        }
+
+        // Owners a far form is owed to (FarOwed): made again this many frames after the capture that came to nothing
+        private const int OwedAfterFrames = 30;
+        private static int s_owedIn;
 
         // ── Records with state (IRecordState, WorldState) ──
 
@@ -710,13 +813,20 @@ namespace Freefall.World
                 slice.Spawned = null;
                 foreach (var g in slice.Groups) RemoveInstances(g);
                 Active.Remove(slice);
+                slice.InActive = false;
+                if (slice.Long && LongSquares.TryGetValue(LongKeyOf(slice.Cell.Key), out var square))
+                {
+                    square.Slices.Remove(slice);
+                    if (square.Slices.Count == 0) LongSquares.Remove(LongKeyOf(slice.Cell.Key));
+                }
+                slice.Long = false;
                 var cell = slice.Cell;
                 cell.Slices.Remove(slice);
                 if (cell.Slices.Count == 0) s_cells.Remove(cell.Key);
             }
             o.Slices.Clear();
-            o.LongSlices.Clear();
-            DropFar(o);
+            if (LongSquares.Count == 0) LongestRing = 0f;
+            LookDue = true;
             Forest.Remove(o);
             o.Generation++;
             if (s_cells.Count == 0)
@@ -724,15 +834,6 @@ namespace Freefall.World
                 KeyMin = (int.MaxValue, int.MaxValue);
                 KeyMax = (int.MinValue, int.MinValue);
             }
-        }
-
-        internal static void DropFar(Owner o)
-        {
-            if (o.FarEntity != null && !o.FarEntity.IsBeingDestroyed) o.FarEntity.Destroy();   // gone already when the output was destroyed
-            o.FarEntity = null;
-            if (o.FarMesh != null) Engine.Device.DeferDispose(o.FarMesh);   // its registry parts and buffers, once no frame draws it
-            o.FarMesh = null;
-            o.FarVertices = o.FarTriangles = o.FarParts = o.FarVram = o.FarCardTriangles = 0;
         }
 
         internal static Matrix4x4 LocalOf(in Record r) =>
@@ -781,6 +882,7 @@ namespace Freefall.World
         internal static int AddInstances(Group g)
         {
             if (g.Draws != null || g.Slice.Gone) return 0;
+            g.Slice.LookedWith = 0;
             var o = g.Slice.Owner;
             var kind = o.Kinds[g.Kind];
             var renderers = PrefabShapes.RenderersOf(kind.Prefab);
@@ -816,6 +918,7 @@ namespace Freefall.World
         internal static void RemoveInstances(Group g)
         {
             if (g.Draws == null) return;
+            g.Slice.LookedWith = 0;
             CommandBuffer.RemovePersistent(g.Draws);
             s_drawGroups.Push(g.Draws);
             foreach (int slot in g.Slots!) TransformBuffer.Instance.ReleaseSlot(slot);
@@ -835,6 +938,7 @@ namespace Freefall.World
         /// </summary>
         internal static void Spawn(Slice slice)
         {
+            slice.LookedWith = 0;
             var o = slice.Owner;
             if (slice.Gone || slice.Spawned != null || !o.Alive) return;
             var root = new Entity($"Cell {slice.Cell.Key.X},{slice.Cell.Key.Z}");
@@ -876,6 +980,7 @@ namespace Freefall.World
         internal static int Despawn(Slice slice)
         {
             if (slice.Spawned == null) return 0;
+            slice.LookedWith = 0;
             int draws = 0;
             using (s_despawnInstancesMarker.Auto())
                 foreach (var g in slice.Groups)
@@ -1133,10 +1238,56 @@ namespace Freefall.World
             var kinds = new List<FarForest.Kind>();
             var kindOf = new Dictionary<FarForest.Kind, int>();
             var trees = new List<FarForest.Tree>();
+            var impostors = new Impostor?[o.Kinds.Count];
+            bool owed = false;
+            for (int k = 0; k < o.Kinds.Count; k++)
+            {
+                if (o.Kinds[k].FarNow != FarForm.Impostor) continue;
+                impostors[k] = Impostors.Of(o.Kinds[k].Prefab, o.Kinds[k].Swap);
+                if (impostors[k] == null && Impostors.MayYetCome(o.Kinds[k].Prefab, o.Kinds[k].Swap)) owed = true;
+            }
+            o.FarOwed = owed;
+            if (owed && s_owedIn <= 0) s_owedIn = OwedAfterFrames;
             foreach (var r in o.Records)
             {
                 var placed = o.Kinds[r.Kind];
-                if (placed.Far is not (FarForm.Auto or FarForm.Cards)) continue;
+                if (placed.FarNow == FarForm.Impostor)
+                {
+                    // The whole prefab as one tree: where its root stands, how it is turned and scaled
+                    if (impostors[r.Kind] is not { } impostor) continue;
+                    // A tree's in place of its mesh's last LOD or past its ring, whichever comes first; a rock's at its ring
+                    var key = FarForest.Kind.Of(impostor, placed.Profile);
+                    if (!kindOf.TryGetValue(key, out int kind))
+                    {
+                        kind = kinds.Count;
+                        kindOf[key] = kind;
+                        kinds.Add(key);
+                    }
+                    var m = LocalOf(r) * o.ToWorld;
+                    float sx = new Vector3(m.M11, m.M12, m.M13).Length(), sy = new Vector3(m.M21, m.M22, m.M23).Length(), sz = new Vector3(m.M31, m.M32, m.M33).Length();
+                    var tree = new FarForest.Tree { Position = m.Translation, Kind = kind, ScaleUp = sy, Turn = Quaternion.Identity };
+                    if (impostor.Hemi)
+                    {
+                        tree.Yaw = MathF.Atan2(-m.M13, m.M11);
+                        tree.ScaleAcross = sx;
+                    }
+                    else
+                    {
+                        tree.ScaleAcross = 0.5f * (sx + sz);
+                        if (sx > 1e-6f && sy > 1e-6f && sz > 1e-6f)
+                        {
+                            var turn = new Matrix4x4(
+                                m.M11 / sx, m.M12 / sx, m.M13 / sx, 0,
+                                m.M21 / sy, m.M22 / sy, m.M23 / sy, 0,
+                                m.M31 / sz, m.M32 / sz, m.M33 / sz, 0,
+                                0, 0, 0, 1);
+                            tree.Turn = Quaternion.CreateFromRotationMatrix(turn);
+                        }
+                    }
+                    trees.Add(tree);
+                    continue;
+                }
+                if (placed.FarNow != FarForm.Cards) continue;
                 Matrix4x4? world = null;
                 foreach (var part in shapes[r.Kind])
                 {
@@ -1183,7 +1334,7 @@ namespace Freefall.World
         public static object Describe()
         {
             long records = 0, slices = 0, groups = 0, spawned = 0, entities = 0, instanceGroups = 0, instancePlacements = 0, instanceDraws = 0;
-            long farMeshes = 0, farVertices = 0, farTriangles = 0, farVram = 0, live = 0;
+            long live = 0;
             var liveBecause = new Dictionary<string, int>();
             foreach (var o in s_owners.Values)
             {
@@ -1199,7 +1350,6 @@ namespace Freefall.World
                     foreach (var g in s.Groups)
                         if (g.Draws != null) { instanceGroups++; instancePlacements += g.Records.Count; }
                 }
-                if (o.FarMesh != null) { farMeshes++; farVertices += o.FarVertices; farTriangles += o.FarTriangles; farVram += o.FarVram; }
             }
             var c = Stats;
             return new
@@ -1220,7 +1370,14 @@ namespace Freefall.World
                 instances = new { groups = instanceGroups, placements = instancePlacements, draws = instanceDraws },
                 // The one far forest of every owner's trees
                 farForest = new { owners = Forest.OwnerCount, trees = Forest.TreeCount, kinds = Forest.KindCount, cells = Forest.CellCount, vramBytes = Forest.VramBytes },
-                farMeshes = new { meshes = farMeshes, vertices = farVertices, triangles = farTriangles, vramBytes = farVram },
+                // Prefabs captured as impostors (Graphics.Impostors): their atlases, and what the captures took in all
+                impostors = new
+                {
+                    count = Impostors.Count, vramBytes = Impostors.VramBytes, looseTrees = LooseTrees.Trees,
+                    compressed = Impostors.CompressedCount, compressing = Impostors.Compressing,
+                    fromCache = Impostors.LoadedFromCache, loadMs = Math.Round(Impostors.LoadMsTotal),
+                    captureMs = Math.Round(Impostors.CaptureMsTotal),
+                },
                 system = new
                 {
                     worstFrameMs = Math.Round(c.MaxFrameMs, 3),
@@ -1231,6 +1388,14 @@ namespace Freefall.World
                     instanceGroupsMade = c.InstanceGroupsMade,
                     instanceGroupsDropped = c.InstanceGroupsDropped,
                     usPerInstanceDraw = Math.Round(1000 * c.InstanceMs / Math.Max(1, c.InstanceDrawsMade), 3),
+                    looks = WorldCellSystem.Looks,
+                    looksSkipped = WorldCellSystem.LooksSkipped,
+                    lastLookMs = Math.Round(WorldCellSystem.LastLookMs, 3),
+                    worstLookMs = Math.Round(WorldCellSystem.WorstLookMs, 3),
+                    lastLookSlices = WorldCellSystem.LastLookSlices,
+                    lastLookSlicesWalked = WorldCellSystem.LastLookWalked,
+                    lastLookSquaresPassed = WorldCellSystem.LastLookSquaresPassed,
+                    longSquares = LongSquares.Count,
                 },
                 farTier = new { from = FarTier.From, band = FarTier.Band, cellSize = FarTier.CellSize, profiles = FarTier.ProfileCount },
                 byOwner = s_owners.Values.OrderByDescending(o => o.Records.Count).Take(40).Select(o => new
@@ -1240,14 +1405,12 @@ namespace Freefall.World
                     live = o.Live.Count,
                     slices = o.Slices.Count,
                     far = o.Far.ToString(),
+                    farNow = string.Join(", ", o.Kinds.Select(k => k.FarNow.ToString()).Distinct()),
                     ring = o.Ring > 0f ? o.Ring : FarTier.From,
                     kinds = o.Kinds.Count,
                     instancedPlacements = o.Slices.Sum(s => s.Groups.Where(g => g.Draws != null).Sum(g => g.Records.Count)),
                     instanceDraws = o.InstanceDraws,
                     forestTrees = Forest.TreesOf(o),
-                    farTriangles = o.FarTriangles,
-                    farVramBytes = o.FarVram,
-                    farBuildMs = Math.Round(o.FarBuildMs),
                 }).ToArray(),
                 // The kinds of the five largest owners: how far their instances reach with the camera as it is (the kind's
                 // ring, or where the GPU stops drawing its largest placement), and how many of them are instanced now

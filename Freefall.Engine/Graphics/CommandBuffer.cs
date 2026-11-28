@@ -64,8 +64,8 @@ namespace Freefall.Graphics
         /// </summary>
         public int InstanceSlot;
         /// <summary>
-        /// An instance of the far tier's near side: past <see cref="FarTier.From"/> it gives way to the merged far
-        /// meshes (InstanceDescriptor.DrawFarTier). Only effects that read it fade (gbuffer_crossmesh, CliffRock).
+        /// An instance of the far tier's near side: past <see cref="FarTier.From"/> it gives way to its far form in
+        /// the far forest (InstanceDescriptor.DrawFarTier). Only effects that read it fade (gbuffer_crossmesh, CliffRock).
         /// </summary>
         public bool FarTier;
         /// <summary>With <see cref="FarTier"/>: the far tier profile it gives way at (InstanceDescriptor.MeshPartIdx bits

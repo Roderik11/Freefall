@@ -161,6 +161,13 @@ namespace Freefall.Components
             return _material != null ? _replacementMaterial ?? _material : null;
         }
 
+        // A tree that is no record of the world cells gets its impostor through World.LooseTrees
+        protected override void DrawsChanged(bool drawn)
+        {
+            if (drawn) World.LooseTrees.Drawn(this);
+            else World.LooseTrees.Gone(this);
+        }
+
         protected override void AddDraws(DrawGroup group, Mesh mesh, int transformSlot)
         {
             // LOD chain heads + non-LOD parts; the GPU culler resolves the LOD for each

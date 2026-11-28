@@ -377,7 +377,15 @@ namespace Freefall.Components
             }
 
             BoundingSphere = new BoundingSphere(center, MathF.Sqrt(radiusSquared));
+            if (Loose) World.LooseTrees.Moved();
         }
+
+        /// <summary>A tree outside the world cells with a tree of the far forest of its own (World.LooseTrees): it says
+        /// when it moves.</summary>
+        internal bool Loose;
+
+        /// <summary>Its draws were registered (true) or taken back (false). Main thread.</summary>
+        protected virtual void DrawsChanged(bool drawn) { }
 
         [System.ComponentModel.Description("Whether it darkens the sky's light under it and shelters from rain and snow " +
                                            "(the sky captures and the shelter map). Those are drawn once and kept while " +
@@ -483,6 +491,7 @@ namespace Freefall.Components
             _instanceSlotsUsed?.Clear();
             AddDraws(group, mesh, slot);
             _registered = true;
+            DrawsChanged(true);
 
             // Slots of effects the draws no longer use go back; the ones in use are rewritten (an effect's layout
             // may have changed: a recompile invalidates every renderer through Material.EffectChanged)
@@ -505,6 +514,7 @@ namespace Freefall.Components
             if (!_registered || _drawGroup == null) return;
             CommandBuffer.RemovePersistent(_drawGroup);
             _registered = false;
+            DrawsChanged(false);
         }
     }
 

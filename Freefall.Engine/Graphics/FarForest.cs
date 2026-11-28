@@ -22,8 +22,14 @@ namespace Freefall.Graphics
     /// kinds are small tables made again on any change. A kind is a mesh part (a tree's coarsest LOD, its cards), its
     /// material and the profile it hands over at, shared by every owner that draws it; at most <see cref="MaxKinds"/>.</para>
     ///
-    /// Nothing per tree lives on the CPU or in the engine's instance batches: no transform slot, no draw record. Every
-    /// kind's material must be of gbuffer_crossmesh. Call <see cref="Draw"/> once per view while it should draw.
+    /// Nothing per tree lives on the CPU or in the engine's instance batches: no transform slot, no draw record. Call
+    /// <see cref="Draw"/> once per view while it should draw.
+    ///
+    /// <para><b>Two ways a kind is drawn.</b> Cards: a tree's own coarsest LOD, through gbuffer_crossmesh's FarForest
+    /// passes. An impostor (<see cref="Impostor"/>, <see cref="Impostors"/>): one quad that shows the whole prefab as it
+    /// was captured from the directions round the camera's, through gbuffer_impostor's; anything can have one, and one
+    /// that is turned freely (a rock) keeps its turn in the tree. The two are two draws of the same lists: card kinds
+    /// take the low slots, impostor kinds the high ones, so each draw is a run of the commands.</para>
     /// </summary>
     public sealed class FarForest : IDisposable
     {
@@ -34,27 +40,58 @@ namespace Freefall.Graphics
             public float ScaleAcross;    // 0..3.175, in steps of 0.025
             public float ScaleUp;
             public int Kind;             // into the kinds given with it
+            public Quaternion Turn;      // a kind turned freely (Impostor.Hemi false): its turn, in place of Yaw
         }
 
-        /// <summary>A kind of tree: a mesh part (its cards), its material and the far tier profile it hands over at.</summary>
-        public readonly record struct Kind(Mesh Mesh, int Part, Material Material, int Profile);
+        /// <summary>A kind of tree: a mesh part (its cards), its material and the far tier profile it hands over at; or
+        /// an impostor, which brings its own quad and material.</summary>
+        public readonly record struct Kind(Mesh Mesh, int Part, Material Material, int Profile, Impostor? Impostor = null, bool ByLod = false, bool Ring = true)
+        {
+            /// <summary>
+            /// A prefab's impostor at a far tier profile.
+            /// <list type="bullet">
+            /// <item>A rock (<see cref="Impostor.HandTerm"/> 0): it hands over at the profile's ring.</item>
+            /// <item>A tree (its last LOD is cards, in whose place the impostor stands): shown by each tree's own
+            /// distance, from where that LOD would start, <b>or</b> past the profile's ring, whichever comes first.
+            /// Its mesh is instances that end at the ring, and a great tree's cards would only start at 2 km: by
+            /// its LOD alone it was gone between 800 m and there (2026-11-28).</item>
+            /// <item><paramref name="ring"/> false: a tree whose mesh is an entity, drawn at any distance
+            /// (World.LooseTrees): by its LOD alone.</item>
+            /// </list>
+            /// </summary>
+            public static Kind Of(Impostor impostor, int profile, bool ring = true)
+                => new(Impostors.Quad, 0, impostor.Material, profile, impostor, impostor.HandTerm > 0f, ring || impostor.HandTerm <= 0f);
+        }
 
         [StructLayout(LayoutKind.Sequential)]
-        private struct GpuTree   // far_forest.hlsli FarTree
+        private struct GpuTree   // far_forest.hlsli FarTree (20 bytes)
         {
             public Vector3 Position;
             public uint Packed;
+            public uint Turn;
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        private struct GpuKind   // far_forest.hlsli FarKind (64 bytes)
+        private struct GpuKind   // far_forest.hlsli FarKind (96 bytes)
         {
             public uint MeshPartId, IndexCount, VisibleBase, ShadowBase, ShadowCapacity, MaterialId;
             public float CentreY, Radius;
             public uint IndexAddressLo, IndexAddressHi, IndexBytes, BaseIndex;
             public float HalfWidth;
-            public uint Profile, Pad1, Pad2;
+            public uint Profile;
+            public uint Impostor;        // 0 = cards; else its views a side (low 8 bits) and FAR_IMPOSTOR_* flags
+            public float ImpostorTile;   // texels a side of one view
+            public Vector3 ImpostorCentre;
+            public float ImpostorDepth;
+            public Vector2 ImpostorHalfSize;
+            public Vector2 ImpostorSurface;   // what its surface gives the G-buffer's Data.r and Data.g
+            public float HandTerm;       // > 0: in place of its mesh's last LOD, by each tree's own distance (far_forest.hlsli)
+            public uint KindPad;
         }
+
+        private const int TreeBytes = 20;
+        private const int KindBytes = 104;
+        private const uint ImpostorHemi = 1u << 8, ImpostorVegetation = 1u << 9, ImpostorRing = 1u << 10;   // far_forest.hlsli FAR_IMPOSTOR_*
 
         [StructLayout(LayoutKind.Sequential)]
         private struct GpuCell   // far_forest.hlsli FarCell (48 bytes)
@@ -64,17 +101,21 @@ namespace Freefall.Graphics
             public Vector3 Max;
             public uint Count;
             public Vector2 Centre;
-            public uint Profile, Pad;   // its trees' nearest hand-over: what the cell cull goes by
+            public uint Profile, ByLod; // its trees' nearest hand-over: what the cell cull goes by; ByLod: it holds trees that hand over by their own distance
         }
 
         /// <summary>The most trees it holds: a shadow list entry keeps 22 bits for the tree (far_forest.hlsli).</summary>
         public const int MaxTrees = 1 << 22;
 
-        /// <summary>The most kinds: a tree keeps 8 bits for its kind (far_forest.hlsli).</summary>
-        public const int MaxKinds = 256;
+        /// <summary>The most kinds: a tree keeps 10 bits for its kind (far_forest.hlsli). 256 until 2026-11-28: TestWorld's
+        /// crossmesh kinds took 214 of them, and the impostor kinds that came on top found no slot and drew nothing.</summary>
+        public const int MaxKinds = 1024;
 
         private const float ScaleStep = 0.025f;
-        private const int ShadowEntriesPerTree = 2;   // room per tree in the shadow lists (a tree in more cascades loses the rest)
+        // Room per tree in the shadow lists. A tree is listed only for the cascades whose slice of view depth it stands
+        // near (far_forest_cull.hlsl FAR_SHADOW_REACH): one, at a split two, with thin slices three. A list that runs
+        // over drops whichever entries came last, which differs from frame to frame: flickering shadows.
+        private const int ShadowEntriesPerTree = 3;
         private const int CommandUints = 12;          // IndexedCommandSignature: 2 constants + index buffer view + DrawIndexed
 
         /// <summary>A tree whose bounding sphere's radius is under this many pixels is not drawn.</summary>
@@ -117,6 +158,8 @@ namespace Freefall.Graphics
         private readonly List<(int First, int Count)> _free = new();   // gaps in the tree buffer, by First
         private int _capacity;      // trees the tree buffer holds
         private int _commands;      // draw commands: the highest kind slot in use + 1
+        private int _cardCommands;  // the card kinds' run of them: from 0
+        private int _impostorsFrom; // the impostor kinds' run: from here up to _commands
         private int _cellCount, _treeCount;
         private bool _dirty;
         private bool _warnedFull;
@@ -170,6 +213,26 @@ namespace Freefall.Graphics
             };
             if (id < 0 || kind.Part >= kind.Mesh.MeshParts.Count) return gpu;
             var part = kind.Mesh.MeshParts[kind.Part];
+            if (kind.Impostor is { } imp)
+            {
+                // The quad is only what is drawn: the bounds are the captured prefab's. One turned freely has its centre
+                // anywhere round its origin once placed, so its sphere is about the origin.
+                var c = imp.Centre;
+                gpu.IndexCount = (uint)part.NumIndices;
+                gpu.BaseIndex = (uint)part.BaseIndex;
+                gpu.HalfWidth = imp.HalfWidth;
+                gpu.CentreY = imp.Hemi ? c.Y : 0f;
+                gpu.Radius = imp.Radius + (imp.Hemi ? MathF.Sqrt(c.X * c.X + c.Z * c.Z) : c.Length());
+                gpu.Impostor = (uint)imp.Frames | (imp.Hemi ? ImpostorHemi : 0u) | (imp.Vegetation ? ImpostorVegetation : 0u);
+                gpu.ImpostorTile = imp.Tile;
+                gpu.ImpostorCentre = c;
+                gpu.ImpostorDepth = imp.Depth;
+                gpu.ImpostorHalfSize = new Vector2(imp.HalfWidth, imp.HalfHeight);
+                gpu.ImpostorSurface = imp.Surface;
+                gpu.HandTerm = kind.ByLod ? imp.HandTerm : 0f;
+                if (kind.ByLod && kind.Ring) gpu.Impostor |= ImpostorRing;
+                return gpu;
+            }
             var sphere = part.BoundingSphere;
             var box = part.BoundingBox;
             gpu.HalfWidth = 0.5f * MathF.Max(box.Max.X - box.Min.X, box.Max.Z - box.Min.Z);
@@ -194,7 +257,7 @@ namespace Freefall.Graphics
 
         /// <summary>The GPU memory it holds: trees (with room to spare), kinds, cells, lists and draw commands.</summary>
         public long VramBytes =>
-            _capacity * 16L + (_kindsBuffer != null ? MaxKinds * 64L + 2L * MaxKinds * CommandUints * 4 : 0)
+            _capacity * (long)TreeBytes + (_kindsBuffer != null ? MaxKinds * (long)KindBytes + 2L * MaxKinds * CommandUints * 4 : 0)
             + _cellsCapacity * 48L + _listCapacity * (4L + ShadowEntriesPerTree * 4L) + 2L * _cellListCapacity * 4 + 24;
 
         /// <summary>The trees an owner has in it.</summary>
@@ -274,14 +337,20 @@ namespace Freefall.Graphics
                     cell.Min = Vector3.Min(cell.Min, centre - reach);
                     cell.Max = Vector3.Max(cell.Max, centre + reach);
                     cell.Count++;
+                    if (kind.Gpu.HandTerm > 0f) cell.ByLod = 1u;
                     cells[^1] = cell;
 
                     float turns = t.Yaw / (2f * MathF.PI);
                     turns -= MathF.Floor(turns);
-                    uint yaw = (uint)(turns * 1024f + 0.5f) & 0x3FFu;
+                    uint yaw = (uint)(turns * 256f + 0.5f) & 0xFFu;
                     uint across = (uint)Math.Clamp((int)MathF.Round(t.ScaleAcross / ScaleStep), 1, 127);
                     uint up = (uint)Math.Clamp((int)MathF.Round(t.ScaleUp / ScaleStep), 1, 127);
-                    tp[n] = new GpuTree { Position = t.Position, Packed = yaw | (across << 10) | (up << 17) | ((uint)slot << 24) };
+                    tp[n] = new GpuTree
+                    {
+                        Position = t.Position,
+                        Packed = yaw | (across << 8) | (up << 15) | ((uint)slot << 22),
+                        Turn = kind.Kind.Impostor is { Hemi: false } ? PackTurn(t.Turn) : 0u,
+                    };
                 }
             }
             block.Cells = cells.ToArray();
@@ -294,6 +363,28 @@ namespace Freefall.Graphics
             _blocks[owner] = block;
             _treeCount += count;
             _dirty = true;
+        }
+
+        // A turn in 32 bits (far_forest.hlsli FarTreeTurn): which of x, y, z, w is the largest (2 bits, made positive),
+        // and the other three in 10 bits each over ±1/√2
+        private static uint PackTurn(Quaternion q)
+        {
+            if (q.LengthSquared() < 1e-12f) q = Quaternion.Identity;
+            q = Quaternion.Normalize(q);
+            Span<float> c = stackalloc float[] { q.X, q.Y, q.Z, q.W };
+            int largest = 0;
+            for (int i = 1; i < 4; i++) if (MathF.Abs(c[i]) > MathF.Abs(c[largest])) largest = i;
+            float sign = c[largest] < 0f ? -1f : 1f;
+            uint packed = (uint)largest << 30;
+            int shift = 0;
+            for (int i = 0; i < 4; i++)
+            {
+                if (i == largest) continue;
+                float n = Math.Clamp(c[i] * sign * 1.41421356f, -1f, 1f);
+                packed |= (uint)MathF.Round((n * 0.5f + 0.5f) * 1023f) << shift;
+                shift += 10;
+            }
+            return packed;
         }
 
         /// <summary>The owner's trees go. Main thread.</summary>
@@ -327,7 +418,23 @@ namespace Freefall.Graphics
                 _slots[slot]!.Refs++;
                 return slot;
             }
-            slot = Array.IndexOf(_slots, null);
+            // Cards from the bottom, impostors from the top, never past each other: each is one run of the draw commands
+            int cardsEnd = 0, impostorsFrom = MaxKinds;
+            for (int s = 0; s < MaxKinds; s++)
+            {
+                if (_slots[s] == null) continue;
+                if (_slots[s]!.Kind.Impostor != null) impostorsFrom = Math.Min(impostorsFrom, s);
+                else cardsEnd = s + 1;
+            }
+            slot = -1;
+            if (kind.Impostor != null)
+            {
+                for (int s = MaxKinds - 1; s >= cardsEnd && slot < 0; s--) if (_slots[s] == null) slot = s;
+            }
+            else
+            {
+                for (int s = 0; s < impostorsFrom && slot < 0; s++) if (_slots[s] == null) slot = s;
+            }
             if (slot < 0)
             {
                 if (!_warnedFull) Debug.LogWarning("FarForest", $"more than {MaxKinds} kinds of far trees; '{kind.Mesh.Name}' has no far form");
@@ -337,6 +444,7 @@ namespace Freefall.Graphics
             _slots[slot] = new KindSlot { Kind = kind, Refs = 1, Gpu = Describe(kind) };
             _slotOf[kind] = slot;
             kind.Material.Acquire();   // its textures on the GPU while it draws (Material.OnDemand)
+            if (kind.Impostor != null) Impostors.Hold(kind.Impostor);   // its mesh's cards draw nothing meanwhile
             return slot;
         }
 
@@ -345,6 +453,7 @@ namespace Freefall.Graphics
             var s = _slots[slot]!;
             if (--s.Refs > 0) return;
             s.Kind.Material.Release();
+            if (s.Kind.Impostor != null) Impostors.Release(s.Kind.Impostor);
             _slotOf.Remove(s.Kind);
             _slots[slot] = null;
         }
@@ -417,7 +526,7 @@ namespace Freefall.Graphics
                 foreach (var b in _blocks.Values)
                 {
                     if (b.Upload == null && b.First >= 0 && _trees != null)
-                        cmd.CopyBufferRegion(trees.Native, (ulong)at * 16, _trees.Native, (ulong)b.First * 16, (ulong)b.Count * 16);
+                        cmd.CopyBufferRegion(trees.Native, (ulong)at * TreeBytes, _trees.Native, (ulong)b.First * TreeBytes, (ulong)b.Count * TreeBytes);
                     b.First = at;
                     at += b.Count;
                 }
@@ -431,7 +540,7 @@ namespace Freefall.Graphics
             foreach (var b in _blocks.Values)
             {
                 if (b.Upload == null) continue;
-                cmd.CopyBufferRegion(_trees.Native, (ulong)b.First * 16, b.Upload.Native, 0, (ulong)b.Count * 16);
+                cmd.CopyBufferRegion(_trees.Native, (ulong)b.First * TreeBytes, b.Upload.Native, 0, (ulong)b.Count * TreeBytes);
                 device.DeferDispose(b.Upload);
                 b.Upload = null;
             }
@@ -467,9 +576,18 @@ namespace Freefall.Graphics
             // The kinds: each one's lists after the one before, a slot not in use drawing nothing
             KindCount = 0;
             _commands = 0;
+            _cardCommands = 0;
+            _impostorsFrom = MaxKinds;
             int firstLive = -1;
             for (int s = 0; s < MaxKinds; s++)
-                if (_slots[s] != null) { KindCount++; _commands = s + 1; if (firstLive < 0) firstLive = s; }
+            {
+                if (_slots[s] == null) continue;
+                KindCount++;
+                _commands = s + 1;
+                if (firstLive < 0) firstLive = s;
+                if (_slots[s]!.Kind.Impostor != null) _impostorsFrom = Math.Min(_impostorsFrom, s);
+                else _cardCommands = s + 1;
+            }
             _kindsBuffer ??= GraphicsBuffer.CreateStructured<GpuKind>(MaxKinds, srv: true);
             _args ??= GraphicsBuffer.CreateRaw(MaxKinds * CommandUints, uav: true);
             _shadowArgs ??= GraphicsBuffer.CreateRaw(MaxKinds * CommandUints, uav: true);
@@ -495,7 +613,7 @@ namespace Freefall.Graphics
                         shadowBase += (uint)(trees * ShadowEntriesPerTree);
                     }
                 }
-                Copy(cmd, _kindsBuffer, upload, _commands * 64);
+                Copy(cmd, _kindsBuffer, upload, _commands * KindBytes);
             }
 
             // The lists: room for every tree, every cell
@@ -568,6 +686,7 @@ namespace Freefall.Graphics
             cs.SetParam("ClipSlackX", MathF.Abs(proj.M11) + 1f);
             cs.SetParam("ClipSlackY", MathF.Abs(proj.M22) + 1f);
             cs.SetParam("PixelsPerMetre", 0.5f * height * MathF.Abs(proj.M22));
+            cs.SetParam("LodFactor", Engine.Settings.LODScale * MathF.Sqrt(MathF.Max(camera.FoVFactor, 0f)));
             float shadowWidth = DeferredRenderer.Current?.ShadowTextureArray?.Width ?? 2048f;
             cs.SetParam("MinCasterClip", MathF.Max(0f, Engine.Settings.ShadowMinCasterTexels) * 2f / shadowWidth);
 
@@ -611,12 +730,30 @@ namespace Freefall.Graphics
             _hasLastView = true;
 
             PixMarker.Begin(cmd, "Far forest draw");
-            var material = PassMaterial();
-            material.SetPass("FarForest");
-            material.Apply(cmd, device);
-            BindDraw(cmd, _visible.SrvIndex);
-            cmd.ExecuteIndirect(device.IndexedCommandSignature, (uint)_commands, _args.Native, 0, null, 0);
+            DrawRuns(cmd, "FarForest", _args, _visible.SrvIndex, 0);
             PixMarker.End(cmd);
+        }
+
+        // The card kinds' commands through gbuffer_crossmesh, then the impostor kinds' through gbuffer_impostor: each a
+        // run of the same command buffer, with the pass's state from any kind of the run (each kind's own material comes
+        // through its id)
+        private void DrawRuns(ID3D12GraphicsCommandList cmd, string pass, GraphicsBuffer args, uint listSrv, uint cascades)
+        {
+            var device = Engine.Device;
+            for (int run = 0; run < 2; run++)
+            {
+                int from = run == 0 ? 0 : _impostorsFrom;
+                int to = run == 0 ? _cardCommands : _commands;
+                if (to <= from) continue;
+                Material? material = null;
+                for (int s = from; s < to && material == null; s++) material = _slots[s]?.Kind.Material;
+                if (material == null) continue;
+                material.SetPass(pass);
+                material.Apply(cmd, device);
+                BindDraw(cmd, listSrv);
+                if (cascades != 0) cmd.SetGraphicsRoot32BitConstant(0, cascades, 21);   // CascadeBufferSRVIdx
+                cmd.ExecuteIndirect(device.IndexedCommandSignature, (uint)(to - from), args.Native, (ulong)from * CommandUints * 4, null, 0);
+            }
         }
 
         // In the sun's shadow pass, after its batches (the cascades' full-array depth bound)
@@ -652,23 +789,12 @@ namespace Freefall.Graphics
             PixMarker.End(cmd);
 
             PixMarker.Begin(cmd, "Far forest draw");
-            var material = PassMaterial();
-            material.SetPass("Shadow_FarForest");
-            material.Apply(cmd, device);
-            BindDraw(cmd, _shadow.SrvIndex);
-            cmd.SetGraphicsRoot32BitConstant(0, cascades, 21);   // CascadeBufferSRVIdx
-            cmd.ExecuteIndirect(device.IndexedCommandSignature, (uint)_commands, _shadowArgs.Native, 0, null, 0);
+            DrawRuns(cmd, "Shadow_FarForest", _shadowArgs, _shadow.SrvIndex, cascades);
             PixMarker.End(cmd);
         }
 
-        // The pass's state comes from any kind's material: they are all gbuffer_crossmesh, each kind's own through its id
-        private Material PassMaterial()
-        {
-            foreach (var s in _slots) if (s != null) return s.Kind.Material;
-            throw new InvalidOperationException("no kinds");
-        }
-
-        // gbuffer_crossmesh.fx VS_FarForest's push constants (the per-draw two come with each command)
+        // VS_FarForest's push constants, gbuffer_crossmesh.fx's and gbuffer_impostor.fx's alike (the per-draw two come
+        // with each command)
         private void BindDraw(ID3D12GraphicsCommandList cmd, uint listSrv)
         {
             cmd.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);

@@ -17,8 +17,8 @@ namespace Freefall.Graphics
         public uint BoneBufferIdx;   // per-Animator bone buffer SRV (0 = static mesh)
 
         /// <summary>
-        /// <see cref="MeshPartIdx"/>'s top bit: an instance of the far tier's near side, which gives way to the merged far
-        /// meshes past <see cref="FarTier.From"/> (common.fx DRAW_FAR_TIER, FarTierShows).
+        /// <see cref="MeshPartIdx"/>'s top bit: an instance of the far tier's near side, which gives way to its far form in
+        /// the far forest past <see cref="FarTier.From"/> (common.fx DRAW_FAR_TIER, FarTierShows).
         /// </summary>
         public const uint DrawFarTier = 1u << 31;
     }

@@ -48,6 +48,10 @@ namespace Freefall.Graphics
         private int _rtvDescriptorSize;
         private int _rtvDescriptorIndex;
         private readonly Stack<int> _freeRtvIndices = new();
+
+        // Target descriptors the device has in all. TestWorld in the editor took all of the 256 render target views
+        // it had until 2026-11-28 (an impostor capture found none left); a descriptor is a few dozen bytes.
+        private const int RtvCapacity = 1024, DsvCapacity = 256;
         private int _dsvDescriptorSize;
         private int _dsvDescriptorIndex;
         private readonly Stack<int> _freeDsvIndices = new();
@@ -342,7 +346,7 @@ namespace Freefall.Graphics
             _rtvHeap = _device.CreateDescriptorHeap(new DescriptorHeapDescription
             {
                 Type = DescriptorHeapType.RenderTargetView,
-                DescriptorCount = 256,
+                DescriptorCount = RtvCapacity,
                 Flags = DescriptorHeapFlags.None
             });
             _rtvDescriptorSize = (int)_device.GetDescriptorHandleIncrementSize(DescriptorHeapType.RenderTargetView);
@@ -351,7 +355,7 @@ namespace Freefall.Graphics
             _dsvHeap = _device.CreateDescriptorHeap(new DescriptorHeapDescription
             {
                 Type = DescriptorHeapType.DepthStencilView,
-                DescriptorCount = 64,
+                DescriptorCount = DsvCapacity,
                 Flags = DescriptorHeapFlags.None
             });
             _dsvDescriptorSize = (int)_device.GetDescriptorHandleIncrementSize(DescriptorHeapType.DepthStencilView);
@@ -583,7 +587,7 @@ namespace Freefall.Graphics
                  index = _freeRtvIndices.Pop();
              else
              {
-                 if (_rtvDescriptorIndex >= 256) throw new InvalidOperationException("Out of RTV descriptors");
+                 if (_rtvDescriptorIndex >= RtvCapacity) throw new InvalidOperationException("Out of RTV descriptors");
                  index = _rtvDescriptorIndex++;
              }
              return _rtvHeap.GetCPUDescriptorHandleForHeapStart() + (index * _rtvDescriptorSize);
@@ -602,7 +606,7 @@ namespace Freefall.Graphics
                  index = _freeDsvIndices.Pop();
              else
              {
-                 if (_dsvDescriptorIndex >= 64) throw new InvalidOperationException("Out of DSV descriptors");
+                 if (_dsvDescriptorIndex >= DsvCapacity) throw new InvalidOperationException("Out of DSV descriptors");
                  index = _dsvDescriptorIndex++;
              }
              return _dsvHeap.GetCPUDescriptorHandleForHeapStart() + (index * _dsvDescriptorSize);

@@ -56,7 +56,7 @@ namespace Freefall.Components
         public bool Cells = true;
 
         /// <summary>What stands in for the placements past the far tier when <see cref="Cells"/> is on.</summary>
-        [System.ComponentModel.Description("With Cells on, what stands in for the placements past the far tier (800 m): Auto takes it from each part's material (trees' cards as a far forest, CliffRock shells merged into a far mesh, nothing for the rest), Cards only the far forest, Merged everything merged into a far mesh, None nothing.")]
+        [System.ComponentModel.Description("With Cells on, what stands in for the placements far away. Auto: an impostor of each tree and rock (a picture of it from every side, taken from the prefab itself, drawn as one quad a placement), nothing for the rest, which is drawn until it is too small to see. Impostor: an impostor of every prefab, whatever it is made of. Cards: a tree's own cards as before the impostors. None: nothing.")]
         public Freefall.World.FarForm Far = Freefall.World.FarForm.Auto;
 
         /// <summary>

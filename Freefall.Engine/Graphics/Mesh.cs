@@ -32,10 +32,6 @@ namespace Freefall.Graphics
         public BoundingBox BoundingBox;
         public Vector4 BoundingSphere; // Local-space bounding sphere (center.xyz, radius)
 
-        /// <summary>A merged far mesh's part (<see cref="Mesh.CellFade"/>): the far tier profile it takes over at
-        /// (<see cref="FarTier.ProfileFor"/>, MeshPartEntry.Flags bits 8-13); 0 = <see cref="FarTier.From"/>. Set before
-        /// the mesh is drawn.</summary>
-        public int FarProfile;
     }
 
     /// <summary>
@@ -374,49 +370,13 @@ namespace Freefall.Graphics
         }
 
         /// <summary>
-        /// The UVs of the vertices the coarsest LOD uses, vertex <see cref="CoarseUVBase"/> first, kept on the CPU for
-        /// merging far meshes from it (a forest's far cards); null when the mesh has no LODs or its coarsest LOD is not
-        /// small. A tree's cards are eight vertices.
+        /// An impostor of the far forest stands in for this mesh's cards (its crossmesh LOD) as its last LOD: the cards
+        /// draw nothing wherever the mesh is drawn (gbuffer_crossmesh.fx, MeshRegistry.MeshFlags.ImpostorStandsIn). Set and
+        /// cleared by <see cref="Impostors.Hold"/> and <see cref="Impostors.Release"/>, which count who asks.
         /// </summary>
-        public Vector2[]? CoarseUVs { get; private set; }
-        public int CoarseUVBase { get; private set; }
+        public bool ImpostorStandsIn { get; set; }
+        internal int ImpostorHolds;
 
-        /// <summary>
-        /// Merged far cards: the normal stream holds each card's tree origin and the tangent stream (xyz) the card's
-        /// centre, mesh-local, which gbuffer_crossmesh.fx takes from a tree's world matrix and its part's bounds
-        /// otherwise (MeshRegistry.MeshFlags.CardOrigins). Set before the mesh is drawn.
-        /// </summary>
-        public bool CardOrigins { get; set; }
-
-        /// <summary>
-        /// A merged far mesh of the far tier (<see cref="FarTier"/>): drawn past <see cref="FarTier.From"/>, each vertex
-        /// fading with the cell its object stands in, dithered against the instances of the near side. A card's cell is its
-        /// tree's (<see cref="CardOrigins"/>); any other vertex's UV holds the world XZ of its cell's centre. Every triangle
-        /// must lie in one cell. Set before the mesh is drawn (MeshRegistry.MeshFlags.CellFade).
-        /// </summary>
-        public bool CellFade { get; set; }
-
-        private void KeepCoarseUVs(Vector2[]? uvs)
-        {
-            if (uvs == null || LODs.Count < 2 || CpuIndices == null) return;
-            int min = int.MaxValue, max = -1;
-            foreach (int pi in LODs[^1].MeshPartIndices)
-            {
-                if (pi < 0 || pi >= MeshParts.Count) continue;
-                var part = MeshParts[pi];
-                int end = Math.Min(part.BaseIndex + part.NumIndices, CpuIndices.Length);
-                for (int i = part.BaseIndex; i < end; i++)
-                {
-                    int v = (int)CpuIndices[i] + part.BaseVertex;
-                    if (v < min) min = v;
-                    if (v > max) max = v;
-                }
-            }
-            if (max < 0 || max >= uvs.Length || max - min >= 4096) return;
-            CoarseUVBase = min;
-            CoarseUVs = uvs[min..(max + 1)];
-        }
-        
         public Vector4 LocalBoundingSphere
         {
             get
@@ -591,7 +551,6 @@ namespace Freefall.Graphics
             if (data.LODs != null && data.LODs.Count > 0)
                 LODs.AddRange(data.LODs);
             ComputeNonLodPartIndices();
-            KeepCoarseUVs(data.UVs);
             
             //if (data.Bones != null)
             //    Bones = data.Bones;
@@ -627,7 +586,6 @@ namespace Freefall.Graphics
             // So we can reuse CreateBuffers but we need to CHANGE it to NOT do the CopyQueueWait.
             
             mesh.CreateBuffersAsync(device, data.Positions, data.Normals, data.Tangents, data.UVs, data.Indices, PushNormalsOf(data));
-            mesh.KeepCoarseUVs(data.UVs);
 
             // Bone weights?
             if (data.BoneWeights != null && data.BoneWeights.Length > 0)

@@ -453,9 +453,6 @@ namespace Freefall.PCG
             public void Add(MeshRenderer renderer)
             {
                 if (renderer is not { Enabled: true, Mesh: { } mesh }) return;
-                // A world cells' far mesh (Mesh.CellFade) stands in for a whole generator's placements: its box would be
-                // the forest's or the bank's. What it stands for is in the generator's records.
-                if (mesh.CellFade) return;
                 Add(mesh, renderer.Entity.Transform.WorldMatrix);
             }
 

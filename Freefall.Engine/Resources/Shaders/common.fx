@@ -72,9 +72,9 @@ cbuffer SceneConstants : register(b0)
     uint TerrainIdx;                   // StructuredBuffer<TerrainPagesParams> of this frame; 0 = no terrain
 
     // ── The far tier (Graphics.FarTier) — FarTierShows / FarTierCasts ──
-    float FarTierFrom;                 // metres from the camera where merged far meshes start to take over from instances
+    float FarTierFrom;                 // metres from the camera where the far forest's forms start to take over from instances
     float FarTierBand;                 // over how many metres they dither into each other; 0 = no far tier
-    float FarTierCell;                 // metres a side of a cell: the unit a far mesh's vertices and the instances fade by
+    float FarTierCell;                 // metres a side of a cell: the unit the instances and the far forest's forms fade by
     uint FarTierProfilesIdx;           // StructuredBuffer<float2> (from, band) per profile (FarTier.ProfilesSrv); 0 = profile 0 only
 
     // ── Motion vectors (DeferredRenderer, set per view) — MotionClip, PrevMotionClip, MotionVector below ──
@@ -87,6 +87,9 @@ cbuffer SceneConstants : register(b0)
     float PrevWindStrength;
     float2 PrevWindOffset;
     float PrevWindPhase;
+
+    // ── Impostor capture (Graphics.Impostors) ──
+    float CaptureNeutral;              // 1 while a prefab is drawn for its impostor: nothing that is one placement's own (TreeTint) goes into the picture; 0 in every frame
 }
 
 // ── Motion vectors: an effect with MotionVectors=true writes its surface's own motion into the G-buffer's SV_Target6 ──
@@ -183,6 +186,8 @@ float3 GroundVariation(float2 xz)
 // the ground and the grass under them. Every tree of a species had the one colour of its leaf atlas (2026-10-15).
 float3 TreeTint(float3 origin)
 {
+    if (CaptureNeutral > 0.5)   // an impostor's capture: the tree that shows the picture tints it (gbuffer_impostor.fx)
+        return 1.0;
     float h1 = MacroHash(origin.xz * 0.731 + 17.3);
     float h2 = MacroHash(origin.xz * 1.137 - 41.9);
     float brightness = lerp(0.86, 1.14, h1);
@@ -476,26 +481,21 @@ struct MeshPartEntry
     uint Flags;                 // MESH_* bits (MeshRegistry.MeshFlags)
 };
 
-// Merged far cards (Mesh.CardOrigins): each vertex's normal holds its tree's origin and its tangent the card's centre,
-// both mesh-local, where a tree's own cards take them from its world matrix and its part's bounds (gbuffer_crossmesh.fx)
-#define MESH_CARD_ORIGINS 1u
-
-// A merged far mesh of the far tier (Mesh.CellFade): drawn past FarTierFrom, each vertex fading with its cell. Its cell
-// is the one its object stands in: a card's from its tree's origin (MESH_CARD_ORIGINS), any other vertex's UV holds the
-// world XZ of its cell's centre. Every triangle lies in one cell.
-#define MESH_CELL_FADE 2u
+// An impostor of the far forest stands in for this mesh's cards as its last LOD (Mesh.ImpostorStandsIn): the far
+// forest shows it from just before that LOD would start, wherever the camera is, so the cards draw nothing
+// (gbuffer_crossmesh.fx). Before, a tree went mesh, cards, impostor, and seen from above stayed cards.
+#define MESH_IMPOSTOR_STANDS_IN 4u
 
 // InstanceDescriptor.MeshPartIdx: the part's index in its mesh is the low bits (only the low 8 are read, for picking);
 // this bit marks an instance of the far tier's near side (CommandBuffer.AddPersistent farTier), which gives way to the
-// merged far meshes past its profile's distance (bits 8-13, FarTierProfileOfDraw)
+// far forest's form of it past its profile's distance (bits 8-13, FarTierProfileOfDraw)
 #define DRAW_FAR_TIER (1u << 31)
 
-// ── The far tier: instances near, merged far meshes past FarTierFrom, dithered into each other over FarTierBand ──
+// ── The far tier: instances near, the far forest's forms past FarTierFrom, dithered into each other over FarTierBand ──
 // A draw's profile (Graphics.FarTier profiles) moves both: 0 = FarTierFrom and FarTierBand themselves.
 
-// The far tier profile of an instance (InstanceDescriptor.MeshPartIdx) and of a merged far mesh's part (MeshPartEntry.Flags)
+// The far tier profile of an instance (InstanceDescriptor.MeshPartIdx)
 uint FarTierProfileOfDraw(uint meshPartIdx) { return (meshPartIdx >> 8u) & 63u; }
-uint FarTierProfileOfPart(uint flags) { return (flags >> 8u) & 63u; }
 
 // A profile's distance and band
 float2 FarTierProfile(uint profile)
@@ -506,27 +506,30 @@ float2 FarTierProfile(uint profile)
     return profiles[profile];
 }
 
-// The centre of the cell a world point stands in
-float2 FarTierCellOf(float3 p)
+// The cell a world point stands in, as the far tier measures to it: the cell's centre at the point's own height. By
+// true distance since 2026-11-28; along the ground before, so that from high above everything underneath counted as
+// near (and the world cells made entities and instances for it: WorldCellSystem).
+float3 FarTierCellOf(float3 p)
 {
-    return (floor(p.xz / FarTierCell) + 0.5) * FarTierCell;
+    float2 centre = (floor(p.xz / FarTierCell) + 0.5) * FarTierCell;
+    return float3(centre.x, p.y, centre.y);
 }
 
-// The far side's share of a cell, 0 (instances only) to 1 (the far mesh only), by the camera's level distance to it
-float FarTierShare(float2 cellCentre, uint profile)
+// The far side's share of a cell, 0 (instances only) to 1 (the far forest's form only), by the camera's distance to it
+float FarTierShare(float3 cellCentre, uint profile)
 {
     float2 p = FarTierProfile(profile);
     if (p.y <= 0.0)
         return 0.0;
-    return saturate((length(cellCentre - CamPos.xz) - p.x) / p.y);
+    return saturate((length(cellCentre - CamPos) - p.x) / p.y);
 }
 
-float FarTierShare(float2 cellCentre) { return FarTierShare(cellCentre, 0u); }
+float FarTierShare(float3 cellCentre) { return FarTierShare(cellCentre, 0u); }
 
 // Whether a draw of the far tier shows in this cell (false: collapse the vertex), and the LodFadeClip word it draws
 // with: the far side on a share of the pixels, the near side on the rest of the same blue noise, so together they
 // cover each pixel once. 0 = every pixel.
-bool FarTierShows(float2 cellCentre, bool farSide, uint profile, out uint fade)
+bool FarTierShows(float3 cellCentre, bool farSide, uint profile, out uint fade)
 {
     uint share = (uint)(FarTierShare(cellCentre, profile) * 127.0 + 0.5);
     fade = 0u;
@@ -541,15 +544,39 @@ bool FarTierShows(float2 cellCentre, bool farSide, uint profile, out uint fade)
     return true;
 }
 
-bool FarTierShows(float2 cellCentre, bool farSide, out uint fade) { return FarTierShows(cellCentre, farSide, 0u, fade); }
+bool FarTierShows(float3 cellCentre, bool farSide, out uint fade) { return FarTierShows(cellCentre, farSide, 0u, fade); }
 
 // Shadows switch at half way, with no dither (as the LOD crossfade's)
-bool FarTierCasts(float2 cellCentre, bool farSide, uint profile)
+bool FarTierCasts(float3 cellCentre, bool farSide, uint profile)
 {
     return (FarTierShare(cellCentre, profile) >= 0.5) == farSide;
 }
 
-bool FarTierCasts(float2 cellCentre, bool farSide) { return FarTierCasts(cellCentre, farSide, 0u); }
+bool FarTierCasts(float3 cellCentre, bool farSide) { return FarTierCasts(cellCentre, farSide, 0u); }
+
+// An instance of the far tier's near side in an effect with no far form of its own (a tree's wood and leaves, whose
+// impostor takes over at its ring): the LodFadeClip word it draws with while the far form dithers in over the band,
+// in place of the LOD crossfade's; false = past the band, collapse the vertex. Until 2026-11-28 only the cards and
+// the project's CliffRock read the far tier, so a great tree's mesh (its cards would start at 2 km) stayed whole
+// under its impostor until its instances were dropped.
+bool FarTierInstance(uint meshPartIdx, row_major float4x4 world, inout uint lodFade)
+{
+    if ((meshPartIdx & DRAW_FAR_TIER) == 0u)
+        return true;
+    uint fade;
+    if (!FarTierShows(FarTierCellOf(float3(world._41, world._42, world._43)), false, FarTierProfileOfDraw(meshPartIdx), fade))
+        return false;
+    if (fade != 0u)
+        lodFade = fade;
+    return true;
+}
+
+// The same for its shadow: it casts until half way through the band, the far form from there
+bool FarTierInstanceCasts(uint meshPartIdx, row_major float4x4 world)
+{
+    return (meshPartIdx & DRAW_FAR_TIER) == 0u
+        || FarTierCasts(FarTierCellOf(float3(world._41, world._42, world._43)), false, FarTierProfileOfDraw(meshPartIdx));
+}
 
 // The mesh vertex a mesh draw's vertex shader invocation shades. An indexed draw (InstanceBatch, the effect's push
 // constant IndexedDraw in slot 17 = 1) hands it over in SV_VertexID: the input assembler read the part's indices, and a

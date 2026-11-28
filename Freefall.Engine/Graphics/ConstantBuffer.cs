@@ -161,6 +161,13 @@ namespace Freefall.Graphics
         /// <summary>All parameters discovered from shader reflection.</summary>
         public IReadOnlyList<EffectParameter> Parameters => _parameterList;
 
+        /// <summary>Its values as last set, the whole buffer: what a pass with a view of its own copies and changes for
+        /// itself (Impostors' capture binds its copy in place of this buffer).</summary>
+        internal ReadOnlySpan<byte> Values => _shadowBuffer;
+
+        /// <summary>Where a variable lies in <see cref="Values"/>; false when no stage of the effect reads it.</summary>
+        internal bool TryGetOffset(string name, out int offset) => _parameters.TryGetValue(name.GetHashCode(), out offset);
+
         public ID3D12Resource Native => _buffers[Engine.FrameIndex % CommandBuffer.FrameCount];
         public ulong GpuAddress => _buffers[Engine.FrameIndex % CommandBuffer.FrameCount].GPUVirtualAddress;
 

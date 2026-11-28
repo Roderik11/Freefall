@@ -69,9 +69,8 @@ struct VSOutput
 };
 
 
-// A card's vertex placed and shaded by its tree: World is the tree's (an instance's, a far forest tree's) or the merged
-// far mesh's frame (its vertices name their trees, MESH_CARD_ORIGINS). Leaves the material, the ids and the fade to
-// the caller.
+// A card's vertex placed and shaded by its tree: World is the tree's (an instance's, a far forest tree's). Leaves the
+// material, the ids and the fade to the caller.
 VSOutput CardVertex(MeshPartEntry part, uint vertexID, row_major matrix World)
 {
     VSOutput output;
@@ -85,9 +84,8 @@ VSOutput CardVertex(MeshPartEntry part, uint vertexID, row_major matrix World)
 
     float4 worldPos = mul(float4(pos, 1.0f), World);
 
-    // The tree this card belongs to: the instance's, or in a merged far mesh (Mesh.CardOrigins) the one its vertex names
-    float3 treeOrigin = (part.Flags & MESH_CARD_ORIGINS) != 0 ? mul(float4(norm, 1.0f), World).xyz
-                                                              : float3(World._41, World._42, World._43);
+    // The tree this card belongs to
+    float3 treeOrigin = float3(World._41, World._42, World._43);
 
     // Trunk sway — stronger at height, zero at base
     // The whole tree bends about its base in the scene wind (TreeSway, common.fx); foliage rides the same bend
@@ -104,15 +102,10 @@ VSOutput CardVertex(MeshPartEntry part, uint vertexID, row_major matrix World)
 
     output.TreeTint = TreeTint(treeOrigin);
 
-    // The crown's volume, as gbuffer_foliage.fx's fake one: out of the crown's centre (the card part's bounds, or the
-    // centre a merged far mesh's tangent stream names), biased up. (A dome out of the tree's base, as cards with a
+    // The crown's volume, as gbuffer_foliage.fx's fake one: out of the crown's centre (the card part's bounds),
+    // biased up. (A dome out of the tree's base, as cards with a
     // normal map had until 2026-11-14, faces up all over a tall crown and lights it flat.)
     float3 crownLocal = part.LocalBounds.xyz;
-    if ((part.Flags & MESH_CARD_ORIGINS) != 0)
-    {
-        StructuredBuffer<float4> tangents = ResourceDescriptorHeap[part.TanBufferIdx];
-        crownLocal = tangents[vertexID].xyz;
-    }
     float3 crown = mul(float4(crownLocal, 1.0f), World).xyz;
     output.VolumeNormal = normalize(lerp(float3(0, 1, 0), normalize(worldPos.xyz - crown + float3(0, 1e-4, 0)), 0.6));
 
@@ -164,16 +157,17 @@ VSOutput VS(uint primitiveVertexID : SV_VertexID, uint instanceID : SV_InstanceI
     output.MeshPartIdx = desc.MeshPartIdx;
     output.LodFade = DrawEntryFade(packedIdx);
 
-    // The far tier: a merged far mesh (MESH_CELL_FADE) and the instances of its near side (DRAW_FAR_TIER) dither into
-    // each other by the tree's cell; where one side does not show, its triangles collapse to a point
-    bool farSide = (part.Flags & MESH_CELL_FADE) != 0;
-    if (farSide || (desc.MeshPartIdx & DRAW_FAR_TIER) != 0)
+    // An impostor stands in for these cards as the tree's last LOD (common.fx MESH_IMPOSTOR_STANDS_IN)
+    if ((part.Flags & MESH_IMPOSTOR_STANDS_IN) != 0u)
     {
-        StructuredBuffer<float3> normals = ResourceDescriptorHeap[part.NormBufferIdx];
-        float3 treeOrigin = (part.Flags & MESH_CARD_ORIGINS) != 0 ? mul(float4(normals[vertexID], 1.0f), World).xyz
-                                                                  : float3(World._41, World._42, World._43);
-        FarTierCard(output, treeOrigin, farSide, farSide ? FarTierProfileOfPart(part.Flags) : FarTierProfileOfDraw(desc.MeshPartIdx));
+        output.Position = float4(0.0, 0.0, 0.0, 1.0);
+        return output;
     }
+
+    // The far tier: the instances of its near side (DRAW_FAR_TIER) and the far forest's cards dither into each other by
+    // the tree's cell; where one side does not show, its triangles collapse to a point
+    if ((desc.MeshPartIdx & DRAW_FAR_TIER) != 0)
+        FarTierCard(output, float3(World._41, World._42, World._43), false, FarTierProfileOfDraw(desc.MeshPartIdx));
     return output;
 }
 
@@ -351,7 +345,7 @@ float3 LayCardFlat(float3 pos, float3 centre, out float2 square)
 }
 
 // A card's vertex in a shadow view (a sun cascade, or a point light face when local), for the tree World places (an
-// instance's, a far forest tree's) or the merged far mesh's frame. Gives the tree's origin for the far tier.
+// instance's, a far forest tree's). Gives the tree's origin for the far tier.
 ShadowVSOutput ShadowCardVertex(MeshPartEntry part, uint vertexID, row_major matrix World, uint view, bool local, out float3 treeOrigin)
 {
     ShadowVSOutput output;
@@ -368,17 +362,8 @@ ShadowVSOutput ShadowCardVertex(MeshPartEntry part, uint vertexID, row_major mat
     output.TexCoord = uvs[vertexID];
     output.TexCoord.y = 1 - output.TexCoord.y;
 
-    // A merged far mesh (Mesh.CardOrigins) names each card's tree origin and centre in its normal and tangent streams
-    bool merged = (part.Flags & MESH_CARD_ORIGINS) != 0;
     float3 cardCentre = part.LocalBounds.xyz;
     treeOrigin = float3(World._41, World._42, World._43);
-    if (merged)
-    {
-        StructuredBuffer<float3> normals = ResourceDescriptorHeap[part.NormBufferIdx];
-        StructuredBuffer<float4> tangents = ResourceDescriptorHeap[part.TanBufferIdx];
-        treeOrigin = mul(float4(normals[vertexID], 1.0f), World).xyz;
-        cardCentre = tangents[vertexID].xyz;
-    }
 
     if (!local)
     {
@@ -418,11 +403,15 @@ ShadowVSOutput ShadowVertex(uint primitiveVertexID, uint instanceID, bool local)
     float3 treeOrigin;
     ShadowVSOutput output = ShadowCardVertex(part, vertexID, World, view, local, treeOrigin);
     output.MaterialID = desc.MaterialId;
+    if ((part.Flags & MESH_IMPOSTOR_STANDS_IN) != 0u)   // its impostor casts instead
+    {
+        output.Position = float4(0.0, 0.0, 0.0, 1.0);
+        return output;
+    }
 
-    // The far tier: the far mesh or the instances cast, switching at half way
-    bool farSide = (part.Flags & MESH_CELL_FADE) != 0;
-    if ((farSide || (desc.MeshPartIdx & DRAW_FAR_TIER) != 0)
-        && !FarTierCasts(FarTierCellOf(treeOrigin), farSide, farSide ? FarTierProfileOfPart(part.Flags) : FarTierProfileOfDraw(desc.MeshPartIdx)))
+    // The far tier: the far forest's cards or the instances cast, switching at half way
+    if ((desc.MeshPartIdx & DRAW_FAR_TIER) != 0
+        && !FarTierCasts(FarTierCellOf(treeOrigin), false, FarTierProfileOfDraw(desc.MeshPartIdx)))
         output.Position = float4(0.0, 0.0, 0.0, 1.0);
     return output;
 }
