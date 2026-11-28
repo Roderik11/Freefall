@@ -2072,7 +2072,7 @@ namespace Freefall.Graphics
              {
                  _precipitation ??= new PrecipitationLayers();
                  bool fog = _fogVolumeIdx != 0;
-                 _precipitation.Execute(list, Composite, DepthGBuffer.BindlessIndex, fog ? VolumetricFog!.LitFroxels : 0u,
+                 _precipitation.Execute(list, Composite, DepthGBuffer.BindlessIndex, Depth.BindlessIndex, fog ? VolumetricFog!.LitFroxels : 0u,
                      fog ? VolumetricFog!.LitLamps : 0u, camera, BindSceneConstantsForCompute);
              }
 

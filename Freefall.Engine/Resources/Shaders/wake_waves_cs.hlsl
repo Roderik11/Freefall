@@ -48,6 +48,8 @@ cbuffer PushConstants : register(b3)
     uint NoCalm;            // CSFoam: 1 = no calm is made (EngineSettings.DisableWakeCalm): white water at FOAM_LIFE everywhere
     uint SeaSrvIdx;         // CSForce, CSFoam: StructuredBuffer<float>, HULL_STATIONS a hull in HullsSrv's order: where the
                             // sea stands against its waterline (WaterHull.Sea; 0 = none: at the waterline everywhere)
+    uint CurrentXBits;      // CSEvolve, CSFoam: the river's current the water rides (WakeWaves.Current, m/s, world xz;
+    uint CurrentZBits;      // 0 on the sea and lakes, and from an older build)
 };
 
 #define SIZE 512
@@ -128,7 +130,14 @@ void CSEvolve(uint3 id : SV_DispatchThreadID)
     float keep = exp(-(asfloat(DampBits) + asfloat(ViscBits) * k * k) * dt);
     H2 *= keep;
     P2 *= keep;
-    output[i] = float2(H2.x - P2.y, H2.y + P2.x);       // H2 + i P2
+    float2 z2 = float2(H2.x - P2.y, H2.y + P2.x);       // H2 + i P2
+    // Carried by a river's current (WakeWaves.Current): the whole field moved by U dt, exactly, as a turn of each wave's
+    // phase by −k·U dt (h and φ alike, so their packed sum too). A ship drifting with the river raises nothing, one held
+    // against it raises a wake, and the waves go downstream as the river's ripples do
+    float shift = dot(f * (6.2831853 / SPAN), float2(asfloat(CurrentXBits), asfloat(CurrentZBits))) * dt;
+    float ss, cs;
+    sincos(-shift, ss, cs);
+    output[i] = float2(z2.x * cs - z2.y * ss, z2.x * ss + z2.y * cs);
 }
 
 // How deep a hull lies under the water at a point (m): the lowest of its levels whose half-breadth there reaches past
@@ -305,8 +314,10 @@ void CSFoam(uint3 id : SV_DispatchThreadID)
     float2 velocity = float2(r.y - l.y, u.y - d.y) / (2.0 * CELL) * CARRY;
     float steep = length(float2(r.x - l.x, u.x - d.x) / (2.0 * CELL));
 
-    // Where this water was a step ago, in the old grid (moved by the shift): bilinear from four cells
-    float2 from = float2(p) + float2(ShiftX, ShiftZ) - velocity * dt / CELL;
+    // Where this water was a step ago, in the old grid (moved by the shift): bilinear from four cells. A river's current
+    // carries it as it carries the waves (CSEvolve)
+    float2 current = float2(asfloat(CurrentXBits), asfloat(CurrentZBits));
+    float2 from = float2(p) + float2(ShiftX, ShiftZ) - (velocity + current) * dt / CELL;
     int2 c0 = int2(floor(from));
     float2 t = from - c0;
     float4 f00 = LoadInside(foamIn, c0);
@@ -327,10 +338,15 @@ void CSFoam(uint3 id : SV_DispatchThreadID)
     calm = lerp(calm, neighbours.z, saturate(CALM_SPREAD * dt));
     calm *= exp(-dt / CALM_LIFE);
 
-    // How near a hull's waterline this water was a step ago (moved with the grid) and is now: 1 inside, falling to 0
-    // 2 m outside it (and 2 m past the stem and the stern)
-    int2 src = p + int2(ShiftX, ShiftZ);
-    float before = any(src < 0) || any(src >= SIZE) ? 0.0 : foamIn.Load(int3(src, 0)).y;
+    // How near a hull's waterline this water was a step ago (moved with the grid, and on a river from where the current
+    // brought it: the hull's sweep is through the water, so a ship drifting with the river churns nothing) and is now: 1
+    // inside, falling to 0 2 m outside it (and 2 m past the stem and the stern). Without a current the bilinear read is
+    // the cell itself
+    float2 was = float2(p) + float2(ShiftX, ShiftZ) - current * dt / CELL;
+    int2 w0 = int2(floor(was));
+    float2 wt = was - w0;
+    float before = lerp(lerp(LoadInside(foamIn, w0).y, LoadInside(foamIn, w0 + int2(1, 0)).y, wt.x),
+                        lerp(LoadInside(foamIn, w0 + int2(0, 1)).y, LoadInside(foamIn, w0 + 1).y, wt.x), wt.y);
     float2 world = float2(asfloat(OriginXBits), asfloat(OriginZBits)) + (float2(p) + 0.5) * CELL;
     float near, rim;
     HullDepth(world, asfloat(SeaLevelBits), near, rim);

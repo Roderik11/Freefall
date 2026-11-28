@@ -213,7 +213,7 @@ bool SeaSurfaceAt(DSOutput input, bool front, OceanData ocean, out SeaSurface s)
         StructuredBuffer<float> riverTiles = ResourceDescriptorHeap[ocean.TileScalesSRV];
         uint bandB = ocean.NumBands - 1, bandA = max(ocean.NumBands, 2u) - 2u;     // C# WaterBody.RippleBands
         RiverRipples ripples = SampleRiverRipples(riverSlopes, OceanSampler, worldXZ, gradX, gradY, riverFlow, true, 0.0,
-            river.RippleStrength, river.RippleSize, riverTiles[bandA], riverTiles[bandB], bandA, bandB, WATER_LOOKUP_BIAS);
+            river.RippleStrength, river.RippleSize, riverTiles[bandA], riverTiles[bandB], bandA, bandB, WATER_LOOKUP_BIAS, calm);
         slopes.mean = lerp(slopes.mean, ripples.slopes.mean, mouth);
         slopes.variance = lerp(slopes.variance, ripples.slopes.variance, mouth);
         bands.look.mean = lerp(bands.look.mean, ripples.look.mean, mouth);

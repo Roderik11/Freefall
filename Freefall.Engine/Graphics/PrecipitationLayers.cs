@@ -41,7 +41,10 @@ namespace Freefall.Graphics
         }
 
         /// <summary>Whether anything falls to draw this frame.</summary>
-        public static bool Due => Engine.Settings.PrecipitationLayers && (Weather.Rain > 0.002f || Weather.Snow > 0.002f);
+        public static bool Due => Engine.Settings.PrecipitationLayers && (Rain > 0.002f || Weather.Snow > 0.002f);
+
+        /// <summary>The rain the layers draw: none while the rain is a field (RainField), whose boxes reach as far.</summary>
+        private static float Rain => RainField.Enabled ? 0f : Weather.Rain;
 
         /// <summary>
         /// Draw the layers over <paramref name="composite"/> (in NonPixelShaderResource on entry and on return); the
@@ -49,8 +52,10 @@ namespace Freefall.Graphics
         /// <paramref name="litFroxels"/>, <paramref name="litLamps"/>: this frame's lit froxels and froxel lamps of the fog
         /// volume (VolumetricFog.LitFroxels, LitLamps), what lights the drops and flakes: the share of the sky's, the sun's
         /// and the moon's light that reaches them, and the lamps' (0: the fog volume is off, they take the sky's light).
+        /// <paramref name="depthSrv"/>: the hardware depth, readable, with the water's surfaces in it (lakes, rivers, the
+        /// sea): the layers end at them as at the ground. The linear depth is the opaque scene's alone.
         /// </summary>
-        public unsafe void Execute(ID3D12GraphicsCommandList list, RenderTexture2D composite, uint linearDepthSrv,
+        public unsafe void Execute(ID3D12GraphicsCommandList list, RenderTexture2D composite, uint linearDepthSrv, uint depthSrv,
             uint litFroxels, uint litLamps, Camera camera, Action<ID3D12GraphicsCommandList> bindSceneConstants)
         {
             var desc = composite.Native.Description;
@@ -63,7 +68,7 @@ namespace Freefall.Graphics
             {
                 Shelter0 = shelter.L0, Shelter1 = shelter.L1, Shelter2 = shelter.L2,
                 ShelterMinY = shelter.MinY, ShelterRangeY = shelter.RangeY,
-                Rain = Weather.Rain, Snow = Weather.Snow,
+                Rain = Rain, Snow = Weather.Snow,
                 Wind = new Vector2(wind.X, wind.Z),
                 HazeKm = Weather.HazeKm,
                 RainDensity = Weather.RainDensity, RainFall = Weather.RainFallSpeed,
@@ -76,6 +81,7 @@ namespace Freefall.Graphics
             bindSceneConstants(list);
             _shader.SetPushConstant("CompositeUAV", composite.UavIndex);
             _shader.SetPushConstant("LinearDepth", linearDepthSrv);
+            _shader.SetPushConstant("Depth", depthSrv);
             _shader.SetPushConstant("Frame", _frames[slot].SrvIndex);
             _shader.SetPushConstant("LitFroxels", litFroxels);
             _shader.SetPushConstant("LitLamps", litLamps);

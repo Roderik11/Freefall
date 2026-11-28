@@ -14,12 +14,14 @@
 
 #define WATER_TRACE_STEPS 96        // cells visited at most; a ray over a screen of open ground takes ~30-60
 #define WATER_BEHIND_PIXELS 12      // pixels a ray walks on behind something nearer, looking for what it hides
+#define WATER_FRONT_STRIDE 6.0      // pixels a ray skips at a time behind something in front of the water it leaves
 #define WATER_LOOKUP_BIAS 2.0       // mips coarser than the shading's: the look-up normal is the mean over ~4 × 4 pixels
 #define WATER_STILL_VARIANCE 0.0002 // slope variance under the ripple bands for the look-up's blur (α 0.014: ~0.2° up and down)
 
 // WATER_TRACE_DEBUG 1 draws the water as what its trace did (saving the file reloads it in a running editor): green met
-// something (olive: past something nearer), red stood in for what something nearer hid, blue reached the sky on the
-// screen, grey left the screen, yellow ran out of steps, magenta met the sky. The lakes' and the sea's PS show it
+// something (olive: past something nearer), red stood in for what something nearer hid, cyan stayed hidden behind
+// something in front of the water, blue reached the sky on the screen, grey left the screen, yellow ran out of steps,
+// magenta met the sky. The lakes' and the sea's PS show it
 #define WATER_TRACE_DEBUG 0
 static float3 WaterTraceDebug = 0;
 
@@ -60,8 +62,12 @@ float3 WaterScreen(float4 clip, float2 size)
 // The first place the ray from rel along r (camera-relative, unit) goes behind the depth: its pixel and metres along the
 // ray, and how sure that is (0 where the ray left the screen, reached the sky or ran out of steps). A ray that went in
 // behind something nearer than what it would meet (a post in front of the far bank) walks on past it for what it hides,
-// and if that is too wide, the thing in front stands in. open: nothing met all the way to the ray's vanishing point,
-// which is on the screen (hitPx): the sky there is what it mirrors
+// and if that is too wide, the thing in front stands in. What stands nearer the eye than the water the ray leaves (a tree
+// on the near bank, a character, the rail of the deck the camera is on) is never met by a ray going away from the camera,
+// every place along which lies as far as that water or farther: it is skipped and never stands in. Until 2026-11-28 it
+// did, and the water showed a tree standing in front of it (the user: "a false reflection"). Where the ray stays hidden
+// behind it, nothing is found and the sky probe stays. open: nothing met all the way to the ray's vanishing point, which
+// is on the screen (hitPx): the sky there is what it mirrors
 float WaterTrace(WaterScreenInputs inputs, float3 rel, float3 r, out float2 hitPx, out float hitT, out bool open)
 {
     hitPx = 0;
@@ -89,6 +95,11 @@ float WaterTrace(WaterScreenInputs inputs, float3 rel, float3 r, out float2 hitP
     if (abs(d.y) < 1e-5) d.y = 1e-5;
 
     float3 inv = float3(1.0 / d.x, 1.0 / d.y, d.z < 0.0 ? 1.0 / d.z : 0.0);
+    // In front of the water the ray leaves: nearer than its view depth (less 1 % and 5 cm, for the ripples' tilt and the
+    // depth's precision), while the ray goes away from the camera (looking steeply down it may come back toward it)
+    bool skipFront = cr.w > 1e-4;
+    float frontW = c0.w * 0.99 - 0.05;
+    float pixelStep = 1.0 / max(length(d.xy), 1e-3);     // s per pixel along the ray
     float2 away = float2(d.x > 0.0 ? 1.0 : 0.0, d.y > 0.0 ? 1.0 : 0.0);       // a cell's far side along the ray
     float2 nudge = float2(d.x > 0.0 ? 0.01 : -0.01, d.y > 0.0 ? 0.01 : -0.01);  // just over it, into the next cell
 
@@ -98,15 +109,18 @@ float WaterTrace(WaterScreenInputs inputs, float3 rel, float3 r, out float2 hitP
     int level = 0;
     int top = (int)inputs.NearestDepthMips;
     uint behind = 0;                            // pixels walked behind something nearer
+    bool hidden = false;                        // behind something in front of the water, skipped
     Texture2D<float> depthTex = ResourceDescriptorHeap[inputs.DepthSRV];
     [loop]
     for (uint i = 0; i < WATER_TRACE_STEPS; i++)
     {
         if (s >= 1.0)
         {
-            open = vanishes && behind == 0;     // infinitely far with nothing met (else the screen's edge)
+            // Infinitely far with nothing met (else the screen's edge); not when it went out hidden: what it would meet
+            // there is behind the thing in front
+            open = vanishes && behind == 0 && !hidden;
             hitPx = e.xy;
-            WaterTraceDebug = open ? float3(0, 0, 1) : float3(0.2, 0.2, 0.2);
+            WaterTraceDebug = hidden ? float3(0, 1, 1) : (open ? float3(0, 0, 1) : float3(0.2, 0.2, 0.2));
             return 0.0;
         }
         float3 p = o + d * s;
@@ -121,6 +135,7 @@ float WaterTrace(WaterScreenInputs inputs, float3 rel, float3 r, out float2 hitP
         if (p.z > nearest)
         {
             behind = 0;                         // out past whatever it was behind, in front again
+            hidden = false;
             if (tMeet < tEdge) { s = tMeet; level--; }
             else { s = tEdge; level = min(level + 1, top); }
         }
@@ -136,6 +151,15 @@ float WaterTrace(WaterScreenInputs inputs, float3 rel, float3 r, out float2 hitP
         {
             WaterTraceDebug = float3(1, 0, 1);
             return 0.0;
+        }
+        // In front of the water the ray leaves: not what it meets and no stand-in. On past it a stride at a time, to where
+        // it is in front of the depth again (a tree near the camera is hundreds of pixels across)
+        if (skipFront && sceneW < frontW)
+        {
+            hidden = true;
+            s += WATER_FRONT_STRIDE * pixelStep;
+            level = 0;
+            continue;
         }
         float rayW = 1.0 / p.z;
         float thickness = 0.25 + 0.03 * sceneW;
@@ -162,8 +186,8 @@ float WaterTrace(WaterScreenInputs inputs, float3 rel, float3 r, out float2 hitP
         level = 0;
     }
     // Behind something too wide to see past: its own colour, which is of the place, where the sky probe surely is not
-    // (a speck of bright sky in a dark bank). Out of steps: nothing
-    WaterTraceDebug = behind > 0 ? float3(1, 0, 0) : float3(1, 1, 0);
+    // (a speck of bright sky in a dark bank). Hidden behind something in front of the water, or out of steps: nothing
+    WaterTraceDebug = behind > 0 ? float3(1, 0, 0) : (hidden ? float3(0, 1, 1) : float3(1, 1, 0));
     return behind > 0 ? 1.0 : 0.0;
 }
 

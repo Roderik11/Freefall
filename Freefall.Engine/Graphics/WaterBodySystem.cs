@@ -54,7 +54,8 @@ namespace Freefall.Graphics
     /// set on the water effect, where the material system puts it into the constants each draw binds (water_common.fx
     /// ObjectConstants under WATER_FRAME_CONSTANTS): the ocean's ripple bands, this view's depth and composite, the
     /// screen-space reflections' pyramids (asked for only when a water is in view), the ripples round the camera, the
-    /// hulls that keep the water out and the snow. The clock and the sun come from the scene's and the light's constants.
+    /// hulls that keep the water out, the ships' waves, the rain and the snow. The clock, the sun and the wind come from
+    /// the scene's and the light's constants.
     /// </summary>
     [UpdateInEditor]
     [UpdateInGroup(typeof(RenderGroup))]
@@ -111,6 +112,16 @@ namespace Freefall.Graphics
             effect.SetParameter("WaterRipplesSpan", WaterRipples.Span);
             effect.SetParameter("WaterHullsSRV", WaterHulls.Srv);
             effect.SetParameter("WaterHullCount", WaterHulls.Count);
+            // The ships' waves round the camera (WakeWaves: the bow wave, the Kelvin V, their white water and the calm
+            // track), as the sea reads them; and the rain, which rings the water, near the eye where its drops struck
+            // (RainImpacts; the stamp of now as the particles stamp their strikes)
+            effect.SetParameter("WaterWakeSRV", WakeWaves.Srv);
+            effect.SetParameter("WaterWakeCalmSRV", WakeWaves.CalmSrv);
+            effect.SetParameter("WaterWakeOrigin", WakeWaves.Origin);
+            effect.SetParameter("WaterWakeSpan", WakeWaves.Span);
+            effect.SetParameter("WaterRain", Weather.Rain);
+            effect.SetParameter("WaterRainImpactsSRV", RainImpacts.Srv);
+            effect.SetParameter("WaterRainNowMs", RainImpacts.NowMs % RainImpacts.StampWrap + 1u);
         }
     }
 }

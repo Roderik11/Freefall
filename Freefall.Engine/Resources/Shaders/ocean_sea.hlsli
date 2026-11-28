@@ -11,6 +11,9 @@
 #ifndef OCEAN_SEA_HLSLI
 #define OCEAN_SEA_HLSLI
 
+#include "rain_rings.hlsli"
+#define SEA_RAIN_ROUGHNESS 0.02     // the slope variance heavy rain adds under a pixel (water.fx RAIN_ROUGHNESS)
+
 struct SeaSurface
 {
     float2 xz;              // the undisplaced position (world xz): the grid point the pixel's water rests on
@@ -145,6 +148,30 @@ float3 ShadeSea(OceanData ocean, SeaSurface s, float2 pixel, uint shadowMapIdx)
         skyVisible = lerp(skyVisible, SkyVisibility(worldPos, float3(0, 1, 0)), mouth);   // the river's: the captures too
     float3 V = normalize(camPos - worldPos);
     float dist = distance(worldPos, camPos);
+
+    // The rain on the sea, as on lakes and rivers (rain_rings.hlsli): rings where the rain field's drops struck near the
+    // eye and at hashed places past them, gone where a pixel spans more than a few centimetres or foam lies; and the
+    // roughness the pocked water has at any distance. Until 2026-11-28 the sea showed no rain but its splashes
+    [branch]
+    if (ocean.Rain > 0.001 && !s.fromBelow)
+    {
+        float fine = 1.0 - smoothstep(0.012, 0.04, s.footprint);
+        [branch]
+        if (fine > 0.0)
+        {
+            float2 fromEye = abs(worldPos.xz - camPos.xz);
+            float near = ocean.RainImpactsSRV != 0
+                ? 1.0 - smoothstep(RAIN_IMPACT_NEAR.x, RAIN_IMPACT_NEAR.y, max(fromEye.x, fromEye.y)) : 0.0;
+            float2 rings = 0;
+            if (near > 0.0)
+                rings = RainImpactRingsAt(worldPos.xz, ocean.RainImpactsSRV, RainImpactsNow(ocean.RainImpactsSRV));
+            if (near < 1.0)
+                rings = lerp(RainRingsAt(worldPos.xz, ocean.Rain, Time), rings, near);
+            rings *= fine * (1.0 - saturate(s.whitecap + s.surfFoam));
+            N = normalize(float3(N.x - rings.x * N.y, N.y, N.z - rings.y * N.y));
+        }
+        alpha = sqrt(alpha * alpha + SEA_RAIN_ROUGHNESS * ocean.Rain);
+    }
     float NdotV = saturate(dot(N, V));
 
     // ── Sun vectors ──

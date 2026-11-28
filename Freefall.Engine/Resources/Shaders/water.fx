@@ -162,6 +162,10 @@ WaterData WaterAt(uint slot)
 
 SamplerState WaterSampler : register(s0);
 
+// The ships' white water drawn as the sea draws it: a mass of lumps eroded into bubbles (surf_foam.hlsli)
+#define SURF_FOAM_SAMPLER WaterSampler
+#include "surf_foam.hlsli"
+
 // How thick the ice is (0..1; 0 = open water) at a place shore of the way from the shore to the middle of its water
 // (WaterBody's shore field) whose current runs at speed m/s, at the ice amount: one sheet growing out from the shore, the
 // middle of a lake frozen over at 0.75; a current holds it off, slowing to nothing toward the banks, so a river freezes
@@ -308,6 +312,36 @@ float3 WaterPointSpecular(float3 rel, float3 N, float3 V, float alpha, float2 uv
     return sum * Exposure;
 }
 
+// ── The rain on lakes and rivers (2026-11-28) ──
+// The rings themselves are the sea's too (rain_rings.hlsli): born where the rain's drops struck near the eye, at hashed
+// places past that. Here: how they ride a river's current on the ripples' two phases (RiverFlow), and the roughness the
+// rain makes: the water turns matte and its reflection blurs
+#include "rain_rings.hlsli"
+#define RAIN_ROUGHNESS 0.02         // the slope variance heavy rain adds under a pixel
+#define RAIN_LOOK_ROUGHNESS 0.004   // and to the scene reflection's look-up (its blur)
+
+// near: how much of the place lies where the rain's drops are kept (1 within RAIN_IMPACT_NEAR.x of the eye)
+float2 RainRings(float2 xz, RiverFlow flow, bool flowing, float rain, float t, float near)
+{
+    float2 struck = 0;
+    if (WaterRainImpactsSRV != 0 && near > 0.0)
+    {
+        struck = RainImpactRingsAt(xz, WaterRainImpactsSRV, WaterRainNowMs);
+        if (near >= 1.0)
+            return struck;
+    }
+    else
+        near = 0.0;
+    float2 rings = RainRingsAt(xz - flow.drift * flow.phase0, rain, t);
+    if (flowing)
+        rings = lerp(RainRingsAt(xz - flow.drift * flow.phase1 + float2(5.1, 3.7), rain, t), rings, flow.w0);
+    return lerp(rings, struck, near);
+}
+
+// No whitecaps of the wind's on lakes and rivers (tried 2026-11-28 and taken out): made where the bands' slope under a
+// pixel stood out of their spread, they had no memory, so they flashed on and off as the waves ran ("a constant pulsing
+// of these white crests", user). The sea's last: its whitecap band's foam builds up and fades (ocean_fft.hlsl)
+
 struct VSOutput
 {
     float4 Position : SV_POSITION;
@@ -408,7 +442,16 @@ PSOutput PS(VSOutput input, bool front : SV_IsFrontFace)
     // (river_ripples.hlsli: the sea draws the same ripples where a river meets it, river_mouths.hlsli)
     RiverFlow flow = RiverFlowAt(flowDir, steep, water.FlowSpeed, t, flowing);
 
-    // ── Ripple normal and roughness: two ocean bands' slope moments (water_common.fx WaterSlopes) ──
+    // ── The ships' waves round the camera (Graphics.WakeWaves, wake_waves.hlsli), read as the sea reads them: a ship on a
+    // lake or a river raises its bow wave and Kelvin V, churns white water and leaves a calmer track behind it (as normals:
+    // this water has no heights to raise). Until 2026-11-28 only the sea read them: a river lay still under a ship ──
+    float foamFootprint = SurfFoamFootprint(worldPos.xz);      // outside any branch (ddx)
+    float track = WakeWavesCalmAt(WaterWakeCalmSRV, WaterWakeOrigin, WaterWakeSpan, WaterSampler, worldPos.xz);
+    float4 wake = WakeWavesAt(WaterWakeSRV, WaterWakeOrigin, WaterWakeSpan, WaterSampler, worldPos.xz);
+    float wakeFoam = saturate(WakeWavesFoamAt(WaterWakeSRV, WaterWakeOrigin, WaterWakeSpan, WaterSampler, worldPos.xz));
+
+    // ── Ripple normal and roughness: two ocean bands' slope moments (water_common.fx WaterSlopes), raised by the wind of
+    // the moment (river_ripples.hlsli InlandWindShare) and turned down in a hull's track ──
     WaterSlopes slopes = (WaterSlopes)0;
     WaterSlopes calm = (WaterSlopes)0;      // the same over a footprint ~4× wider: the scene reflection's look-up
     float resolvedTotal = 0;
@@ -417,18 +460,33 @@ PSOutput PS(VSOutput input, bool front : SV_IsFrontFace)
         Texture2DArray<float4> slopeTex = ResourceDescriptorHeap[water.SlopeSRV];
         RiverRipples ripples = SampleRiverRipples(slopeTex, WaterSampler, worldPos.xz, ddx(worldPos.xz), ddy(worldPos.xz),
             flow, flowing, steep, water.RippleStrength, water.RippleSize, water.TileScaleA, water.TileScaleB,
-            water.BandA, water.BandB, WATER_LOOKUP_BIAS);
+            water.BandA, water.BandB, WATER_LOOKUP_BIAS, track);
         slopes = ripples.slopes;
         calm = ripples.look;
         resolvedTotal = ripples.resolvedTotal;
     }
+
     // What moves in the water round the camera ripples it (WaterRipples): rings, wakes, the steps of a wader
     float rippleHeight, rippleFoam;
     float2 ripple = RippleSlope(water.RipplesSRV, water.RipplesOrigin, water.RipplesSpan, worldPos.xz, rippleHeight, rippleFoam);
-    slopes.mean += ripple;
-    calm.mean += ripple;
+    slopes.mean += ripple + wake.yz;
+    calm.mean += ripple + wake.yz;          // simulated on grids metres across, smooth over a few pixels (as ocean.fx)
+
+    // The rain on the water: rings where the drops strike, near the eye; past them only the roughness they make
+    float rain = WaterRain * (1.0 - smoothstep(0.0, 0.3, ice));
+    [branch]
+    if (rain > 0.001)
+    {
+        float2 fromEye = abs(worldPos.xz - camPos.xz);
+        float near = 1.0 - smoothstep(RAIN_IMPACT_NEAR.x, RAIN_IMPACT_NEAR.y, max(fromEye.x, fromEye.y));
+        slopes.mean += RainRings(worldPos.xz, flow, flowing, rain, t, near) * (1.0 - smoothstep(0.012, 0.04, foamFootprint));
+    }
+
     float3 N = normalize(float3(-slopes.mean.x, 1.0, -slopes.mean.y));
+    // The ripples under a pixel fill the roughness up to the wind's (Cox-Munk) less what the bands resolve; a hull's track
+    // smooths them too (as the sea's, ocean.fx); the rain's rings under it roughen it, and a rain-pocked lake turns matte
     float unresolved = WaterUnresolvedVariance(resolvedTotal);
+    unresolved = max(unresolved * (1.0 - CALM_MOST * track), 0.003) + RAIN_ROUGHNESS * rain;
     float alpha = WaterAlpha(slopes, unresolved);
     float NdotV = saturate(dot(N, V));
 
@@ -493,7 +551,8 @@ PSOutput PS(VSOutput input, bool front : SV_IsFrontFace)
         screen.SceneColourSRV = water.SceneColourSRV;
         screen.SceneColourMips = water.SceneColourMips;
         screen.InvViewportSize = water.InvViewportSize;
-        float4 scene = WaterScreenReflection(screen, rel, rel.y, V, look, WaterAlpha(calm, WATER_STILL_VARIANCE));
+        float4 scene = WaterScreenReflection(screen, rel, rel.y, V, look,
+                                             WaterAlpha(calm, WATER_STILL_VARIANCE + RAIN_LOOK_ROUGHNESS * rain));
         reflectColor = lerp(reflectColor, scene.rgb, scene.a);
     }
     else if (covered > 0.0)
@@ -531,17 +590,38 @@ PSOutput PS(VSOutput input, bool front : SV_IsFrontFace)
 
     // What splashes and waders left on the surface (WaterRipples.Foam): a patch that fades over seconds
     coverage += rippleFoam;
+
     coverage = saturate(coverage);
 
     // Foam rides the current in world space, on the ripples' two phases (river_ripples.hlsli RiverFoam)
     float foamTex;
     float foam = RiverFoam(water.NoiseSRV, WaterSampler, worldPos.xz, flow, flowing, t, coverage, dist, foamTex);
-    foam *= smoothstep(0.0, 0.025, column.pathLen);     // never end on the hard edge at the bank
-    if (foam > 0.001)
+    float feather = smoothstep(0.0, 0.025, column.pathLen);     // never end on the hard edge at the bank
+    foam *= feather;
+
+    // The ships' white water as the sea draws its own (surf_foam.hlsli, ocean_sea.hlsli): lumps a few decimetres across
+    // eroded into bubbles and lit by their own relief, and farther the amount itself (the noise has no mips)
+    float massAmount = wakeFoam;
+    SurfFoamMass mass = (SurfFoamMass)0;
+    mass.height = 0.5;
+    [branch]
+    if (massAmount > 0.001 && water.NoiseSRV != 0)
+    {
+        Texture2D<float4> noiseTex = ResourceDescriptorHeap[water.NoiseSRV];
+        mass = SurfFoamLook(noiseTex, worldPos.xz, t, massAmount, 0.0, flowDir, dist, foamFootprint);
+    }
+    float massFar = saturate((dist - 60.0) / 90.0);
+    float massCover = lerp(mass.cover, saturate((massAmount - 0.35) * 1.5) * 0.7, massFar) * feather;
+    if (foam > 0.001 || massCover > 0.001)
     {
         float3 foamLit = WaterFoamLit(float3(0.80, 0.80, 0.78) * lerp(0.7, 1.0, foamTex), NdotL, sunRadiance,
             SkyAmbient(N) * skyVisible);
         color = lerp(color, foamLit, foam * 0.9);
+        float3 foamN = normalize(N - float3(mass.slope.x, 0.0, mass.slope.y) * (1.0 - massFar));
+        float3 massAlbedo = float3(0.80, 0.80, 0.78) * lerp(SurfFoamShade(mass, massAmount), 1.0, massFar)
+                          * lerp(0.78, 1.05, saturate(massAmount));
+        color = lerp(color, WaterFoamLit(massAlbedo, saturate(dot(foamN, L)), sunRadiance, SkyAmbient(foamN) * skyVisible),
+                     massCover * 0.9);
     }
 
     // ── The ice over the water, and the snow on it ──

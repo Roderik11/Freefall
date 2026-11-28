@@ -265,7 +265,14 @@ namespace Freefall.Components
         {
             if (Enabled) _meshDirty = true;
             else PublishMouth(null);
+            Graphics.SkyCapture.InvalidateShelter();   // the weather ends on it, or no longer
         }
+
+        /// <summary>
+        /// The surface as built (null until it is): drawn into the sky captures' top-down slice, where rain and snow end
+        /// and the rain's splashes are born (Graphics.SkyCapture, water_shelter.fx).
+        /// </summary>
+        internal Mesh? SurfaceMesh => _mesh;
 
         public override void Destroy()
         {
@@ -293,6 +300,7 @@ namespace Freefall.Components
             // Deferred: the draw's last frames in flight reference the mesh
             Engine.Device.DeferDispose(_mesh);
             _mesh = null;
+            Graphics.SkyCapture.InvalidateShelter();   // the weather no longer ends on it
         }
 
         // Moved to another entity (prefab hydration): its draw names the old entity's transform slot
@@ -840,6 +848,7 @@ namespace Freefall.Components
                 return;
             }
             _mesh = _spline.Closed ? BuildLake(_spline) : BuildRiver(_spline);
+            Graphics.SkyCapture.InvalidateShelter();   // the weather ends on the new surface
             PublishMouth(Enabled ? _builtMouth : null);
             var world = Transform.WorldMatrix;
             float heights = 0f;

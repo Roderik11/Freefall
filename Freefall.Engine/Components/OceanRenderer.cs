@@ -467,7 +467,7 @@ namespace Freefall.Components
             public uint ShoreWarpSRV;    // the surf (ShoreWarp): per warped band Δu, amplitude, c/c0; 0 = no warp
             public uint ShoreWarpJacobianSRV;   // its ∂u/∂x
             public uint WarpSlots;       // band + 1 of warp slice 0 (bits 0-7) and slice 1 (bits 8-15); 0 = none
-            public float _warpPad;
+            public float Rain;                    // Weather.Rain at the camera: the rain on the sea (was padding)
             public Vector4 WarpDirs;     // the deep heading (world xz) of slice 0 (xy) and slice 1 (zw)
             public Vector2 WarpOmega;    // the angular frequency of each slice's band at its peak (rad/s), for the lip
             public float LipBarrels;     // Barrels: 0 lips where the physics puts them, 1 nearly every breaker
@@ -497,7 +497,7 @@ namespace Freefall.Components
             public uint MouthsSRV;       // Graphics.RiverMouths: where rivers meet the sea (river_mouths.hlsli); 0 = none
             public uint MouthCount;
             public uint MouthGateSRV;    // RiverMouths.GateSrv: where any mouth reaches; 0 = search everywhere. Was padding
-            public uint _mouthPad;
+            public uint RainImpactsSRV;           // RainImpacts.Srv while the rain field writes it (was padding)
         }
 
         protected override void Awake()
@@ -1246,6 +1246,9 @@ namespace Freefall.Components
                 MouthsSRV = Engine.Settings.DisableRiverMouths ? 0u : RiverMouths.Srv,
                 MouthCount = Engine.Settings.DisableRiverMouths ? 0u : RiverMouths.Count,
                 MouthGateSRV = Engine.Settings.DisableRiverMouths ? 0u : RiverMouths.GateSrv,
+                // The rain on the sea: its rings where the rain field's drops struck, and the roughness it makes
+                Rain = Weather.Rain,
+                RainImpactsSRV = RainField.Active ? RainImpacts.Srv : 0u,
                 WakeSRV = WakeWaves.Srv,
                 WakeSpan = WakeWaves.Span,
                 WakeOrigin = WakeWaves.Origin,

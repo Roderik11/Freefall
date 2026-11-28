@@ -4,6 +4,8 @@
 #ifndef RIVER_RIPPLES_HLSLI
 #define RIVER_RIPPLES_HLSLI
 
+#include "wake_waves.hlsli"     // CalmShare: a hull's track calms the ripples as it calms the sea
+
 // A river's pattern space is the world's, drifted down the current in two phases a half period apart, each cross-faded
 // out while it jumps back (a flow map), so the ripples move with the water however the river bends or widens. Until
 // 2026-11-25 rivers sampled the ribbon's own space (u along, v across): on a wide river in a bend the inside squeezed
@@ -36,16 +38,71 @@ struct RiverRipples
     float resolvedTotal;
 };
 
+// ── Lakes and rivers follow the wind of the moment (2026-11-28) ──
+// The two bands are the sea's, and the sea's short waves hardly change with the wind (the spectrum's tail is saturated:
+// in TestWorld their slope variance rose ×1.5 from a 3.6 to a 13.4 m/s sea) and trail it by hours (Graphics.SeaState).
+// Scaled by a fixed RippleStrength, a river looked the same in a calm and a gale (user: "river water is always calm
+// regardless of weather"). Now each band's pattern is scaled to the slope variance the wind of the moment raises on
+// inland water (SceneConstants.WindStrength, with its gusts: a lake roughens in minutes): glassy in a calm, as the look was
+// tuned at a breeze, and Cox-Munk's growth with the wind past it (mean square slope 0.0008 + 0.00512 U; the open sea's
+// 0.003 floor is its swell, which a lake has not). The longer band takes a larger share as the wind grows (a fetch-
+// limited sea's waves lengthen: ~1.7 m at 5 m/s, ~4 m at 18 m/s over a kilometre). Over the water the wind's gusts
+// (common.fx GustPattern, the same field that bends the grass) roughen it in patches drifting downwind: cat's paws
+#define INLAND_BREEZE 3.58               // m/s: the breeze the look was tuned in (Wind.DefaultSpeed)
+#define INLAND_BREEZE_VARIANCE 0.0208    // the two bands' slope variance (unscaled, whole tiles) in TestWorld's sea at that
+                                         // breeze (0.0040 + 0.0168, measured): what RippleStrength was tuned against
+#define INLAND_LONG_SHARE float2(0.19, 0.45)   // the longer band's share of it at the breeze (as measured) and from 18 m/s
+#define INLAND_GUSTS 0.55                // how much the gusts' patches raise and lower the slope variance in a light wind
+
+#define INLAND_GROWTH 1.6                // the power on Cox-Munk's share: the bands are all the chop a lake has (no
+                                         // heights, no swell), and with Cox-Munk's own growth (slopes ×1.54 at 13.4 m/s)
+                                         // a river in a strong breeze still read as a calm one in a split-frame A/B
+
+// The slope variance the wind raises on inland water, as a share of the breeze's (1 at INLAND_BREEZE)
+float InlandWindShare(float wind)
+{
+    return pow((0.0008 + 0.00512 * max(wind, 0.0)) / (0.0008 + 0.00512 * INLAND_BREEZE), INLAND_GROWTH);
+}
+
+// The gusts' patches at a place, as a factor on the slope variance: contrasted most in a light wind (cat's paws on still
+// water), less once the whole surface is rough
+float InlandGusts(float2 worldXZ, float wind)
+{
+    float contrast = INLAND_GUSTS * smoothstep(0.3, 1.5, wind) * lerp(1.0, 0.5, saturate(wind / 16.0));
+    return lerp(1.0 - contrast, 1.0 + contrast, GustPattern(worldXZ));
+}
+
 // The ripples at a place: bands bandA and bandB of the ocean's slope maps (their 1 / tile: tileA, tileB), scaled by the
-// water's RippleStrength (rapids ripple harder) and RippleSize. gradX, gradY: the place's change per pixel
-// (ddx/ddy of worldXZ, taken where the caller's flow is uniform): the mips go by them, not by the drifted position's
-// (whose drift differs per pixel where the current turns)
+// water's RippleStrength (rapids ripple harder), the wind (above) and RippleSize. gradX, gradY: the place's change per
+// pixel (ddx/ddy of worldXZ, taken where the caller's flow is uniform): the mips go by them, not by the drifted position's
+// (whose drift differs per pixel where the current turns). calm: a hull's track here (WakeWavesCalmAt): the short bands
+// turned down as the sea's are
 RiverRipples SampleRiverRipples(Texture2DArray<float4> slopeTex, SamplerState s, float2 worldXZ, float2 gradX, float2 gradY,
                                 RiverFlow flow, bool flowing, float steep, float rippleStrength, float rippleSize,
-                                float tileA, float tileB, uint bandA, uint bandB, float lookBias)
+                                float tileA, float tileB, uint bandA, uint bandB, float lookBias, float calm)
 {
     RiverRipples r = (RiverRipples)0;
     float scale = rippleStrength * (1.0 + steep * 4.0);
+    // Each band to its share of the wind's slope variance (its own tile's variance: the last mip). The gusts' patches only
+    // on still water: they drift downwind, the one way for every river, and on a river they were the fastest thing on the
+    // water, so every river read as flowing that way whatever its current (user, 2026-11-28)
+    float varA = WaterBandTotalVariance(slopeTex, s, bandA, 1.0);
+    float varB = WaterBandTotalVariance(slopeTex, s, bandB, 1.0);
+    float wanted = INLAND_BREEZE_VARIANCE * InlandWindShare(WindStrength) * (flowing ? 1.0 : InlandGusts(worldXZ, WindStrength));
+    float longShare = lerp(INLAND_LONG_SHARE.x, INLAND_LONG_SHARE.y, smoothstep(INLAND_BREEZE, 18.0, WindStrength));
+    float scaleA = scale * sqrt(wanted * longShare / max(varA, 1e-6));
+    float scaleB = scale * sqrt(wanted * (1.0 - longShare) / max(varB, 1e-6));
+    // A river keeps its longer band as it was and takes the wind's chop in the short one. The bands' waves run the way the
+    // sea's wind blows, one way for every river: the longer band's, 4-16 m long, run at 2.5-5 m/s, and raised with the wind
+    // they were what one saw move, across a river while its foam rode the current ("the foam moves 90 deg to the waves",
+    // user, 2026-11-28). The short band's ripples run at about a river's own pace
+    if (flowing)
+    {
+        scaleA = scale;
+        scaleB = scale * sqrt(max(wanted - varA, wanted * (1.0 - INLAND_LONG_SHARE.x) * 0.5) / max(varB, 1e-6));
+    }
+    scaleA *= CalmShare(calm, tileA);
+    scaleB *= CalmShare(calm, tileB);
     float size = max(0.05, rippleSize);
     float2 gxA = gradX / size * tileA, gyA = gradY / size * tileA;
     float2 gxB = gradX / size * tileB, gyB = gradY / size * tileB;
@@ -68,11 +125,11 @@ RiverRipples SampleRiverRipples(Texture2DArray<float4> slopeTex, SamplerState s,
         a2 = lerp(slopeTex.SampleGrad(s, qA, gxA * wide, gyA * wide), a2, flow.w0);
         b2 = lerp(slopeTex.SampleGrad(s, qB, gxB * wide, gyB * wide), b2, flow.w0);
     }
-    AddWaterBand(r.slopes, a, a.xy, scale);
-    AddWaterBand(r.slopes, b, b.xy, scale);
-    AddWaterBand(r.look, a2, a2.xy, scale);
-    AddWaterBand(r.look, b2, b2.xy, scale);
-    r.resolvedTotal = WaterBandTotalVariance(slopeTex, s, bandA, scale) + WaterBandTotalVariance(slopeTex, s, bandB, scale);
+    AddWaterBand(r.slopes, a, a.xy, scaleA);
+    AddWaterBand(r.slopes, b, b.xy, scaleB);
+    AddWaterBand(r.look, a2, a2.xy, scaleA);
+    AddWaterBand(r.look, b2, b2.xy, scaleB);
+    r.resolvedTotal = varA * scaleA * scaleA + varB * scaleB * scaleB;
     return r;
 }
 

@@ -48,6 +48,15 @@ cbuffer ObjectConstants : register(b1)
     float WaterRipplesSpan;
     uint WaterHullsSRV;                  // Graphics.WaterHulls: where hulls keep the water out; 0 = none
     uint WaterHullCount;
+    // Since 2026-11-28 (zero from an older build, which turns each off)
+    uint WaterWakeSRV;                   // Graphics.WakeWaves: the ships' waves round the camera (wake_waves.hlsli); 0 = still
+    uint WaterWakeCalmSRV;               // the calm their hulls left in their track; 0 = none
+    float2 WaterWakeOrigin;              // the grid's corner (world xz)
+    float WaterWakeSpan;                 // metres it spans
+    float WaterRain;                     // Graphics.Weather.Rain at the camera, 0..1: the rain's rings on lakes and rivers
+    uint WaterRainImpactsSRV;            // Graphics.RainImpacts: where the rain's drops struck the water near the eye (water.fx
+                                         // RainImpactRingsAt); 0 = none, the rings at hashed places only
+    uint WaterRainNowMs;                 // now as the impacts are stamped: RainImpacts.NowMs % RainImpacts.StampWrap + 1
 #endif
 };
 

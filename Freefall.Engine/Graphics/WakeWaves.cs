@@ -8,14 +8,15 @@ using Vortice.DXGI;
 namespace Freefall.Graphics
 {
     /// <summary>
-    /// The waves ships raise on the sea round the camera: a grid <see cref="Size"/>² over <see cref="Span"/> metres, kept
+    /// The waves ships raise on the water round the camera (the sea, lakes, rivers): a grid <see cref="Size"/>² over <see cref="Span"/> metres, kept
     /// centred on the camera (moved by whole cells, its waves going along), where linear deep-water waves run by their
     /// own dispersion (wake_waves_cs.hlsl: stepped exactly in Fourier space), and every hull that keeps the water out
     /// (<see cref="WaterHulls"/>) presses the water down by its depth under the still sea. A hull moving through it leaves
     /// the Kelvin wake behind by itself, bow and stern waves, curved in a turn, crossing another ship's, staying in the
     /// water when the ship turns away or stops; a hull rolling in the swell rings out a little. The cost is the grid's, not
     /// the ships': one FFT pair a step whatever the number of hulls in it. The sea reads its height in the ocean's domain
-    /// shader and its slopes in the pixel shader (ocean_surf.hlsli WakeAt), the wakes' ribbons lie on it. Runs while a hull
+    /// shader and its slopes in the pixel shader, lakes and rivers its slopes, white water and calm (wake_waves.hlsli), the
+    /// wakes' ribbons lie on it; on a river the whole grid rides its current (<see cref="Current"/>). Runs while a hull
     /// is in the grid and for <see cref="LivesFor"/> seconds after; the sea's own swell and the ships' buoyancy do not
     /// read it. Docs: .agent/knowledge/engine_internals/ships.md.
     /// </summary>
@@ -80,6 +81,16 @@ namespace Freefall.Graphics
         public static uint CalmSrv { get; private set; }
 
         /// <summary>
+        /// The current the waves ride (world xz, m/s): a river's under the hull nearest the camera, eased over a second;
+        /// zero on the sea and on lakes. The whole grid drifts with it (wake_waves_cs.hlsl CSEvolve, exactly in Fourier
+        /// space; the white water and the calm in CSFoam), so a ship drifting with a river raises no waves, one at anchor
+        /// in its current raises them as if under way, and a wake is carried downstream as the river's ripples are.
+        /// </summary>
+        public static Vector2 Current => _current;
+
+        private static Vector2 _current;
+
+        /// <summary>
         /// The frame's steps, before the water is drawn (DeferredRenderer, after the ripples): the grid follows the camera by
         /// whole cells and takes as many steps as the time owes (at most <see cref="MaxStepsPerFrame"/>).
         /// </summary>
@@ -108,6 +119,17 @@ namespace Freefall.Graphics
                 Sleep();
                 return;
             }
+
+            // The river's current under the nearest hull (a uniform drift over the grid: one ship's river at a time; the sea
+            // and lakes have none)
+            var flow = Vector2.Zero;
+            var nearest = WaterHulls.NearestWithin(camera, Span * 0.5f);
+            if (nearest != null
+                && Water.SurfaceAt(new Vector3(nearest.Centre.X, nearest.Centre.Y + 15f, nearest.Centre.Z), 40f, out var under, true)
+                && under.Kind == WaterKind.River)
+                flow = under.Flow;
+            _current += (flow - _current) * (1f - MathF.Exp(-dt / 1f));
+            if (_current.LengthSquared() < 1e-6f) _current = Vector2.Zero;
 
             float frame = MathF.Min(dt, MaxStepsPerFrame * LongestStep);
             int owedSteps = frame > 0f ? Math.Min((int)MathF.Ceiling(frame / LongestStep), MaxStepsPerFrame) : 0;
@@ -154,6 +176,8 @@ namespace Freefall.Graphics
                     s.SetPushConstant(k, "DtBits", BitConverter.SingleToUInt32Bits(stepDt));
                     s.SetPushConstant(k, "DampBits", BitConverter.SingleToUInt32Bits(Damping));
                     s.SetPushConstant(k, "ViscBits", BitConverter.SingleToUInt32Bits(Engine.Settings.ShipWaveViscosity));
+                    s.SetPushConstant(k, "CurrentXBits", BitConverter.SingleToUInt32Bits(_current.X));
+                    s.SetPushConstant(k, "CurrentZBits", BitConverter.SingleToUInt32Bits(_current.Y));
                 });
                 Fft(list, 1, 2, true);
                 Fft(list, 2, 1, true);
@@ -188,6 +212,8 @@ namespace Freefall.Graphics
                     s.SetPushConstant(k, "SeaLevelBits", BitConverter.SingleToUInt32Bits(seaLevel));
                     s.SetPushConstant(k, "NoCalm", Engine.Settings.DisableWakeCalm ? 1u : 0u);
                     s.SetPushConstant(k, "SeaSrv", hullSea);
+                    s.SetPushConstant(k, "CurrentXBits", BitConverter.SingleToUInt32Bits(_current.X));
+                    s.SetPushConstant(k, "CurrentZBits", BitConverter.SingleToUInt32Bits(_current.Y));
                 });
                 _foamCur ^= 1;
                 steps++;
@@ -219,6 +245,7 @@ namespace Freefall.Graphics
         {
             Srv = 0;
             CalmSrv = 0;
+            _current = Vector2.Zero;
             _cleared = false;
             _alive = 0f;
         }

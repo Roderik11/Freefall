@@ -34,7 +34,9 @@ namespace Freefall.Graphics
         public const int Resolution = 1024;
         public const int ViewCount = 16;            // sky_capture.hlsli SKY_CAPTURE_VIEWS
         public const int ShelterSlice = ViewCount;  // the top-down slice after the sky's directions
-        private const int SliceCount = ViewCount + 1;
+        public const int WaterSlice = ViewCount + 1; // the lakes' and rivers' surfaces alone, top-down, drawn with the shelter
+        private const int SliceCount = ViewCount + 2;
+        private const int DrawnSlices = ViewCount + 1; // what is due when the captures are: the water slice goes with the shelter
         private const int Rings = 4;
         public const float Size = 256f;             // metres the captured square spans
         public const float Step = 32f;              // its centre snaps to this grid
@@ -57,6 +59,7 @@ namespace Freefall.Graphics
         private static readonly View[] _views = new View[SliceCount];
 
         private static DepthTextureArray2D? _depth;
+        private static Material? _waterMaterial;    // the lakes' and rivers' surfaces into the top-down slice (water_shelter.fx)
         private static readonly GraphicsBuffer?[] _viewBuffers = new GraphicsBuffer?[FrameCount];
         private static readonly GraphicsBuffer?[] _cullBuffers = new GraphicsBuffer?[FrameCount];
         private static ResourceStates _depthState = ResourceStates.DepthWrite;
@@ -88,6 +91,12 @@ namespace Freefall.Graphics
         /// <summary>Draw every direction again (a scene was loaded, meshes were placed or moved).</summary>
         public static void Invalidate() => _invalid = true;
 
+        /// <summary>
+        /// Draw the top-down slice again, the sky's directions as they are: a lake's or river's surface was built, or the
+        /// water went (WaterBody). They are only in that slice.
+        /// </summary>
+        public static void InvalidateShelter() => System.Threading.Interlocked.Or(ref _pending, 1 << ShelterSlice);
+
         // Cosine-weighted about the zenith: ring r at sin²(elevation) = (r + 0.5) / Rings (21°, 38°, 52°, 69°), so each
         // direction counts alike for a surface facing up; four azimuths per ring, each ring turned 22.5° on from the last.
         // Drawn in index order: one azimuth of every ring, then the next.
@@ -104,6 +113,7 @@ namespace Freefall.Graphics
                         MathF.Cos(elevation) * MathF.Sin(azimuth), MathF.Sin(elevation), MathF.Cos(elevation) * MathF.Cos(azimuth));
                 }
             dirs[ShelterSlice] = Vector3.UnitY;
+            dirs[WaterSlice] = Vector3.UnitY;
             return dirs;
         }
 
@@ -119,6 +129,8 @@ namespace Freefall.Graphics
             }
             for (int v = 0; v < SliceCount; v++)
                 _views[v] = new View { Direction = Directions[v] };
+            // Made now: its pipelines are built on a worker before the first top-down slice wants them
+            _waterMaterial = new Material(new Effect("water_shelter"));
         }
 
         /// <summary>
@@ -129,6 +141,13 @@ namespace Freefall.Graphics
             Enabled && _depth != null && _views[ShelterSlice].Valid > 0f
                 ? (_views[ShelterSlice].VP, _depth.BindlessIndex, (uint)ShelterSlice)
                 : (Matrix4x4.Identity, 0u, 0u);
+
+        /// <summary>
+        /// The slice of the same depth array (and view, <see cref="Shelter"/>'s) that holds the lakes' and rivers' surfaces
+        /// alone: where a surface the rain meets is water (the rain's splashes stir the ripples there). 0 until drawn.
+        /// </summary>
+        public static uint Water =>
+            Enabled && _depth != null && _views[WaterSlice].Valid > 0f ? (uint)WaterSlice : 0u;
 
         /// <summary>
         /// For the atmosphere's parameters (once per frame): this frame's view buffer (written now and again when a
@@ -177,7 +196,7 @@ namespace Freefall.Graphics
             if (_invalid || centre != _centre)
             {
                 _centre = centre;
-                _pending = (1 << SliceCount) - 1;
+                _pending = (1 << DrawnSlices) - 1;
                 _invalid = false;
             }
             if (_pending == 0)
@@ -248,6 +267,20 @@ namespace Freefall.Graphics
             }
             PixMarker.End(list);
 
+            // The lakes' and rivers' surfaces, in the top-down slice only: what rain and snow end on and the splashes are
+            // born on. Drawn in the forward pass with no Shadow pass, they were never in it, and the weather fell on through
+            // them to the bed. Not in the sky's directions: water hides no sky
+            if (view == ShelterSlice)
+            {
+                DrawWaters(list, vp);
+                // And alone into the water slice: what tells the particles that a surface the rain meets is water
+                var waterDsv = _depth.SliceDsvHandles[WaterSlice];
+                list.ClearDepthStencilView(waterDsv, ClearFlags.Depth, 1.0f, 0);
+                list.OMSetRenderTargets(0, (CpuDescriptorHandle[]?)null, false, waterDsv);
+                DrawWaters(list, vp);
+                _views[WaterSlice] = new View { VP = vp, Direction = Vector3.UnitY, Valid = 1 };
+            }
+
             // Read by the sky visibility pass (compute), the forward passes and the particles' vertex shaders
             list.ResourceBarrierTransition(_depth.Native, ResourceStates.DepthWrite, ResourceStates.AllShaderResource);
             _depthState = ResourceStates.AllShaderResource;
@@ -255,6 +288,84 @@ namespace Freefall.Graphics
             _viewsDrawn++;
             _lastBatches = _batches.Count;
             return true;
+        }
+
+        // The lakes' and rivers' surfaces (WaterBody) into the top-down slice, depth only (water_shelter.fx), one draw per
+        // surface part with its world matrix times the slice's view-projection in push constants; those whose bounds miss
+        // the captured square are left out. The slice's depth target is bound. Nothing when the effect has no pipeline
+        private static void DrawWaters(ID3D12GraphicsCommandList list, Matrix4x4 vp)
+        {
+            var waters = ComponentCache<WaterBody>.All;
+            var material = _waterMaterial;
+            if (waters.Count == 0 || material == null) return;
+            material.SetPass(RenderPass.Shadow);
+            if (material.Effect?.Pipelines.Ready is not { } set || (uint)material.Pass >= (uint)set.Capture.Length
+                || set.Capture[material.Pass] == null)
+                return;
+
+            float half = Size * 0.5f;
+            PixMarker.Begin(list, "Water");
+            Material.SkyCaptureRaster = true;
+            try
+            {
+                bool applied = false;
+                for (int i = 0; i < waters.Count; i++)
+                {
+                    var water = waters[i];
+                    if (water == null || !water.Enabled || water.Transform == null || water.SurfaceMesh is not { } mesh
+                        || mesh.PosBufferIndex == 0 || mesh.IndexBufferIndex == 0)
+                        continue;
+                    var world = water.Transform.WorldMatrix;
+                    if (!Reaches(mesh.BoundingBox, world, _centre, half)) continue;
+                    if (!applied)
+                    {
+                        material.Apply(list, Engine.Device);
+                        list.IASetPrimitiveTopology(Vortice.Direct3D.PrimitiveTopology.TriangleList);
+                        applied = true;
+                    }
+                    var m = world * vp;
+                    list.SetGraphicsRoot32BitConstant(0, mesh.PosBufferIndex, 0);
+                    list.SetGraphicsRoot32BitConstant(0, mesh.IndexBufferIndex, 1);
+                    Row(list, 4, m.M11, m.M12, m.M13, m.M14);
+                    Row(list, 8, m.M21, m.M22, m.M23, m.M24);
+                    Row(list, 12, m.M31, m.M32, m.M33, m.M34);
+                    Row(list, 16, m.M41, m.M42, m.M43, m.M44);
+                    for (int p = 0; p < mesh.MeshParts.Count; p++)
+                    {
+                        var part = mesh.MeshParts[p];
+                        if (!part.Enabled || part.NumIndices <= 0) continue;
+                        list.SetGraphicsRoot32BitConstant(0, (uint)part.BaseIndex, 2);
+                        list.DrawInstanced((uint)part.NumIndices, 1, 0, 0);
+                    }
+                }
+            }
+            finally
+            {
+                Material.SkyCaptureRaster = false;
+            }
+            PixMarker.End(list);
+
+            static void Row(ID3D12GraphicsCommandList list, uint slot, float x, float y, float z, float w)
+            {
+                list.SetGraphicsRoot32BitConstant(0, BitConverter.SingleToUInt32Bits(x), slot);
+                list.SetGraphicsRoot32BitConstant(0, BitConverter.SingleToUInt32Bits(y), slot + 1);
+                list.SetGraphicsRoot32BitConstant(0, BitConverter.SingleToUInt32Bits(z), slot + 2);
+                list.SetGraphicsRoot32BitConstant(0, BitConverter.SingleToUInt32Bits(w), slot + 3);
+            }
+        }
+
+        // Whether a mesh's box, placed by `world`, reaches into the captured square round `centre` (xz)
+        private static bool Reaches(BoundingBox box, Matrix4x4 world, Vector3 centre, float half)
+        {
+            float minX = float.MaxValue, maxX = float.MinValue, minZ = float.MaxValue, maxZ = float.MinValue;
+            for (int c = 0; c < 8; c++)
+            {
+                var corner = Vector3.Transform(new Vector3(
+                    (c & 1) != 0 ? box.Max.X : box.Min.X, (c & 2) != 0 ? box.Max.Y : box.Min.Y, (c & 4) != 0 ? box.Max.Z : box.Min.Z), world);
+                minX = MathF.Min(minX, corner.X); maxX = MathF.Max(maxX, corner.X);
+                minZ = MathF.Min(minZ, corner.Z); maxZ = MathF.Max(maxZ, corner.Z);
+            }
+            return maxX >= centre.X - half && minX <= centre.X + half && maxZ >= centre.Z - half && minZ <= centre.Z + half;
         }
 
         // Absolute world -> clip of the direction toward the sky `dir`, orthographic, over the captured box round

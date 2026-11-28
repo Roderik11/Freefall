@@ -267,6 +267,28 @@ namespace Freefall.Graphics
             return false;
         }
 
+        /// <summary>The enabled hull whose middle is nearest a point across the water, if one reaches within
+        /// <paramref name="distance"/> of it; null otherwise. Any thread.</summary>
+        public static WaterHull? NearestWithin(Vector3 at, float distance)
+        {
+            var all = _all;
+            WaterHull? best = null;
+            float bestSq = float.MaxValue;
+            for (int i = 0; i < all.Length; i++)
+            {
+                var hull = all[i];
+                if (!hull.Enabled) continue;
+                float dx = hull.Centre.X - at.X, dz = hull.Centre.Z - at.Z, r = distance + hull.Radius;
+                float sq = dx * dx + dz * dz;
+                if (sq < r * r && sq < bestSq)
+                {
+                    best = hull;
+                    bestSq = sq;
+                }
+            }
+            return best;
+        }
+
         /// <summary>The hulls the shaders test this frame (StructuredBuffer&lt;WaterHull&gt;), 0 when there are none.</summary>
         public static uint Srv
         {

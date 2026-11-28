@@ -6,6 +6,7 @@
 #include "terrain_grid.hlsli"
 #include "terrain_pages.hlsli"
 #include "river_mouths.hlsli"
+#include "wake_waves.hlsli"
 
 // The terrain's height at a terrain UV, 0..1 of its MaxHeight, from its pages (terrain_pages.hlsli: OceanData.TerrainPages);
 // every ocean read of the seabed goes through this
@@ -59,7 +60,7 @@ struct OceanData
     uint ShoreWarpSRV;          // the surf (C# ShoreWarp): Texture2DArray RGBA32F per warped band: Δu.xz, amplitude, hollow (m, up the beach); 0 = none
     uint ShoreWarpJacobianSRV;  // its ∂u/∂x (RGBA16F: ∂ux/∂x, ∂ux/∂z, ∂uz/∂x, ∂uz/∂z)
     uint WarpSlots;             // band + 1 of warp slice 0 (bits 0-7) and slice 1 (bits 8-15); 0 = none
-    float _warpPad;
+    float Rain;                 // Graphics.Weather.Rain at the camera, 0..1: the rain's rings and roughness on the sea (rain_rings.hlsli). Was padding: an older build writes 0
     float4 WarpDirs;            // the deep heading (world xz) of slice 0 (xy) and slice 1 (zw)
     float2 WarpOmega;           // the angular frequency of slice 0 and slice 1's band at its peak (rad/s): the lip's wavelength
     float LipBarrels;           // OceanRenderer.Barrels: 0 lips where the physics puts them, 1 nearly every breaker (LipAmount)
@@ -88,7 +89,7 @@ struct OceanData
     uint MouthsSRV;             // Graphics.RiverMouths: where rivers meet the sea (river_mouths.hlsli); 0 = none
     uint MouthCount;
     uint MouthGateSRV;          // Graphics.RiverMouths.GateSrv: where any mouth reaches (RiverMouthNear); 0 = search everywhere. Was padding: an older build writes 0
-    uint _mouthPad;
+    uint RainImpactsSRV;        // Graphics.RainImpacts: where the rain field's drops struck the water near the eye, the stamp of now past its cells; 0 = none, the rings at hashed places only. Was padding
 };
 
 // The surf's pages (C# SurfPages, ShoreWarp.BakePage): 256 texels a side in slots of 264 (a border of 4)
@@ -98,80 +99,26 @@ struct OceanData
 
 SamplerState OceanSampler : register(s0);
 
-// How calm the hulls have left the sea at a point, 0..1 (Graphics/WakeWaves.cs, wake_waves_cs.hlsl CSFoam): made behind a
-// moving hull's stern, carried with the water and fading over CALM_LIFE. Like WakeAt, read only by what draws the sea
-// (the ocean's DS and PS, the wakes' ribbons): a ship's buoyancy and the swimmers' readback feel the full sea
+// The ships' waves on the sea (Graphics/WakeWaves.cs, wake_waves_cs.hlsl), read through wake_waves.hlsli as lakes and
+// rivers read them (water.fx). Read only by what draws the sea (the ocean's DS and PS, the wakes' ribbons): a ship's
+// buoyancy and the swimmers' readback feel the full sea, not OceanSurfaceDisplacement plus these
+
+// How calm the hulls have left the sea at a point, 0..1 (CSFoam: behind a moving hull's stern, fading over CALM_LIFE)
 float WakeCalmAt(OceanData ocean, float2 xz)
 {
-    if (ocean.WakeCalmSRV == 0)
-        return 0.0;
-    float2 uv = (xz - ocean.WakeOrigin) / ocean.WakeSpan;
-    if (any(uv <= 0.0) || any(uv >= 1.0))
-        return 0.0;
-    Texture2D<float> calm = ResourceDescriptorHeap[ocean.WakeCalmSRV];
-    return saturate(calm.SampleLevel(OceanSampler, uv, 0));
+    return WakeWavesCalmAt(ocean.WakeCalmSRV, ocean.WakeOrigin, ocean.WakeSpan, OceanSampler, xz);
 }
 
-// What of a band's waves stands in a hull's track: a hull going through the sea breaks up the short waves and leaves a
-// smoother band behind it (the wake's slick), while the swell runs on under it. The shortest band is turned down by
-// CALM_MOST at full calm, the bands down to CALM_LONG less by their length (log scale: the 64 m band about half),
-// longer ones not at all. Until 2026-11-21 the ships' waves only added to the sea, and in a storm the track was the
-// busiest water round the ship (user: "shouldn't the wake calm the water? it seems to do the opposite")
-#define CALM_MOST 0.8
-#define CALM_SHORT 17.0
-#define CALM_LONG 250.0
-float CalmShare(float calm, float tileScale)
-{
-    if (calm <= 0.0)
-        return 1.0;
-    float shortness = saturate((log2(CALM_LONG) + log2(tileScale)) / (log2(CALM_LONG) - log2(CALM_SHORT)));
-    return 1.0 - CALM_MOST * calm * shortness;
-}
-
-// The ships' waves at a point of the sea (Graphics/WakeWaves.cs, wake_waves_cs.hlsl): height (m), its slopes
-// (∂h/∂x, ∂h/∂z) and the white water they made (0..1.5); 0 off the grid or while no ship is near. Not part of
-// OceanSurfaceDisplacement: a ship's buoyancy and the swimmers' readback do not feel them; the ocean's DS and PS and the
-// wakes' ribbons add them
+// Height (m), its slopes (∂h/∂x, ∂h/∂z) and the white water they made (0..1.5); 0 off the grid or while no ship is near
 float4 WakeAt(OceanData ocean, float2 xz)
 {
-    if (ocean.WakeSRV == 0)
-        return 0.0;
-    float2 uv = (xz - ocean.WakeOrigin) / ocean.WakeSpan;
-    if (any(uv <= 0.0) || any(uv >= 1.0))
-        return 0.0;
-    Texture2D<float4> wake = ResourceDescriptorHeap[ocean.WakeSRV];
-    return wake.SampleLevel(OceanSampler, uv, 0);
+    return WakeWavesAt(ocean.WakeSRV, ocean.WakeOrigin, ocean.WakeSpan, OceanSampler, xz);
 }
 
-// The ships' white water at a point (WakeAt's .w) through a cubic B-spline over its cells (four bilinear reads): read
-// bilinearly, each half-metre cell showed as a square as its foam rose past the white water's threshold, new bright
-// cells popping in ahead of the bow (user, 2026-11-21)
+// The ships' white water at a point, smooth over its cells (WakeWavesFoamAt)
 float WakeFoamAt(OceanData ocean, float2 xz)
 {
-    if (ocean.WakeSRV == 0)
-        return 0.0;
-    float2 uv = (xz - ocean.WakeOrigin) / ocean.WakeSpan;
-    if (any(uv <= 0.0) || any(uv >= 1.0))
-        return 0.0;
-    Texture2D<float4> wake = ResourceDescriptorHeap[ocean.WakeSRV];
-    float w, h;
-    wake.GetDimensions(w, h);
-    float2 size = float2(w, h);
-    float2 p = uv * size - 0.5;
-    float2 i = floor(p);
-    float2 f = p - i;
-    float2 f2 = f * f, f3 = f2 * f;
-    float2 w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0;
-    float2 w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
-    float2 w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0;
-    float2 w3 = f3 / 6.0;
-    float2 g0 = w0 + w1, g1 = w2 + w3;
-    float2 h0 = (i - 1.0 + w1 / g0 + 0.5) / size;
-    float2 h1 = (i + 1.0 + w3 / g1 + 0.5) / size;
-    return g0.y * (g0.x * wake.SampleLevel(OceanSampler, float2(h0.x, h0.y), 0).w
-                 + g1.x * wake.SampleLevel(OceanSampler, float2(h1.x, h0.y), 0).w)
-         + g1.y * (g0.x * wake.SampleLevel(OceanSampler, float2(h0.x, h1.y), 0).w
-                 + g1.x * wake.SampleLevel(OceanSampler, float2(h1.x, h1.y), 0).w);
+    return WakeWavesFoamAt(ocean.WakeSRV, ocean.WakeOrigin, ocean.WakeSpan, OceanSampler, xz);
 }
 
 // The sea plane is endless, but the sea is only where it can flow in from the open sea across ground below sea level

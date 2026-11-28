@@ -10,9 +10,13 @@
 // particles go to a list per emitter (MeshList) with arguments per emitter row (MeshArgs); CSMeshShadow, in the shadow pass,
 // lists each live one once per cascade it falls in.
 
+// CSSeaField, before CSSimulate when the weather falls near the sea: the sea's surface with its waves at the points of a
+// grid round the camera, where rain and snow end and the rain's splashes are born (the sea is in no capture, and moves).
 #pragma kernel CSCull
 #pragma kernel CSSimulate
 #pragma kernel CSMeshShadow
+#pragma kernel CSSeaField
+#pragma kernel CSRainImpactsClear
 
 #include "particle_common.hlsli"
 #include "ocean_surf.hlsli"
@@ -51,7 +55,8 @@ cbuffer ParticleFrame : register(b1)
     float3 TerrainOrigin;
     uint BurstPlacesIdx;                    // StructuredBuffer<BurstPlace>: this frame's places (BurstAt), read only for an emitter with Places
     float2 TerrainSize;
-    float2 _framePad1;
+    uint WaterSlice;                        // the captures' top-down slice of the lakes' and rivers' surfaces alone; 0 = none
+    float _framePad1;
 };
 
 SamplerState LinearClampSampler : register(s2);
@@ -80,6 +85,11 @@ cbuffer PushConstants : register(b3)
     uint CascadesIdx;            // 19  StructuredBuffer<ParticleCascade>: the sun's cascades this frame (CSMeshShadow)
     uint CascadeCount;           // 20
     uint ParticleCoreIdx;        // 21  StructuredBuffer<ParticleCore>: the pool as the opaque pass left it (CSMeshShadow)
+    uint SeaFieldIdx;            // 22  RWStructuredBuffer<float>: the sea's height round the camera (CSSeaField); 0 = none
+    float SeaFieldOriginX;       // 23  world x, z of its first point
+    float SeaFieldOriginZ;       // 24
+    uint RainImpactsIdx;         // 25  RWStructuredBuffer<uint>: where the rain strikes the water (RainImpacts); 0 = none
+    uint RainNowMs;              // 26  RainImpacts.NowMs: the clock its stamps are on
 };
 
 // common.fx CascadeData (GPUCuller.CascadeData, 240 bytes): only the planes are read
@@ -479,13 +489,87 @@ bool spawn_surf(ParticleEmitter e, uint seed, inout ParticleCore p)
     return true;
 }
 
+// ────────────── The sea's surface (rain and snow end on it, the rain's splashes are born on it) ──────────────
+
+#define SEA_FIELD_CELLS 128         // points a side of the field round the camera (ParticleSystem.SeaFieldCells)
+#define SEA_FIELD_CELL 0.5          // metres between them (ParticleSystem.SeaFieldCell): 64 m, the weather's boxes and more
+#define SEA_NONE -1e30              // a point where there is no sea
+
+// The sea's surface over a place with its waves, as the ocean draws it (the hulls' calm and the ships' waves left out):
+// the point of its grid that ends up over xz is found by going back by its sideways displacement, three steps, as the
+// underwater probe does (underwater_cs.hlsl SeaHeight). False where the sea does not reach (the sea mask, up a river from
+// its mouth) or no ocean is drawn this frame.
+bool SeaHeightAt(float2 xz, out float height)
+{
+    height = 0.0;
+    if (OceanDataIdx == 0)
+        return false;
+    StructuredBuffer<OceanData> oceans = ResourceDescriptorHeap[OceanDataIdx];
+    OceanData ocean = oceans[0];
+    if (OutsideSea(ocean, xz))
+        return false;
+    // The mips the ocean's own surface takes there, by the distance from the eye
+    float camDist = distance(CameraPosition.xz, xz);
+    float2 p = xz;
+    float3 d = 0.0;
+    [unroll]
+    for (int k = 0; k < 3; k++)
+    {
+        OceanShore shore;
+        SurfWave surf;
+        d = OceanSurfaceDisplacement(ocean, p, camDist, shore, surf);
+        p = xz - d.xz;
+    }
+    height = ocean.OceanPlaneY + d.y;
+    return true;
+}
+
+// The sea's height over a place from the field CSSeaField made this frame: bilinear between its points, the nearest
+// point's where one of the four has no sea (a beach's edge). 0 = the place is off the field (or there is none), 1 = no
+// sea there, 2 = the sea, at `height`
+uint SeaFieldAt(float2 xz, out float height)
+{
+    height = 0.0;
+    if (SeaFieldIdx == 0)
+        return 0u;
+    float2 t = (xz - float2(SeaFieldOriginX, SeaFieldOriginZ)) / SEA_FIELD_CELL;
+    if (any(t < 0.0) || any(t >= SEA_FIELD_CELLS - 1.0))
+        return 0u;
+    uint2 i = (uint2)t;
+    float2 f = t - (float2)i;
+    RWStructuredBuffer<float> field = ResourceDescriptorHeap[SeaFieldIdx];
+    uint at = i.y * SEA_FIELD_CELLS + i.x;
+    float h00 = field[at], h10 = field[at + 1u];
+    float h01 = field[at + SEA_FIELD_CELLS], h11 = field[at + SEA_FIELD_CELLS + 1u];
+    if (min(min(h00, h10), min(h01, h11)) <= SEA_NONE * 0.5)
+    {
+        float nearest = f.y < 0.5 ? (f.x < 0.5 ? h00 : h10) : (f.x < 0.5 ? h01 : h11);
+        if (nearest <= SEA_NONE * 0.5)
+            return 1u;
+        height = nearest;
+        return 2u;
+    }
+    height = lerp(lerp(h00, h10, f.x), lerp(h01, h11, f.x), f.y);
+    return 2u;
+}
+
+// Whether a place lies under the sea's surface, by more than `bias`: only on the field (the weather's boxes go with the
+// camera, well inside it); off it, never
+bool UnderSea(float3 p, float bias)
+{
+    float h;
+    return SeaFieldAt(p.xz, h) == 2u && p.y < h - bias;
+}
+
 // The surface the sky sees at a place (world xz): the highest mesh in the sky captures' top-down slice (a roof, a street,
-// a crown), the terrain, the sea's surface, whichever is highest. Over a mesh's edge (its four texels more than 0.3 m apart)
-// the nearest texel, else the four blended: a roof's slope keeps its splashes on it, an eave does not hang them in the air.
-// False when nothing is known there (no capture, no terrain, no sea).
-bool SurfaceUnderSky(float2 xz, out float height)
+// a crown, a lake's or a river's surface), the terrain, the sea's surface with its waves, whichever is highest. Over a
+// mesh's edge (its four texels more than 0.3 m apart) the nearest texel, else the four blended: a roof's slope keeps its
+// splashes on it, an eave does not hang them in the air. False when nothing is known there (no capture, no terrain, no sea).
+// onSea: the sea is the highest there (the surface is its water)
+bool SurfaceUnderSky(float2 xz, out float height, out bool onSea)
 {
     height = -1e9;
+    onSea = false;
     bool found = false;
     if (TerrainPagesIdx != 0)
     {
@@ -496,10 +580,16 @@ bool SurfaceUnderSky(float2 xz, out float height)
             found = true;
         }
     }
-    if (OceanDataIdx != 0)
+    // The sea where it reaches, with its waves: the field round the camera, or off it the waves themselves (a splash is
+    // born once, so that costs little). Until 2026-11-28 the sea's plane at rest everywhere, the sea mask unasked: the
+    // splashes stood in the air over the troughs and hid inside the crests
+    float sea;
+    uint seaHere = SeaFieldAt(xz, sea);
+    if (seaHere == 0u)
+        seaHere = SeaHeightAt(xz, sea) ? 2u : 1u;
+    if (seaHere == 2u)
     {
-        StructuredBuffer<OceanData> oceans = ResourceDescriptorHeap[OceanDataIdx];
-        height = max(height, oceans[0].OceanPlaneY);
+        height = max(height, sea);
         found = true;
     }
     if (ShelterDepthIdx != 0)
@@ -535,18 +625,77 @@ bool SurfaceUnderSky(float2 xz, out float height)
             }
         }
     }
+    onSea = seaHere == 2u && height <= sea + 1e-3;
     return found;
+}
+
+// ────────────── Where the rain strikes the water (Graphics/RainImpacts.cs): water.fx's rain rings are born there ──────────────
+
+#define RAIN_CELL 0.3                   // water.fx RAIN_CELL, RainImpacts.Cell: metres
+#define RAIN_IMPACT_SIZE 160            // RainImpacts.Size: cells a side of a layer (48 m)
+#define RAIN_STAMP_WRAP 1048575u        // RainImpacts.StampWrap: stamps are (ms % this) + 1, 0 = never struck
+#define RAIN_RING_MS 900u               // a ring's life (water.fx): a cell takes no new drop until its ring has run
+#define RAIN_IMPACT_REACH 23.0          // metres from the camera a strike is kept: inside the buffer's 24 (it wraps past)
+
+// The rain struck the water at a place: in one of the three layers (by `pick`), the cell's stamp and where in it. A drop
+// leaves a cell whose ring is still running alone (else rings restarted under each other in heavy rain); a splash
+// (`always`) takes it, so its crown stands in the middle of its ring
+void RainImpact(float2 xz, uint pick, bool always)
+{
+    if (RainImpactsIdx == 0 || any(abs(xz - CameraPosition.xz) > RAIN_IMPACT_REACH))
+        return;
+    uint layer = pick % 3u;
+    float2 q = xz / RAIN_CELL + float2(layer * 0.37, layer * 0.71);
+    int2 cell = (int2)floor(q);
+    uint2 inCell = min((uint2)((q - (float2)cell) * 64.0), 63u);
+    int2 wrapped = ((cell % RAIN_IMPACT_SIZE) + RAIN_IMPACT_SIZE) % RAIN_IMPACT_SIZE;
+    uint at = layer * RAIN_IMPACT_SIZE * RAIN_IMPACT_SIZE + (uint)wrapped.y * RAIN_IMPACT_SIZE + (uint)wrapped.x;
+    RWStructuredBuffer<uint> impacts = ResourceDescriptorHeap[RainImpactsIdx];
+    uint now = RainNowMs % RAIN_STAMP_WRAP + 1u;
+    if (!always)
+    {
+        uint stamp = impacts[at] & 0xFFFFFu;
+        if (stamp != 0u && (now + RAIN_STAMP_WRAP - stamp) % RAIN_STAMP_WRAP < RAIN_RING_MS)
+            return;
+    }
+    impacts[at] = now | (inCell.x << 20) | (inCell.y << 26);
+}
+
+// Whether a surface at `height` over a place is a lake's or a river's: the captures' water slice holds their surfaces alone
+// (SkyCapture.DrawWaters, drawn with the shelter slice: the same view), and a surface within `within` metres of it is the
+// water
+bool LakeOrRiverAt(float2 xz, float height, float within = 0.15)
+{
+    if (WaterSlice == 0 || ShelterDepthIdx == 0)
+        return false;
+    float4 clip = mul(float4(xz.x, height, xz.y, 1.0), ShelterViewProjection);
+    float2 uv = float2(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
+    if (any(uv < 0.0) || any(uv >= 1.0))
+        return false;
+    Texture2DArray<float> depths = ResourceDescriptorHeap[ShelterDepthIdx];
+    uint w, h, n;
+    depths.GetDimensions(w, h, n);
+    float water = depths.Load(int4(int2(uv * float2(w, h)), WaterSlice, 0));
+    // A cleared texel (depth 1): no water there. Looking down, the depth grows by -VP._23 a metre
+    return water < 1.0 && abs((water - clip.z) / ShelterViewProjection._23) < within;
 }
 
 // Shape Ground: born on the surface the sky sees at a random place within ShapeExtents.xz of the emitter (rain's
 // splashes: they land where the drops do, on the open surfaces, nothing under a roof). Moves off along EmitDirection at
-// SpeedRange (0 for a splash that stays where it struck). False = nothing known there: the slot stays dead.
-bool spawn_ground(ParticleEmitter e, uint seed, inout ParticleCore p)
+// SpeedRange (0 for a splash that stays where it struck). False = nothing known there: the slot stays dead. A Water one
+// (the rain's splashes) born on the sea, a lake or a river is a strike there: water.fx's ring is born round its crown
+// (onWater; RainImpact)
+bool spawn_ground(ParticleEmitter e, uint seed, inout ParticleCore p, out bool onWater)
 {
+    onWater = false;
     float2 xz = e.Position.xz + (float2(rand01(seed), rand01(seed + 1u)) * 2.0 - 1.0) * e.ShapeExtents.xz;
     float height;
-    if (!SurfaceUnderSky(xz, height))
+    bool onSea;
+    if (!SurfaceUnderSky(xz, height, onSea))
         return false;
+    onWater = (e.Flags & PARTICLE_FLAG_WATER) != 0 && (onSea || LakeOrRiverAt(xz, height));
+    if (onWater)
+        RainImpact(xz, seed, true);
     p.Position = float3(xz.x, height, xz.y);
     float speed = rand_range(e.SpeedRange.x, e.SpeedRange.y, seed + 4u);
     p.Velocity = speed > 0.0 ? rand_cone(local_to_world(e, e.EmitDirection), e.SpreadCos, seed + 5u) * speed : 0.0;
@@ -564,7 +713,8 @@ void spawn(ParticleEmitter e, uint seed, uint ringPos, bool atPlace, BurstPlace 
         p.Position = e.Position;
         p.Velocity = 0.0;
         p.Lifetime = max(0.01, e.Lifetime * rand_range(1.0 - e.LifetimeRandomness, 1.0 + e.LifetimeRandomness, seed + 3u));
-        bool born = e.Shape == SHAPE_SURF ? spawn_surf(e, seed + 300u, p) : spawn_ground(e, seed + 300u, p);
+        bool onWater = false;
+        bool born = e.Shape == SHAPE_SURF ? spawn_surf(e, seed + 300u, p) : spawn_ground(e, seed + 300u, p, onWater);
         if (!born)
             p.Lifetime = 0.0;                                       // nothing breaking or nothing known here: the slot stays dead
         v.SizeScale = rand_range(1.0 - e.SizeRandomness, 1.0 + e.SizeRandomness, seed + 5u);
@@ -640,6 +790,7 @@ void spawn(ParticleEmitter e, uint seed, uint ringPos, bool atPlace, BurstPlace 
 // ────────────── Shelter (StopUnderCover) ──────────────
 
 #define COVER_BIAS 0.1      // m under a surface before it covers: a drop dies once it has passed into the roof it fell on
+#define SEA_BIAS 0.05       // m under the sea's surface before a drop dies there (a waterline view sees no streak go on under)
 
 // Whether something covers a place from the sky (weather_cover.hlsli): the terrain's surface over it (a cave, the hill
 // under the ground a drop falls on) or a mesh over it in the sky captures' top-down slice (a roof, a crown, an overhang).
@@ -692,9 +843,22 @@ bool integrate(ParticleEmitter e, inout ParticleCore p, out bool bounced)
         newPos.xz = e.Position.xz + rel - size * round(rel / size);
     }
 
-    // Rain and snow stop where the sky is covered: on the roof, in the crown, on the ground off screen
-    if ((e.Flags & PARTICLE_FLAG_COVER) != 0 && UnderCover(newPos))
-        return false;
+    // Rain and snow stop where the sky is covered: on the roof, in the crown, on the ground off screen, on a lake or a
+    // river (their surfaces are in the top-down capture), and on the sea's waves (the field round the camera). Until
+    // 2026-11-28 they fell on through the water to its bed, seen from a swimmer's eye at the waterline
+    if ((e.Flags & PARTICLE_FLAG_COVER) != 0)
+    {
+        bool sea = UnderSea(newPos, SEA_BIAS);
+        if (sea || UnderCover(newPos))
+        {
+            // A raindrop that met the water strikes it there: water.fx's ring is born where it fell (RainImpacts). On a
+            // lake or a river the cover it went under is the water's surface, within the step it fell this frame
+            if (RainImpactsIdx != 0 && (e.Flags & PARTICLE_FLAG_WATER) != 0
+                && (sea || LakeOrRiverAt(newPos.xz, newPos.y + COVER_BIAS, 0.15 + abs(p.Velocity.y) * DeltaTime)))
+                RainImpact(newPos.xz, pcg_hash(asuint(newPos.x) ^ (asuint(newPos.z) * 0x9E3779B9u)), false);
+            return false;
+        }
+    }
 
     bool hit = false;
     float3 hitNormal = float3(0, 1, 0);
@@ -854,7 +1018,7 @@ void CSSimulate(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
             // None born under a roof (the box over a camera in a hall), none over a ceiling (what floats in the water, born
             // in a box round the camera that reaches out of the water)
-            if ((e.Flags & PARTICLE_FLAG_COVER) != 0 && UnderCover(p.Position))
+            if ((e.Flags & PARTICLE_FLAG_COVER) != 0 && (UnderCover(p.Position) || UnderSea(p.Position, SEA_BIAS)))
                 p.Lifetime = 0.0;
             if (e.CollisionMode == COLL_CEILING && p.Position.y >= e.PlaneHeight)
                 p.Lifetime = 0.0;
@@ -957,4 +1121,33 @@ void CSMeshShadow(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         InterlockedAdd(MeshArgs[emitterIdx * PARTICLE_MESH_ARGS + 5], 1, index);
         MeshList[e.MeshList * PARTICLE_MESH_CASCADES + index] = (c << 29) | slot;
     }
+}
+
+// ────────────── CSRainImpactsClear ──────────────
+// Empties the strikes (RainImpacts: made, or the rain was away for a while). Dispatch: (Layers × Size²) / 64.
+
+[numthreads(64, 1, 1)]
+void CSRainImpactsClear(uint3 id : SV_DispatchThreadID)
+{
+    if (RainImpactsIdx == 0 || id.x >= 3u * RAIN_IMPACT_SIZE * RAIN_IMPACT_SIZE)
+        return;
+    RWStructuredBuffer<uint> impacts = ResourceDescriptorHeap[RainImpactsIdx];
+    impacts[id.x] = 0u;
+}
+
+// ────────────── CSSeaField ──────────────
+// The sea's surface at the points of a SEA_FIELD_CELLS² grid SEA_FIELD_CELL apart from SeaFieldOrigin (round the camera,
+// snapped to the grid), SEA_NONE where there is no sea: what the weather's particles read in CSSimulate (SeaFieldAt).
+// Three steps of the ocean's displacement per point, once, where each of the 75 000 drops of a downpour would have
+// taken them every frame. Dispatch: (SEA_FIELD_CELLS / 8)², then a UAV barrier.
+
+[numthreads(8, 8, 1)]
+void CSSeaField(uint3 id : SV_DispatchThreadID)
+{
+    if (SeaFieldIdx == 0 || any(id.xy >= SEA_FIELD_CELLS))
+        return;
+    float2 xz = float2(SeaFieldOriginX, SeaFieldOriginZ) + float2(id.xy) * SEA_FIELD_CELL;
+    float height;
+    RWStructuredBuffer<float> field = ResourceDescriptorHeap[SeaFieldIdx];
+    field[id.y * SEA_FIELD_CELLS + id.x] = SeaHeightAt(xz, height) ? height : SEA_NONE;
 }

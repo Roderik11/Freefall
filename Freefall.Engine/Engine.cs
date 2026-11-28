@@ -1087,6 +1087,42 @@ namespace Freefall
          public bool PrecipitationLayers { get; set; } = true;
 
          /// <summary>
+         /// The rain as a field (Graphics.RainField): a lattice of drops fixed in the world that the camera moves through,
+         /// in boxes round it, with the splashes and the rings on the water where those drops strike. Off: the rain
+         /// emitters an EnvironmentController drives and the far layers' rain, as before 2026-11-28.
+         /// </summary>
+         [System.ComponentModel.Description("Rain as a field of drops fixed in the world round the camera, with splashes and rings where they strike. Off: the scene's rain emitters and the far layers")]
+         public bool RainField { get; set; } = true;
+
+         /// <summary>The rain field's boxes round the camera, each three times the one inside it (1-4).</summary>
+         [System.ComponentModel.Description("Rain field: boxes of drops round the camera, each three times the size of the one inside it and holding as many drops (1-4)")]
+         public int RainFieldCascades { get; set; } = 3;
+
+         /// <summary>Drops in each of the rain field's boxes in the heaviest rain.</summary>
+         [System.ComponentModel.Description("Rain field: drops in each box in the heaviest rain")]
+         public int RainFieldDrops { get; set; } = 49152;
+
+         /// <summary>Half the width of the rain field's first box, metres.</summary>
+         [System.ComponentModel.Description("Rain field: half the width of the box nearest the camera, in metres")]
+         public float RainFieldExtent { get; set; } = 10f;
+
+         /// <summary>The height of the rain field's first box, metres.</summary>
+         [System.ComponentModel.Description("Rain field: the height of the box nearest the camera, in metres")]
+         public float RainFieldHeight { get; set; } = 16f;
+
+         /// <summary>Every this-many-th drop of the rain field throws up a splash where it strikes (0 = no splashes).</summary>
+         [System.ComponentModel.Description("Rain field: every this-many-th drop throws up a splash where it strikes (0 = none)")]
+         public int RainSplashEvery { get; set; } = 3;
+
+         /// <summary>How high a rain splash's jet throws its bead, metres (each splash 65-120 % of it).</summary>
+         [System.ComponentModel.Description("Rain field: how high a splash's jet throws its bead, in metres")]
+         public float RainSplashSize { get; set; } = 0.07f;
+
+         /// <summary>Seconds a rain splash on water lasts (on hard ground half).</summary>
+         [System.ComponentModel.Description("Rain field: seconds a splash on water lasts (half as long on hard ground)")]
+         public float RainSplashLife { get; set; } = 0.34f;
+
+         /// <summary>
          /// The camera in the water (Graphics.Underwater, underwater_cs.hlsl): what it sees fades into the water's own
          /// light with the distance, things down there take less light the deeper they lie, and a waterline runs across the
          /// picture where the eye is half in. Off, the water is only seen from above.

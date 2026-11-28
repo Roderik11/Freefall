@@ -214,7 +214,9 @@ namespace Freefall.Components
         private static int MeasuredBucket(float x, float z) => Bucket((int)MathF.Floor(x * 0.5f), (int)MathF.Floor(z * 0.5f));
 
         // The sea's surface at a place measured lately (within 2 m of it, at most 20 ticks ago): the nearest of the places
-        // read back in its 2 m cell and the eight round it
+        // read back in its 2 m cell and the eight round it, carried to the place along its slope. Until 2026-11-28 its
+        // height as it was, up to 2 m off: on a wave's flank (a slope of 0.3) a shot asked for every 3 m along its way met
+        // the water half a metre off where it is drawn
         private static bool SeaWaveAt(Vector2 xz, out float height, out Vector2 slope)
         {
             height = 0f;
@@ -233,8 +235,8 @@ namespace Freefall.Components
                             if (d < bestD) { bestD = d; best = i; }
                         }
                 if (best < 0) return false;
-                height = _measured[best].Z;
                 slope = _measuredSlope[best];
+                height = _measured[best].Z + Vector2.Dot(slope, xz - new Vector2(_measured[best].X, _measured[best].Y));
                 return true;
             }
         }

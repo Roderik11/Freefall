@@ -22,6 +22,7 @@ cbuffer PushConstants : register(b3)
     uint FrameIdx;              // StructuredBuffer<PrecipFrame>: [0]
     uint LitFroxelsIdx;         // Texture3D<float4>: the fog volume's lit froxels (VolumetricFog.LitFroxels); 0 = none
     uint LitLampsIdx;           // Texture3D<float4>: its froxel lamps (VolumetricFog.LitLamps); 0 = none
+    uint DepthIdx;              // Texture2D<float>: the hardware depth (reverse Z), the water's surfaces in it; 0 = none
 };
 
 #include "common.fx"
@@ -206,6 +207,15 @@ void CSLayers(uint3 id : SV_DispatchThreadID)
     float2 uv = (float2(id.xy) + 0.5) / ViewportSize;
     float3 dir = normalize(posFromDepth(uv, 1.0, CameraInverse).xyz);   // reverse Z: depth 1 = the near plane
     float viewZPerMetre = max(mul(float4(dir, 0.0), View).z, 1e-3);
+    // The water's surfaces (lakes, rivers, the sea) are in the hardware depth, not in the opaque view depth: the layers
+    // end at them as at the ground. Until 2026-11-28 they went on under the water, rain drawn over the sea past its surface
+    if (DepthIdx != 0)
+    {
+        Texture2D<float> hardware = ResourceDescriptorHeap[DepthIdx];
+        float device = hardware.Load(int3(id.xy, 0));
+        if (device > 0.0)
+            sceneZ = min(sceneZ, mul(float4(posFromDepth(uv, device, CameraInverse).xyz, 0.0), View).z);
+    }
     float az = atan2(dir.x, dir.z), el = asin(clamp(dir.y, -1.0, 1.0));
     // Toward the zenith (and the nadir) the fields' cells pinch into thinner and thinner wedges round the pole and the
     // lean folds them past ~72°: arcs and noise looking up (user, 2026-10-23). They fade out between 50° and 65°; the

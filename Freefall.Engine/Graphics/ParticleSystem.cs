@@ -177,6 +177,14 @@ namespace Freefall.Graphics
         private int _uploadedMeshChunkStart, _uploadedMeshChunkEnd, _uploadedMeshDraws;
         private bool _anyDepthCollision;
         private bool _anyVolumetric;     // some Lit emitter is Volumetric: the near fog volume takes its particles
+        private bool _anyWeather;        // some sprite emitter stops under cover or is born on the ground: the sea field is made
+        private bool _anyRain;           // some Water weather emitter is emitting (drops, splashes): they strike the water (RainImpacts)
+
+        /// <summary>Points a side of the sea's field round the camera (particle_compute.hlsl SEA_FIELD_CELLS).</summary>
+        private const int SeaFieldCells = 128;
+
+        /// <summary>Metres between its points (SEA_FIELD_CELL): 64 m across, the weather's boxes (±12, ±20 m) inside it.</summary>
+        private const float SeaFieldCell = 0.5f;
 
         // Chunk allocator: free runs sorted by start
         private readonly List<(int Start, int Count)> _free = [];
@@ -200,6 +208,7 @@ namespace Freefall.Graphics
         private GraphicsBuffer? _meshArgs;     // MeshArgsPerRow uints per emitter row (mesh emitters' draws)
         private GraphicsBuffer? _meshList;     // the camera's mesh lists: pool slots, every mesh emitter's run
         private GraphicsBuffer? _meshShadow;   // the cascades' (cascade << 29 | slot), MeshCascades per slot of a run
+        private GraphicsBuffer? _seaField;     // the sea's height round the camera, SeaFieldCells² floats (CSSeaField)
         private int _meshListSlots;
         private bool _meshReady;               // the mesh phase ran in this view: its cascade lists may be drawn
         private int _meshSimulatedTick = -1;
@@ -214,7 +223,7 @@ namespace Freefall.Graphics
             public Matrix4x4 ShelterViewProjection;     // SkyCapture.Shelter: world → the top-down capture
             public uint ShelterDepth, ShelterSlice, TerrainPages; public float TerrainMaxHeight;
             public Vector3 TerrainOrigin; public uint BurstPlaces;    // StructuredBuffer<BurstPlace>: this frame's places (BurstAt)
-            public Vector2 TerrainSize; public Vector2 _pad1;
+            public Vector2 TerrainSize; public uint WaterSlice; public float _pad1;   // SkyCapture.Water: the lakes' and rivers' slice
         }
 
         // Pool contents still to be copied into the grown buffers
@@ -223,7 +232,7 @@ namespace Freefall.Graphics
         private int _copySlots;
 
         private ComputeShader? _compute;
-        private int _kCull, _kSimulate, _kMeshShadow;
+        private int _kCull, _kSimulate, _kMeshShadow, _kSeaField, _kRainClear;
         private Effect? _drawEffect;
         private Material? _drawMaterial;
         private ID3D12DescriptorHeap[]? _heaps;
@@ -443,6 +452,8 @@ namespace Freefall.Graphics
             _gatherSerial++;
             _anyDepthCollision = false;
             _anyVolumetric = false;
+            _anyWeather = false;
+            _anyRain = false;
             Array.Clear(_modeCount);
 
             float dt = (float)Time.Delta;
@@ -630,6 +641,9 @@ namespace Freefall.Graphics
             bool depthCollision = collision == ParticleCollisionMode.Depth;
             _anyDepthCollision |= depthCollision;
             _anyVolumetric |= e.Volumetric && e.Lit && !mesh;
+            _anyWeather |= !mesh && (e.StopUnderCover || e.Shape == EmissionShape.Ground);
+            _anyRain |= !mesh && e.Enabled && e.Water && e.Lit && e.EmitRateScale > 0f && e.EmitRate > 0f
+                && (e.StopUnderCover || e.Shape == EmissionShape.Ground);
 
             // A moving emitter. Its velocity, smoothed over about a tenth of a second (a hand's jitter
             // is not a wind), and how far its live particles are carried along this frame: from where
@@ -926,6 +940,8 @@ namespace Freefall.Graphics
                 _kCull = _compute.FindKernel("CSCull");
                 _kSimulate = _compute.FindKernel("CSSimulate");
                 _kMeshShadow = _compute.FindKernel("CSMeshShadow");
+                _kSeaField = _compute.FindKernel("CSSeaField");
+                _kRainClear = _compute.FindKernel("CSRainImpactsClear");
 
                 _drawEffect = new Effect("particle_draw");
                 _drawMaterial = new Material(_drawEffect);
@@ -1104,6 +1120,7 @@ namespace Freefall.Graphics
                         TerrainMaxHeight = terrain.MaxHeight,
                         TerrainOrigin = terrain.Origin,
                         TerrainSize = terrain.Size,
+                        WaterSlice = SkyCapture.Water,
                         BurstPlaces = _places!.SrvIndex,
                     };
                 }
@@ -1139,12 +1156,55 @@ namespace Freefall.Graphics
             cs.SetPushConstant("MeshListUAV", mesh ? _meshList!.UavIndex : 0u);
             cs.SetPushConstant("ChunkOffset", mesh ? (uint)_uploadedMeshChunkStart : 0u);
 
+            // The sea's surface with its waves round the camera (CSSeaField), where rain and snow end and the splashes are
+            // born: the sea is in no capture, and its waves move. Made by the view that simulates while a weather emitter
+            // is awake over a drawn sea; the grid snapped to its cells, so a point stays where it is as the camera moves
+            uint seaField = 0;
+            float seaX = 0f, seaZ = 0f;
+            var ocean = Freefall.Components.OceanRenderer.DrawnThisTick;
+            if (!mesh && simulate && _anyWeather && ocean != null && ocean.SurfDataSrv != 0 && camera != null)
+            {
+                _seaField ??= GraphicsBuffer.CreateStructured<float>(SeaFieldCells * SeaFieldCells, uav: true);
+                float half = 0.5f * (SeaFieldCells - 1) * SeaFieldCell;
+                var eye = camera.Position;
+                seaX = MathF.Round((eye.X - half) / SeaFieldCell) * SeaFieldCell;
+                seaZ = MathF.Round((eye.Z - half) / SeaFieldCell) * SeaFieldCell;
+                seaField = _seaField.UavIndex;
+            }
+            // Where the rain strikes the water (RainImpacts): water.fx's rings are born there. Written by the view that
+            // simulates while a Water weather emitter emits; emptied first when it was made or long idle
+            uint impacts = 0;
+            if (!mesh && simulate && _anyRain)
+            {
+                impacts = RainImpacts.Begin(cmd, out bool clear);
+                cs.SetPushConstant("RainImpacts", impacts);
+                if (clear)
+                {
+                    cs.Dispatch(_kRainClear, cmd, (uint)(RainImpacts.Layers * RainImpacts.Size * RainImpacts.Size + 63) / 64);
+                    cmd.ResourceBarrier(new ResourceBarrier(new ResourceUnorderedAccessViewBarrier(null)));
+                }
+            }
+            cs.SetPushConstant("RainImpacts", impacts);
+            cs.SetPushConstant("RainNowMs", RainImpacts.NowMs);
+            cs.SetPushConstant("SeaField", seaField);
+            cs.SetPushConstant("SeaFieldOriginX", BitConverter.SingleToUInt32Bits(seaX));
+            cs.SetPushConstant("SeaFieldOriginZ", BitConverter.SingleToUInt32Bits(seaZ));
+            if (seaField != 0)
+            {
+                PixMarker.Begin(cmd, "Sea field");
+                _seaField!.Transition(cmd, ResourceStates.UnorderedAccess);
+                cs.Dispatch(_kSeaField, cmd, SeaFieldCells / 8, SeaFieldCells / 8);
+                _seaField.UAVBarrier(cmd);
+                PixMarker.End(cmd);
+            }
+
             cs.Dispatch(_kCull, cmd, ((uint)_uploadedRows + 63) / 64);
             _visibility.UAVBarrier(cmd);
             if (mesh) _meshArgs!.UAVBarrier(cmd);
             else _drawArgs!.UAVBarrier(cmd);
 
             cs.Dispatch(_kSimulate, cmd, mesh ? (uint)(_uploadedMeshChunkEnd - _uploadedMeshChunkStart) : (uint)_uploadedHighWater);
+            if (impacts != 0) RainImpacts.End(cmd);   // read by the water's draws, later this frame
 
             if (depth)
             {
