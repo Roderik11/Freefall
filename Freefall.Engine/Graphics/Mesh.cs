@@ -370,12 +370,46 @@ namespace Freefall.Graphics
         }
 
         /// <summary>
-        /// An impostor of the far forest stands in for this mesh's cards (its crossmesh LOD) as its last LOD: the cards
-        /// draw nothing wherever the mesh is drawn (gbuffer_crossmesh.fx, MeshRegistry.MeshFlags.ImpostorStandsIn). Set and
-        /// cleared by <see cref="Impostors.Hold"/> and <see cref="Impostors.Release"/>, which count who asks.
+        /// Above 0: an impostor of the far forest stands in for this mesh from where its picture is as sharp on the
+        /// screen as the mesh would be, and a draw that has a tree of the far forest (DrawBucket.ImpostorCutBit) draws
+        /// nothing from there on, whatever LODs the chain has left: the distance is this × the instance's scale ×
+        /// LODScale × √FoVFactor, as the LOD chain's distances are (MeshRegistry.MeshPartLod.HandK is its square), and
+        /// the far forest shows the impostor from the same distance (<see cref="Impostor.HandTerm"/>). The largest of
+        /// what the impostors that hold it ask for; set by <see cref="Impostors.Hold"/>, <see cref="Impostors.Release"/>
+        /// and <see cref="Impostors.TermsChanged"/>.
         /// </summary>
-        public bool ImpostorStandsIn { get; set; }
-        internal int ImpostorHolds;
+        public float ImpostorTerm { get; private set; }
+
+        /// <summary>An impostor of the far forest stands in for it far off (<see cref="ImpostorTerm"/>).</summary>
+        public bool ImpostorStandsIn => ImpostorTerm > 0f;
+
+        // The impostors the far forest draws with that were captured from this mesh, and the largest scale it sits at
+        // in what each was captured from (a prefab's child): an impostor's term is in its prefab's units
+        private List<(Impostor Impostor, float Scale)>? _impostorHolders;
+
+        /// <summary>An impostor captured from this mesh is drawn by the far forest from now on (or no longer): the
+        /// distance its draws stop at is worked out again. True when it went from none to one, or back.</summary>
+        internal bool HoldImpostor(Impostor impostor, float scale, bool hold)
+        {
+            _impostorHolders ??= new();
+            int before = _impostorHolders.Count;
+            _impostorHolders.RemoveAll(h => ReferenceEquals(h.Impostor, impostor));
+            if (hold) _impostorHolders.Add((impostor, MathF.Max(scale, 1e-4f)));
+            RefreshImpostorTerm();
+            return (before == 0) != (_impostorHolders.Count == 0);
+        }
+
+        /// <summary>The impostors' distances changed (the view's size, LODScale, the sharpness asked for).</summary>
+        internal void RefreshImpostorTerm()
+        {
+            float term = 0f;
+            if (_impostorHolders != null)
+                foreach (var (impostor, scale) in _impostorHolders)
+                    term = MathF.Max(term, impostor.HandTerm / scale);
+            if (term == ImpostorTerm) return;
+            ImpostorTerm = term;
+            if (_meshPartIds != null) RegisterMeshParts();
+        }
 
         public Vector4 LocalBoundingSphere
         {

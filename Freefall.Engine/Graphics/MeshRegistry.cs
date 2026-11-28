@@ -42,17 +42,8 @@ namespace Freefall.Graphics
             // A skinned part's bone that carries most of its vertices, + 1 (0: none): the culler moves the part's sphere
             // with it, so that a pose far from the bind pose (a body lying where it fell) is culled where it is drawn
             public uint CullBone;
-            // MeshFlags: how the part is to be drawn (common.fx MESH_IMPOSTOR_STANDS_IN)
+            // MESH_* bits: how the part is to be drawn (none in use)
             public uint Flags;
-        }
-
-        /// <summary>Bits of <see cref="MeshPartEntry.Flags"/>; common.fx has the same.</summary>
-        [Flags]
-        public enum MeshFlags : uint
-        {
-            None = 0,
-            /// <summary>An impostor stands in for the mesh's cards (<see cref="Mesh.ImpostorStandsIn"/>): they draw nothing.</summary>
-            ImpostorStandsIn = 4,
         }
 
         /// <summary>
@@ -72,7 +63,7 @@ namespace Freefall.Graphics
             public float NearK;      // the part is not drawn closer than this (0 = no limit)
             public float FarK;       // beyond this NextPartId takes over (0 = no limit)
             public uint NextPartId;  // MeshPartId of the next LOD's part + 1 (0 = none: not drawn beyond FarK)
-            public uint Reserved;
+            public float HandK;      // a draw with DrawBucket.ImpostorCutBit is not drawn from this k on (Mesh.ImpostorTerm; 0 = none)
         }
 
         public const int MaxMeshParts = 65536;
@@ -146,6 +137,7 @@ namespace Freefall.Graphics
         private static MeshPartLod BuildLodEntry(Mesh mesh, int partIndex)
         {
             mesh.GetPartLod(partIndex, out var center, out float cullK, out float nearK, out float farK, out int nextPartIndex);
+            float handTerm = mesh.ImpostorTerm;
 
             uint next = 0;
             if (nextPartIndex >= 0 && _idMap.TryGetValue((mesh.GetInstanceId(), nextPartIndex), out int nextId))
@@ -160,6 +152,7 @@ namespace Freefall.Graphics
                 NearK = nearK,
                 FarK = farK,
                 NextPartId = next,
+                HandK = handTerm > 0f ? handTerm * handTerm : 0f,
             };
         }
 
@@ -194,7 +187,7 @@ namespace Freefall.Graphics
                     IndexBufferAddressHi = (uint)(mesh.IndexBufferView.BufferLocation >> 32),
                     IndexBufferBytes = mesh.IndexBufferView.SizeInBytes,
                     CullBone = mesh.CullBoneOf(partIndex),
-                    Flags = (uint)(mesh.ImpostorStandsIn ? MeshFlags.ImpostorStandsIn : MeshFlags.None),
+                    Flags = 0,
                 };
                 var lodEntry = BuildLodEntry(mesh, partIndex);
 

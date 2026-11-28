@@ -481,11 +481,6 @@ struct MeshPartEntry
     uint Flags;                 // MESH_* bits (MeshRegistry.MeshFlags)
 };
 
-// An impostor of the far forest stands in for this mesh's cards as its last LOD (Mesh.ImpostorStandsIn): the far
-// forest shows it from just before that LOD would start, wherever the camera is, so the cards draw nothing
-// (gbuffer_crossmesh.fx). Before, a tree went mesh, cards, impostor, and seen from above stayed cards.
-#define MESH_IMPOSTOR_STANDS_IN 4u
-
 // InstanceDescriptor.MeshPartIdx: the part's index in its mesh is the low bits (only the low 8 are read, for picking);
 // this bit marks an instance of the far tier's near side (CommandBuffer.AddPersistent farTier), which gives way to the
 // far forest's form of it past its profile's distance (bits 8-13, FarTierProfileOfDraw)

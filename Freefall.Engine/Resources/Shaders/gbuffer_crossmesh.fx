@@ -157,13 +157,6 @@ VSOutput VS(uint primitiveVertexID : SV_VertexID, uint instanceID : SV_InstanceI
     output.MeshPartIdx = desc.MeshPartIdx;
     output.LodFade = DrawEntryFade(packedIdx);
 
-    // An impostor stands in for these cards as the tree's last LOD (common.fx MESH_IMPOSTOR_STANDS_IN)
-    if ((part.Flags & MESH_IMPOSTOR_STANDS_IN) != 0u)
-    {
-        output.Position = float4(0.0, 0.0, 0.0, 1.0);
-        return output;
-    }
-
     // The far tier: the instances of its near side (DRAW_FAR_TIER) and the far forest's cards dither into each other by
     // the tree's cell; where one side does not show, its triangles collapse to a point
     if ((desc.MeshPartIdx & DRAW_FAR_TIER) != 0)
@@ -403,12 +396,6 @@ ShadowVSOutput ShadowVertex(uint primitiveVertexID, uint instanceID, bool local)
     float3 treeOrigin;
     ShadowVSOutput output = ShadowCardVertex(part, vertexID, World, view, local, treeOrigin);
     output.MaterialID = desc.MaterialId;
-    if ((part.Flags & MESH_IMPOSTOR_STANDS_IN) != 0u)   // its impostor casts instead
-    {
-        output.Position = float4(0.0, 0.0, 0.0, 1.0);
-        return output;
-    }
-
     // The far tier: the far forest's cards or the instances cast, switching at half way
     if ((desc.MeshPartIdx & DRAW_FAR_TIER) != 0
         && !FarTierCasts(FarTierCellOf(treeOrigin), false, FarTierProfileOfDraw(desc.MeshPartIdx)))

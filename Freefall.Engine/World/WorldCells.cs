@@ -13,9 +13,11 @@ namespace Freefall.World
     /// and graphs hold: 2 was Merged (one far mesh a generator, dropped 2026-11-28 for the impostors).</summary>
     public enum FarForm
     {
-        /// <summary>An impostor of each prefab that is a tree (its last LOD is cards) or a rock (a CliffRock shell):
-        /// a picture of it from every side as one quad a placement in the far forest (<see cref="Impostors"/>).
-        /// Nothing for the rest: it is drawn until it is too small to see.</summary>
+        /// <summary>An impostor of each prefab that is a tree (its last LOD is cards), a rock (a CliffRock shell) or a
+        /// bush (a plant with a LOD chain, a metre or more in radius: <see cref="PrefabShapes.WantsImpostor"/>): a
+        /// picture of it from every side as one quad a placement in the far forest (<see cref="Impostors"/>), which
+        /// takes the mesh's place from where it is as sharp as the mesh would be. Nothing for the rest: it is drawn
+        /// until it is too small to see.</summary>
         Auto = 0,
         /// <summary>A tree's own cards (its last LOD) in the far forest, as before the impostors.</summary>
         Cards = 1,
@@ -85,10 +87,11 @@ namespace Freefall.World
             public int Profile;                 // FarTier.ProfileFor(Ring)
             public float CullTerm;              // its renderers' largest radius / LODCullScreenSize: × scale × LODScale × √FoVFactor = where the GPU stops drawing it; 0 = never
             public float MaxScale;              // its placements' largest axis scale (in the output frame)
-            public bool Coarse;                 // the ring is where its coarsest LOD starts, which its far form draws as it is
+            public bool Coarse;                 // the ring is where its mesh ends by its own distance: where its impostor takes over, or its coarsest LOD starts, which its far form draws as it is
             public bool Stateful;               // its prefab keeps state of its own (IRecordState): its records have ids
             public MaterialSwap? Swap;          // materials it draws with in place of its prefab's (a house's palette)
             public bool NoFar;                  // nothing stands in for it far away: its instances draw until the GPU's size cull drops them, with no far tier fade
+            public float ImpostorRing;          // > 0: an impostor takes its place by each placement's own distance; x a placement's scale = metres its instances reach (Impostor.RingTerm). No far tier profile
         }
 
         internal sealed class Owner
@@ -351,17 +354,19 @@ namespace Freefall.World
             o.RecordSlots != null && o.RecordSlots.TryGetValue(record, out int slot) ? slot : 0;
 
         /// <summary>
-        /// The ring of a kind: the one asked for; with Auto, where its coarsest LOD starts when its far form draws that LOD
-        /// as it is (a tree's cards in a far forest: nothing changes on screen where it hands over), else the far tier's
-        /// own distance, or further out where an impostor's picture would be stretched (Impostors.Magnify). Worked out with the camera of the moment (its field of view,
-        /// LODScale) and the kind's largest placement.
+        /// The ring of a kind: the one asked for; else, with an impostor, where its largest placement's impostor takes
+        /// its mesh's place (Impostor.HandTerm: a kit rock scaled to 80 m stays an instance for kilometres, a bush for
+        /// a hundred metres); with cards as the far form, where its coarsest LOD starts, which the far forest draws as
+        /// it is; else the far tier's own distance. Worked out with the camera of the moment (its field of view, the
+        /// view's lines, LODScale) and the kind's largest placement.
         /// </summary>
         private static void ResolveRing(Owner o, Kind k)
         {
             k.Coarse = false;
             k.NoFar = false;
-            // Auto: an impostor for a tree (its last LOD is cards) and a rock (CliffRock shells), nothing for the rest
-            k.FarNow = k.Far == FarForm.Auto && PrefabShapes.Of(k.Prefab).Length > 0 ? FarForm.Impostor : k.Far;
+            // Auto: an impostor for a tree (its last LOD is cards), a rock (CliffRock shells) and a bush (a plant with a
+            // LOD chain), nothing for the rest
+            k.FarNow = k.Far == FarForm.Auto && PrefabShapes.WantsImpostor(k.Prefab) ? FarForm.Impostor : k.Far;
             float ring = k.RingSet > 0f ? k.RingSet : FarTier.From;
 
             // Nothing stands in for it far away (no far form, or none of its parts are what its far form takes): it is drawn
@@ -376,6 +381,22 @@ namespace Freefall.World
                 return;
             }
 
+            // An impostor takes its mesh's place by each placement's own distance, from where its picture is as sharp as
+            // the mesh would be (Impostor.HandTerm; a tree's no later than where its cards would start), whatever ring
+            // was asked for. Its instances are wanted as far as each placement's mesh is drawn in the view the rings
+            // are made for, with room (Impostor.RingTerm x the placement's scale: RingOf); the far forest shows the
+            // impostor past that whatever the view now, so a view that grew since, or a camera that zoomed in, leaves
+            // no gap. No far tier profile: nothing of it goes by a cell's distance.
+            k.ImpostorRing = 0f;
+            if (k.FarNow == FarForm.Impostor && Impostors.Of(k.Prefab, k.Swap) is { } takes)
+            {
+                k.ImpostorRing = takes.RingTerm;
+                k.Ring = RingStep(MathF.Max(2f * CellSize, takes.RingTerm * k.MaxScale * o.FrameScale));
+                k.Coarse = true;
+                k.Profile = 0;
+                RingsVersion++;
+                return;
+            }
             if (k.RingSet <= 0f && k.FarNow != FarForm.None)
             {
                 float coarseTerm = 0f;
@@ -407,22 +428,6 @@ namespace Freefall.World
                     }
                 }
             }
-            // An impostor is a picture of so many texels: it takes over no nearer than where the screen stretches them
-            // Impostors.Magnify times. A kit rock scaled to 80 m is over 300 pixels at the far tier's 800 m on a wide
-            // screen, five times its picture's 64 texels: it stays an instance until it is small enough.
-            if (k.FarNow == FarForm.Impostor && k.RingSet <= 0f && !k.Coarse && Impostors.Of(k.Prefab, k.Swap) is { } impostor)
-            {
-                float pixelsPerMetre = Camera.Main is { } view
-                    ? 0.5f * MathF.Max(view.Target?.Height ?? 1080, 1) * MathF.Abs(view.Projection.M22) : 1300f;
-                float sharp = 2f * MathF.Max(impostor.HalfWidth, impostor.HalfHeight) * k.MaxScale * o.FrameScale * pixelsPerMetre
-                            / (impostor.Tile * MathF.Max(Impostors.Magnify, 0.25f));
-                sharp = RingStep(sharp);
-                if (sharp > ring)
-                {
-                    ring = sharp;
-                    k.Coarse = false;
-                }
-            }
             k.Ring = ring;
             k.Profile = FarTier.ProfileFor(ring);
             RingsVersion++;
@@ -438,7 +443,7 @@ namespace Freefall.World
         }
 
         // How far from the camera a kind's instances are wanted at most: its ring and band, or where the GPU stops drawing it
-        private static float ReachOf(Kind k) => k.NoFar ? k.Ring : FarTier.FromOf(k.Profile) + FarTier.BandOf(k.Profile);
+        private static float ReachOf(Kind k) => k.NoFar || k.ImpostorRing > 0f ? k.Ring : FarTier.FromOf(k.Profile) + FarTier.BandOf(k.Profile);
 
         // Whether its far form takes any of its parts: cards take a tree's cards, an impostor whatever it is made of
         private static bool HasFarForm(Kind k)
@@ -849,6 +854,13 @@ namespace Freefall.World
             var kind = g.Slice.Owner.Kinds[g.Kind];
             if (kind.NoFar)   // where the GPU stops drawing the largest of them, with the camera as it is now
                 return MathF.Max(cullFactor > 0f ? kind.CullTerm * g.MaxScale * cullFactor + 0.71f * CellSize : kind.Ring, FarTier.HeldOffWithin);
+            if (kind.ImpostorRing > 0f)   // as far as the largest of them is drawn before its impostor takes over
+            {
+                float reach = kind.ImpostorRing * g.MaxScale + 0.71f * CellSize;
+                if (kind.CullTerm > 0f && cullFactor > 0f)
+                    reach = MathF.Min(reach, kind.CullTerm * g.MaxScale * cullFactor + 0.71f * CellSize);
+                return MathF.Max(reach, FarTier.HeldOffWithin);
+            }
             float ring = FarTier.FromOf(kind.Profile) + FarTier.BandOf(kind.Profile);
             if (kind.CullTerm > 0f && cullFactor > 0f)
                 ring = MathF.Min(ring, kind.CullTerm * g.MaxScale * cullFactor + 0.71f * CellSize);
@@ -905,7 +917,8 @@ namespace Freefall.World
                         var material = kind.Swap?.Map(own) ?? own;
                         int instanceSlot = recordSlot > 0 && material.Effect is { InstanceParams.Count: > 0 } ? recordSlot : InstanceSlotFor(material);
                         CommandBuffer.AddPersistent(g.Draws, rd.Mesh, part, material, NoParams, slot, lodManaged: true,
-                            instanceSlot: instanceSlot, farTier: !kind.NoFar, farProfile: kind.Profile);
+                            instanceSlot: instanceSlot, farTier: !kind.NoFar && kind.ImpostorRing <= 0f, farProfile: kind.Profile,
+                            impostorCut: kind.FarNow == FarForm.Impostor);
                         draws++;
                     }
                 }
@@ -964,7 +977,11 @@ namespace Freefall.World
                 e.Transform.Scale = r.Scale;
                 int recordSlot = SlotOf(o, i);
                 if (recordSlot > 0 || parked) ShareInstanceSlot(e, recordSlot);   // a parked copy may hold another record's
-                if (parked) SetParked(e.Transform, false);
+                // Of a kind without an impostor it has no tree of the far forest: its draws keep their whole LOD chain,
+                // whoever else holds an impostor of its meshes (a parked copy may come from a kind that has one)
+                bool wholeChain = kind.FarNow != FarForm.Impostor;
+                if (parked) SetParked(e.Transform, false, wholeChain);
+                else if (wholeChain) SetWholeChain(e.Transform);
                 if (kind.Stateful)
                 {
                     (slice.Stateful ??= new()).Add((e, i));
@@ -1083,16 +1100,33 @@ namespace Freefall.World
             s_copyLists.Push(copies);
         }
 
-        // Every renderer of a copy drawn again or not (PersistentRenderer.Parked)
-        private static void SetParked(Transform t, bool parked)
+        // Every renderer of a copy drawn again or not (PersistentRenderer.Parked); wholeChain: and whether it keeps its
+        // whole LOD chain (PersistentRenderer.NoImpostorCut), set before it is drawn again
+        private static void SetParked(Transform t, bool parked, bool? wholeChain = null)
         {
             if (t.Entity != null)
             {
                 var components = t.Entity.Components;   // by index: an IReadOnlyList's foreach boxes its enumerator
                 for (int c = 0; c < components.Count; c++)
-                    if (components[c] is PersistentRenderer r) r.Parked = parked;
+                    if (components[c] is PersistentRenderer r)
+                    {
+                        if (wholeChain.HasValue) r.NoImpostorCut = wholeChain.Value;
+                        r.Parked = parked;
+                    }
             }
-            for (int i = 0; i < t.Count; i++) SetParked(t.GetChild(i), parked);
+            for (int i = 0; i < t.Count; i++) SetParked(t.GetChild(i), parked, wholeChain);
+        }
+
+        // Every renderer of a new copy of a kind without an impostor keeps its whole LOD chain
+        private static void SetWholeChain(Transform t)
+        {
+            if (t.Entity != null)
+            {
+                var components = t.Entity.Components;
+                for (int c = 0; c < components.Count; c++)
+                    if (components[c] is PersistentRenderer r) r.NoImpostorCut = true;
+            }
+            for (int i = 0; i < t.Count; i++) SetWholeChain(t.GetChild(i));
         }
 
         // The near cells' containers: what is under them is a copy of records, which readers of the scene take from the records
@@ -1255,36 +1289,15 @@ namespace Freefall.World
                 {
                     // The whole prefab as one tree: where its root stands, how it is turned and scaled
                     if (impostors[r.Kind] is not { } impostor) continue;
-                    // A tree's in place of its mesh's last LOD or past its ring, whichever comes first; a rock's at its ring
-                    var key = FarForest.Kind.Of(impostor, placed.Profile);
+                    // By its own distance, from where its picture is sharp enough, or past where its instances end
+                    var key = FarForest.Kind.Of(impostor);
                     if (!kindOf.TryGetValue(key, out int kind))
                     {
                         kind = kinds.Count;
                         kindOf[key] = kind;
                         kinds.Add(key);
                     }
-                    var m = LocalOf(r) * o.ToWorld;
-                    float sx = new Vector3(m.M11, m.M12, m.M13).Length(), sy = new Vector3(m.M21, m.M22, m.M23).Length(), sz = new Vector3(m.M31, m.M32, m.M33).Length();
-                    var tree = new FarForest.Tree { Position = m.Translation, Kind = kind, ScaleUp = sy, Turn = Quaternion.Identity };
-                    if (impostor.Hemi)
-                    {
-                        tree.Yaw = MathF.Atan2(-m.M13, m.M11);
-                        tree.ScaleAcross = sx;
-                    }
-                    else
-                    {
-                        tree.ScaleAcross = 0.5f * (sx + sz);
-                        if (sx > 1e-6f && sy > 1e-6f && sz > 1e-6f)
-                        {
-                            var turn = new Matrix4x4(
-                                m.M11 / sx, m.M12 / sx, m.M13 / sx, 0,
-                                m.M21 / sy, m.M22 / sy, m.M23 / sy, 0,
-                                m.M31 / sz, m.M32 / sz, m.M33 / sz, 0,
-                                0, 0, 0, 1);
-                            tree.Turn = Quaternion.CreateFromRotationMatrix(turn);
-                        }
-                    }
-                    trees.Add(tree);
+                    trees.Add(FarForest.Tree.Of(LocalOf(r) * o.ToWorld, impostor, kind));
                     continue;
                 }
                 if (placed.FarNow != FarForm.Cards) continue;
@@ -1433,7 +1446,7 @@ namespace Freefall.World
                         prefab = k.Prefab.Name,
                         records = count,
                         instanced,
-                        ring = k.NoFar ? k.Ring : FarTier.FromOf(k.Profile),
+                        ring = k.NoFar || k.ImpostorRing > 0f ? k.Ring : FarTier.FromOf(k.Profile),
                         coarse = k.Coarse,          // the ring is where its coarsest LOD starts (Auto)
                         noFar = k.NoFar,            // no far form: drawn until the GPU drops it, the ring is where that is
                         cullsAt = Math.Round(k.CullTerm * maxScale * cullFactor),

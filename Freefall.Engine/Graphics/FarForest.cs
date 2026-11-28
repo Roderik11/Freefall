@@ -41,6 +41,31 @@ namespace Freefall.Graphics
             public float ScaleUp;
             public int Kind;             // into the kinds given with it
             public Quaternion Turn;      // a kind turned freely (Impostor.Hemi false): its turn, in place of Yaw
+
+            /// <summary>A placement of an impostor: where the prefab's root stands (<paramref name="m"/>), how it is
+            /// turned and scaled. An upright one keeps its yaw and two scales, one turned freely its whole turn.</summary>
+            public static Tree Of(in Matrix4x4 m, Impostor impostor, int kind)
+            {
+                float sx = new Vector3(m.M11, m.M12, m.M13).Length(), sy = new Vector3(m.M21, m.M22, m.M23).Length(), sz = new Vector3(m.M31, m.M32, m.M33).Length();
+                var tree = new Tree { Position = m.Translation, Kind = kind, ScaleUp = sy, Turn = Quaternion.Identity };
+                if (impostor.Hemi)
+                {
+                    tree.Yaw = MathF.Atan2(-m.M13, m.M11);
+                    tree.ScaleAcross = sx;
+                    return tree;
+                }
+                tree.ScaleAcross = 0.5f * (sx + sz);
+                if (sx > 1e-6f && sy > 1e-6f && sz > 1e-6f)
+                {
+                    var turn = new Matrix4x4(
+                        m.M11 / sx, m.M12 / sx, m.M13 / sx, 0,
+                        m.M21 / sy, m.M22 / sy, m.M23 / sy, 0,
+                        m.M31 / sz, m.M32 / sz, m.M33 / sz, 0,
+                        0, 0, 0, 1);
+                    tree.Turn = Quaternion.CreateFromRotationMatrix(turn);
+                }
+                return tree;
+            }
         }
 
         /// <summary>A kind of tree: a mesh part (its cards), its material and the far tier profile it hands over at; or
@@ -48,19 +73,16 @@ namespace Freefall.Graphics
         public readonly record struct Kind(Mesh Mesh, int Part, Material Material, int Profile, Impostor? Impostor = null, bool ByLod = false, bool Ring = true)
         {
             /// <summary>
-            /// A prefab's impostor at a far tier profile.
-            /// <list type="bullet">
-            /// <item>A rock (<see cref="Impostor.HandTerm"/> 0): it hands over at the profile's ring.</item>
-            /// <item>A tree (its last LOD is cards, in whose place the impostor stands): shown by each tree's own
-            /// distance, from where that LOD would start, <b>or</b> past the profile's ring, whichever comes first.
-            /// Its mesh is instances that end at the ring, and a great tree's cards would only start at 2 km: by
-            /// its LOD alone it was gone between 800 m and there (2026-11-28).</item>
-            /// <item><paramref name="ring"/> false: a tree whose mesh is an entity, drawn at any distance
-            /// (World.LooseTrees): by its LOD alone.</item>
-            /// </list>
+            /// A prefab's impostor: shown by each placement's own distance, from where its picture is as sharp as the
+            /// mesh would be (<see cref="Impostor.HandTerm"/>), <b>or</b> past where its mesh's instances end
+            /// (<see cref="Impostor.RingTerm"/> x its scale), whichever comes first: the instances reach as far as the
+            /// view the rings were made for asks, which may be another than the one now. One kind an impostor, whoever
+            /// places it and at whatever size: with a far tier profile a kind (the ring of an owner's largest
+            /// placement) TestWorld's 289 impostors took all 1024 kinds (2026-11-28). <paramref name="ring"/> false:
+            /// what is drawn as an entity, at any distance (World.LooseTrees): by its own distance alone.
             /// </summary>
-            public static Kind Of(Impostor impostor, int profile, bool ring = true)
-                => new(Impostors.Quad, 0, impostor.Material, profile, impostor, impostor.HandTerm > 0f, ring || impostor.HandTerm <= 0f);
+            public static Kind Of(Impostor impostor, bool ring = true)
+                => new(Impostors.Quad, 0, impostor.Material, 0, impostor, true, ring);
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -85,13 +107,13 @@ namespace Freefall.Graphics
             public float ImpostorDepth;
             public Vector2 ImpostorHalfSize;
             public Vector2 ImpostorSurface;   // what its surface gives the G-buffer's Data.r and Data.g
-            public float HandTerm;       // > 0: in place of its mesh's last LOD, by each tree's own distance (far_forest.hlsli)
-            public uint KindPad;
+            public float HandTerm;       // > 0: an impostor, by each tree's own distance (far_forest.hlsli)
+            public float RingTerm;       // > 0: x a tree's scale = metres its mesh's instances are sure to reach
         }
 
         private const int TreeBytes = 20;
         private const int KindBytes = 104;
-        private const uint ImpostorHemi = 1u << 8, ImpostorVegetation = 1u << 9, ImpostorRing = 1u << 10;   // far_forest.hlsli FAR_IMPOSTOR_*
+        private const uint ImpostorHemi = 1u << 8, ImpostorVegetation = 1u << 9, ImpostorSmall = 1u << 10;   // far_forest.hlsli FAR_IMPOSTOR_*
 
         [StructLayout(LayoutKind.Sequential)]
         private struct GpuCell   // far_forest.hlsli FarCell (48 bytes)
@@ -185,6 +207,17 @@ namespace Freefall.Graphics
         // address, so it is described again from the mesh as it now is. Before 2026-11-27 it kept the old address: the
         // beeches rebuilt and refreshed, a GPU page fault in "Far forest draw" three frames later, the editor down.
         // (Its trees' cells keep the boxes made from the old crown's size until their owner sets them again.)
+        /// <summary>Every impostor kind described again: where they take over changed (Impostors.TermsChanged).</summary>
+        internal void DescribeAgain()
+        {
+            foreach (var s in _slots)
+            {
+                if (s?.Kind.Impostor == null) continue;
+                s.Gpu = Describe(s.Kind);
+                _dirty = true;
+            }
+        }
+
         private void OnMeshChanged(Mesh mesh)
         {
             foreach (var s in _slots)
@@ -223,14 +256,15 @@ namespace Freefall.Graphics
                 gpu.HalfWidth = imp.HalfWidth;
                 gpu.CentreY = imp.Hemi ? c.Y : 0f;
                 gpu.Radius = imp.Radius + (imp.Hemi ? MathF.Sqrt(c.X * c.X + c.Z * c.Z) : c.Length());
-                gpu.Impostor = (uint)imp.Frames | (imp.Hemi ? ImpostorHemi : 0u) | (imp.Vegetation ? ImpostorVegetation : 0u);
+                gpu.Impostor = (uint)imp.Frames | (imp.Hemi ? ImpostorHemi : 0u) | (imp.Vegetation ? ImpostorVegetation : 0u)
+                             | (imp.Radius < Impostors.SmallRadius ? ImpostorSmall : 0u);
                 gpu.ImpostorTile = imp.Tile;
                 gpu.ImpostorCentre = c;
                 gpu.ImpostorDepth = imp.Depth;
                 gpu.ImpostorHalfSize = new Vector2(imp.HalfWidth, imp.HalfHeight);
                 gpu.ImpostorSurface = imp.Surface;
-                gpu.HandTerm = kind.ByLod ? imp.HandTerm : 0f;
-                if (kind.ByLod && kind.Ring) gpu.Impostor |= ImpostorRing;
+                gpu.HandTerm = imp.HandTerm;
+                gpu.RingTerm = kind.Ring ? imp.RingTerm : 0f;
                 return gpu;
             }
             var sphere = part.BoundingSphere;
@@ -687,6 +721,8 @@ namespace Freefall.Graphics
             cs.SetParam("ClipSlackY", MathF.Abs(proj.M22) + 1f);
             cs.SetParam("PixelsPerMetre", 0.5f * height * MathF.Abs(proj.M22));
             cs.SetParam("LodFactor", Engine.Settings.LODScale * MathF.Sqrt(MathF.Max(camera.FoVFactor, 0f)));
+            // As cull_instances.hlsl drops a mesh: its sphere's diameter under LODCullScreenSize of the view's height
+            cs.SetParam("SmallPixels", 0.5f * Mesh.LODCullScreenSize * height / MathF.Max(Engine.Settings.LODScale, 0.01f));
             float shadowWidth = DeferredRenderer.Current?.ShadowTextureArray?.Width ?? 2048f;
             cs.SetParam("MinCasterClip", MathF.Max(0f, Engine.Settings.ShadowMinCasterTexels) * 2f / shadowWidth);
 

@@ -161,7 +161,8 @@ namespace Freefall.Components
             return _material != null ? _replacementMaterial ?? _material : null;
         }
 
-        // A tree that is no record of the world cells gets its impostor through World.LooseTrees
+        // What is no record of the world cells gets a tree of the far forest through World.LooseTrees, if an impostor
+        // stands in for its mesh
         protected override void DrawsChanged(bool drawn)
         {
             if (drawn) World.LooseTrees.Drawn(this);
@@ -181,7 +182,7 @@ namespace Freefall.Components
                 var mat = GetMaterial(meshParts[partIdx].MaterialSlot);
                 if (mat != null)
                     CommandBuffer.AddPersistent(group, mesh, partIdx, mat, _params ?? NoParams, transformSlot, lodManaged: true, instanceSlot: InstanceSlotFor(mat),
-                                               noPointShadow: !_castPointLightShadows, noSkyCapture: !InSkyCaptures);
+                                               noPointShadow: !_castPointLightShadows, noSkyCapture: !InSkyCaptures, impostorCut: !NoImpostorCut);
             }
         }
     }

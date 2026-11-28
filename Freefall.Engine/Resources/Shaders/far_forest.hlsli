@@ -43,8 +43,8 @@ struct FarKind
     float ImpostorDepth;
     float2 ImpostorHalfSize;
     float2 ImpostorSurface;   // the G-buffer's Data.r and Data.g of its surface
-    float HandTerm;           // > 0: an impostor in place of its mesh's last LOD (below); 0: it hands over at its profile's ring alone
-    uint _kindPad;
+    float HandTerm;           // > 0: an impostor, shown by each tree's own distance (below); 0: cards, at their profile's ring
+    float RingTerm;           // > 0: x a tree's scale = metres its mesh's instances are sure to reach (below)
 };
 
 // An impostor in place of a mesh's last LOD (a tree's, whose last LOD was its cards): it shows where that LOD would,
@@ -52,16 +52,17 @@ struct FarKind
 // HandTerm x the tree's scale x LodFactor metres (LODScale x sqrt(FoVFactor), as cull_instances.hlsl switches); the
 // impostor dithers in from FAR_LOD_FROM of that and is whole by FAR_LOD_FULL, before the mesh leaves. Its share
 // rides in its list entry where a card's growth does.
-// With FAR_IMPOSTOR_RING it also shows past its profile's ring whatever its LOD (the larger share of the two): its
-// mesh is instances that end there (they dither out over the band, common.fx FarTierInstance). A great tree's
-// cards would start at 2 km and its instances end at 800 m: by its LOD alone it was gone in between (2026-11-28).
-// Without the flag the mesh is an entity, drawn at any distance (World.LooseTrees).
+// With RingTerm it also shows past RingTerm x the tree's scale whatever the view (the larger share of the two): its
+// mesh is instances of the world cells, which reach that far and no farther (WorldCells.RingOf), worked out for the
+// view the rings were made for (Impostors.SetReference). A view that grew since, or a camera that zoomed in, puts
+// HandTerm's distance past it: without this the tree was gone in between. Without it the mesh is an entity, drawn at
+// any distance (World.LooseTrees).
 #define FAR_LOD_FROM 0.8
 #define FAR_LOD_FULL 0.95
 
 #define FAR_IMPOSTOR_HEMI       (1u << 8)   // views of the upper half only: it stands upright and turns about up
 #define FAR_IMPOSTOR_VEGETATION (1u << 9)   // a plant: its own tint (TreeTint), the vegetation flag and translucency
-#define FAR_IMPOSTOR_RING       (1u << 10)  // with HandTerm: its mesh's instances end at its profile's ring (above)
+#define FAR_IMPOSTOR_SMALL      (1u << 10)  // a bush, a small rock: gone where its mesh would be too small to draw (SmallPixels)
 
 // Thinning (as the grass's plants, stochastic simplification): a tree whose crown is narrower on screen than ThinPixels
 // is kept with the share (width / ThinPixels)^2, so the trees per bit of screen stay the same however far, and a kept

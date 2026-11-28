@@ -217,7 +217,7 @@ struct MeshPartLod
     float NearK;        // the part is not drawn closer than this (0 = no limit)
     float FarK;         // beyond this NextPartId takes over (0 = no limit)
     uint NextPartId;    // MeshPartId of the next LOD's part + 1 (0 = none)
-    uint Reserved;
+    float HandK;        // an instance with IMPOSTOR_CUT_BIT is not drawn from this k on: its impostor stands in (0 = none)
 };
 
 // High bit of a subbatch ID: the instance was submitted as a LOD chain head and the culler
@@ -236,7 +236,11 @@ struct MeshPartLod
 // In ShadowSkipBits: leave out what is drawn with bones too (DrawBucket.ShadowNoBones; bit 1): a sail's cloth or roll,
 // which a ship's own cover map, drawn once, must not keep in whatever shape it had then
 #define SHADOW_NO_BONES 0x2u
-#define SUBBATCH_PART_MASK (~(LOD_MANAGED_BIT | NO_POINT_SHADOW_BIT | NO_SKY_CAPTURE_BIT))
+// The instance has a tree of the far forest (DrawBucket.ImpostorCutBit: a MeshRenderer, a world cells' instance of a
+// kind with an impostor): from where its mesh's impostor is as sharp as the mesh would be (MeshPartLod.HandK, the
+// same distance the far forest shows the impostor from) it draws nothing, whatever LODs the chain has left
+#define IMPOSTOR_CUT_BIT 0x10000000u
+#define SUBBATCH_PART_MASK (~(LOD_MANAGED_BIT | NO_POINT_SHADOW_BIT | NO_SKY_CAPTURE_BIT | IMPOSTOR_CUT_BIT))
 #define INVALID_PART    0xFFFFFFFFu
 
 //-----------------------------------------------------------------------------
@@ -249,10 +253,13 @@ struct MeshPartLod
 // (0 = culled); CSHistogram / CSGlobalScatter / CSComputeDepthKeys read it from there.
 //-----------------------------------------------------------------------------
 
-// The part of the chain whose head is partId (its entry: lod) at k
-uint LodChainPart(StructuredBuffer<MeshPartLod> lodRegistry, uint partId, MeshPartLod lod, float k)
+// The part of the chain whose head is partId (its entry: lod) at k. cut: the instance has a tree of the far forest
+// (IMPOSTOR_CUT_BIT), which draws it from HandK on
+uint LodChainPart(StructuredBuffer<MeshPartLod> lodRegistry, uint partId, MeshPartLod lod, float k, bool cut)
 {
     if (lod.CullK > 0.0 && k > lod.CullK)
+        return INVALID_PART;
+    if (cut && lod.HandK > 0.0 && k >= lod.HandK)
         return INVALID_PART;
 
     // Walk the chain to the part of the active LOD
@@ -292,7 +299,7 @@ uint ResolveLodPart(uint subbatchId, row_major float4x4 world, float maxScaleSq)
 
     StructuredBuffer<MeshPartLod> lodRegistry = ResourceDescriptorHeap[MeshLodRegistryIdx];
     MeshPartLod lod = lodRegistry[partId];
-    return LodChainPart(lodRegistry, partId, lod, LodK(lod, world, maxScaleSq));
+    return LodChainPart(lodRegistry, partId, lod, LodK(lod, world, maxScaleSq), (subbatchId & IMPOSTOR_CUT_BIT) != 0u);
 }
 
 // k a part (or none) keeps beyond the edges of its band once it is drawn: about 5 % of the distance, so a camera
@@ -309,10 +316,11 @@ uint ResolveLodPartHeld(uint subbatchId, row_major float4x4 world, float maxScal
     StructuredBuffer<MeshPartLod> lodRegistry = ResourceDescriptorHeap[MeshLodRegistryIdx];
     MeshPartLod lod = lodRegistry[partId];
     float k = LodK(lod, world, maxScaleSq);
+    bool cut = (subbatchId & IMPOSTOR_CUT_BIT) != 0u;
 
-    uint part = LodChainPart(lodRegistry, partId, lod, k);
-    if (part != held && (LodChainPart(lodRegistry, partId, lod, k * LOD_HYSTERESIS) == held
-                      || LodChainPart(lodRegistry, partId, lod, k / LOD_HYSTERESIS) == held))
+    uint part = LodChainPart(lodRegistry, partId, lod, k, cut);
+    if (part != held && (LodChainPart(lodRegistry, partId, lod, k * LOD_HYSTERESIS, cut) == held
+                      || LodChainPart(lodRegistry, partId, lod, k / LOD_HYSTERESIS, cut) == held))
         return held;
     return part;
 }

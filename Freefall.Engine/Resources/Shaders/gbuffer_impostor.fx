@@ -64,9 +64,6 @@ SamplerState Sampler : register(s0);
 // comparison of 2026-11-28 showed "impostors" that were mostly other woods' crossmeshes; this is how it was found.
 #define IMPOSTOR_SHOW 0
 
-// How much of its atlas's occlusion (the material's times the baked sky share) a plant takes; a solid takes all
-#define IMPOSTOR_PLANT_OCCLUSION 0.5
-
 // Steps a ray takes through a freely turned kind's view to find its surface (ReadImpostor)
 #define IMPOSTOR_SEARCH_STEPS 8
 
@@ -361,10 +358,9 @@ PSOutput PS(VSOutput input)
     // A plant: its translucency beside the normal, the vegetation flag and class, as its leaves write them
     // (gbuffer_foliage.fx). Anything else: no shape normal (w 1), the plain flag.
     output.Normal = float4(NormalToWorld(place, s.Normal), plant ? kind.ImpostorSurface.y : 1.0);
-    // A plant's leaves already carry their crown's shade from the tree's generator (in the albedo and in this channel),
-    // so the baked sky share on top is taken in part only, or the far forest goes dark beside the real trees
-    float occlusion = plant ? lerp(1.0, s.Occlusion, IMPOSTOR_PLANT_OCCLUSION) : s.Occlusion;
-    output.Data = float4(kind.ImpostorSurface.x, plant ? 0.0 : kind.ImpostorSurface.y, occlusion, plant ? 0.5 : 1.0);
+    // The occlusion as the atlas holds it: what the prefab's own shaders wrote times its baked sky share, of which
+    // a plant's atlas has only a part (Impostors.PlantSkyShare)
+    output.Data = float4(kind.ImpostorSurface.x, plant ? 0.0 : kind.ImpostorSurface.y, s.Occlusion, plant ? 0.5 : 1.0);
     output.Depth = clipPos.w;
     output.SurfaceDepth = clipPos.z / clipPos.w;
     output.EntityId = plant ? (2u << 30) : 0u;      // class 2: vegetation (decals_cs.hlsl receivers)

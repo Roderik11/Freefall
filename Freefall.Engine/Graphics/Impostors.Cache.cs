@@ -34,8 +34,9 @@ namespace Freefall.Graphics
     {
         /// <summary>Bump when the capture or the atlases' contents change: every cached impostor is captured again.</summary>
         // 2: named by the mesh where a prefab is one mesh; 3 held strips of each view (taken out again: measured slower);
-        // 4: as 2; 5: a file says what it was captured from (CacheInputs), for a build's scan
-        private const int CacheVersion = 5;
+        // 4: as 2; 5: a file says what it was captured from (CacheInputs), for a build's scan; 6: a plant's occlusion is
+        // its own in full times a part of its sky share (PlantSkyShare), where the draw took half of the product
+        private const int CacheVersion = 6;
 
         private const int CacheMagic = 0x31504D49;   // "IMP1"
 
@@ -58,6 +59,8 @@ namespace Freefall.Graphics
             // What a scene draws with, noted when its load is done (Ready: generated too; Loaded comes before the
             // generators run, and the list written then was empty): a build's scan checks the cache against it
             Freefall.Base.SceneManager.Ready += load => NoteUse(load.Scene);
+            // A scene's owners all make their rings as it loads: for the view as it is then
+            Freefall.Base.SceneManager.LoadStarted += _ => SetReference();
         }
 
         // ── For a build (Freefall.Editor Publishing/DependencyScanner) ──
@@ -181,9 +184,9 @@ namespace Freefall.Graphics
         private static void OnMeshChanged(Mesh mesh)
         {
             var stale = new HashSet<Impostor>();
-            foreach (var i in s_made.Values) if (i != null && i.Meshes.Contains(mesh)) stale.Add(i);
-            foreach (var i in s_byKey.Values) if (i.Meshes.Contains(mesh)) stale.Add(i);
-            foreach (var i in s_ofMesh.Values) if (i != null && i.Meshes.Contains(mesh)) stale.Add(i);
+            foreach (var i in s_made.Values) if (i != null && i.Meshes.ContainsKey(mesh)) stale.Add(i);
+            foreach (var i in s_byKey.Values) if (i.Meshes.ContainsKey(mesh)) stale.Add(i);
+            foreach (var i in s_ofMesh.Values) if (i != null && i.Meshes.ContainsKey(mesh)) stale.Add(i);
             foreach (var impostor in stale)
             {
                 Unlist(impostor);
@@ -422,6 +425,7 @@ namespace Freefall.Graphics
         /// ones. Main thread, once a frame (WorldCellSystem).</summary>
         public static void Pump()
         {
+            TrackView();
             while (s_compressed.TryDequeue(out var done))
             {
                 var imp = done.Impostor;

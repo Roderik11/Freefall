@@ -867,6 +867,27 @@ namespace Freefall
          public float LODScale { get; set; } = 1.0f;
 
          /// <summary>
+         /// Where an impostor takes its mesh's place (Graphics.Impostors, Impostor.SharpTerm): from the distance at which
+         /// a texel of its picture covers this many pixels of the view. The mesh's LODs that would start further out are
+         /// never drawn. Lower = the mesh stays longer (more of its LODs in use, more triangles); higher = the impostor
+         /// takes over nearer and shows softer there. A change makes every world cell owner's rings and far forms again.
+         /// </summary>
+         [ValueRange(0.25f, 6.0f)]
+         [System.ComponentModel.Description("Pixels a texel of an impostor's picture may cover: from the distance where it does, the impostor is drawn in place of the mesh and the mesh's coarser LODs are never used. Lower keeps the mesh longer; higher hands over nearer and softer.")]
+         public float ImpostorTexelPixels
+         {
+             get => _impostorTexelPixels;
+             set
+             {
+                 float pixels = float.IsFinite(value) ? Math.Clamp(value, 0.25f, 6f) : 1.5f;
+                 if (pixels == _impostorTexelPixels) return;
+                 _impostorTexelPixels = pixels;
+                 Graphics.Impostors.TermsChanged(rings: true);
+             }
+         }
+         private float _impostorTexelPixels = 1.5f;
+
+         /// <summary>
          /// Seconds an instance takes to crossfade from one LOD to the next (dithered, for effects that declare LodFade:
          /// InstanceBatch, lod_fade.hlsli). 0 = switch at once.
          /// </summary>

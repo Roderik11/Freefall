@@ -56,20 +56,49 @@ namespace Freefall.Graphics
         public bool Compressed;
 
         /// <summary>
-        /// Above 0: it stands in for its mesh's last LOD, which was the mesh's cards (a tree): the far forest shows it
-        /// from where that LOD would start, HandTerm x the placement's scale x LODScale x sqrt(FoVFactor) metres from the
-        /// camera, wherever the camera is, and the cards draw nothing (<see cref="Mesh.ImpostorStandsIn"/>). 0: it hands
-        /// over at its kind's ring over the ground, as a rock does.
+        /// Where it takes its mesh's place: HandTerm x the placement's scale x LODScale x sqrt(FoVFactor) metres from
+        /// the camera, as the mesh's LOD chain measures (cull_instances.hlsl). The far forest shows it from there by each
+        /// placement's own distance, and the mesh's draws stop there (<see cref="Mesh.ImpostorTerm"/>), so whatever LODs
+        /// would start further out are never drawn. It is <see cref="SharpTerm"/>, or where the mesh's cards would
+        /// start if that is nearer (a tree: its cards never show).
         /// </summary>
-        public float HandTerm;
+        public float HandTerm => CardsTerm > 0f ? MathF.Min(CardsTerm, SharpTerm) : SharpTerm;
+
+        /// <summary>
+        /// Where it is as sharp as the mesh would be: a texel of a view covers <see cref="Impostors.Magnify"/> pixels
+        /// of the main view. A view's window of 2 x HalfHeight metres has Tile texels and is 2 x HalfHeight x scale x
+        /// (lines / 2) x P22 / distance pixels high, and sqrt(FoVFactor) is P22, so in the LOD chain's units it is
+        /// HalfHeight x lines / (Tile x Magnify x LODScale): the field of view cancels, the view's lines and LODScale
+        /// do not (<see cref="Impostors.SharpLines"/>). A larger tile takes over nearer, for four times the memory.
+        /// </summary>
+        public float SharpTerm => MathF.Max(HalfWidth, HalfHeight) * Impostors.SharpLines / (Tile * MathF.Max(Impostors.Magnify, 0.25f));
+
+        /// <summary>Above 0: where its mesh's last LOD, the cards of a tree, would start (in the LOD chain's units).</summary>
+        public float CardsTerm;
+
+        /// <summary>
+        /// Metres its mesh's instances are wanted to, for a placement of scale 1: where it takes over in the view the
+        /// world cells' rings are made for (<see cref="Impostors.SetReference"/>), with <see cref="Impostors.RingRoom"/>
+        /// to spare. The world cells keep a placement's instances that far (WorldCells.RingOf) and the far forest shows
+        /// the impostor from there whatever the view now (far_forest.hlsli RingTerm), so the two never leave a gap.
+        /// </summary>
+        public float RingTerm
+        {
+            get
+            {
+                float sharp = MathF.Max(HalfWidth, HalfHeight) * Impostors.RingLines / (Tile * MathF.Max(Impostors.Magnify, 0.25f));
+                return (CardsTerm > 0f ? MathF.Min(CardsTerm, sharp) : sharp) * Impostors.RingLodFactor * Impostors.RingRoom;
+            }
+        }
         internal int Holds;
 
         /// <summary>What it was captured from and how, as its cache file is named; null when it cannot be cached.</summary>
         internal string? CacheKey;
         internal bool Gone;          // its atlases were let go
 
-        /// <summary>The meshes it was captured from: one of them built again makes it stale.</summary>
-        internal readonly HashSet<Mesh> Meshes = new();
+        /// <summary>The meshes it was captured from, each with the smallest scale it sits at under the prefab's root:
+        /// one of them built again makes it stale, and each stops drawing where it takes over.</summary>
+        internal readonly Dictionary<Mesh, float> Meshes = new();
     }
 
     /// <summary>
@@ -94,12 +123,38 @@ namespace Freefall.Graphics
         /// half, or neighbouring views stand so far apart that a rock's depth read from them is metres off.</summary>
         public static int FreeFrames = 12;
 
-        /// <summary>How far a view may be stretched on the screen before its prefab hands over to it: an impostor
-        /// kind's ring is no nearer than where a view's texel is this many pixels (WorldCells.ResolveRing).</summary>
-        public static float Magnify = 1.5f;
+        /// <summary>How far a view may be stretched on the screen: an impostor takes its mesh's place from where a
+        /// texel of its picture covers this many pixels (<see cref="Impostor.SharpTerm"/>;
+        /// EngineSettings.ImpostorTexelPixels).</summary>
+        public static float Magnify => Engine.Settings?.ImpostorTexelPixels ?? 1.5f;
 
-        /// <summary>A view's texels a side: of an upright one (a tree, seen from as near as its last mesh LOD reaches)
-        /// and of one turned freely (a rock, seen from the far tier on).</summary>
+        /// <summary>The main view's lines (the height its G-buffer is drawn at) over LODScale: what
+        /// <see cref="Impostor.SharpTerm"/> is worked out with. Kept by <see cref="TrackView"/>, once a frame.</summary>
+        public static float SharpLines { get; private set; } = 1080f;
+
+        /// <summary>The view the world cells' rings are made for: its <see cref="SharpLines"/> and its LODScale x
+        /// sqrt(FoVFactor), as they were at the last <see cref="SetReference"/>.</summary>
+        public static float RingLines { get; private set; } = 1080f;
+        public static float RingLodFactor { get; private set; } = 2.4142f;
+
+        /// <summary>An impostor of something smaller than this (its radius: a bush, a small rock) leaves the far forest
+        /// where its mesh would have been too small on the screen to draw (Mesh.LODCullScreenSize), dithering out. A
+        /// tree or a large rock stays until it is a pixel or two: those are what a far hillside is made of. Without it
+        /// TestWorld's 1.2 million bushes would be quads of two pixels out to two kilometres.</summary>
+        public const float SmallRadius = 4f;
+
+        /// <summary>How much of its baked sky share (Atlases.BakeOcclusion) a plant's occlusion takes; a solid takes all.
+        /// Baked into the atlas: a change needs <c>CacheVersion</c> raised.</summary>
+        public const float PlantSkyShare = 0.25f;
+
+        /// <summary>How much further than its impostor takes over a placement's instances are kept
+        /// (<see cref="Impostor.RingTerm"/>): room for the GPU's hysteresis and for a view that is larger or zoomed in
+        /// by up to half again, before the impostor shows softer than asked. Costs instances that draw nothing.</summary>
+        public const float RingRoom = 1.35f;
+
+        /// <summary>A view's texels a side: of an upright one (a tree or a bush) and of one turned freely (a rock). With
+        /// <see cref="Magnify"/> it is how large on the screen the thing is where its impostor takes over: 1.5 x the
+        /// tile in pixels.</summary>
         public static int UprightTile = 128, FreeTile = 64;
 
         /// <summary>Samples per texel along each axis: a view is drawn this much larger and averaged down.</summary>
@@ -228,13 +283,12 @@ namespace Freefall.Graphics
         }
 
         /// <summary>
-        /// The impostor of one mesh as a renderer draws it (its materials by slot), for a tree that is no record of the
-        /// world cells (World.LooseTrees): only for a mesh whose last LOD is its cards, in whose place it stands. Null
-        /// for anything else, or when the capture fails.
+        /// The impostor of one mesh as a renderer draws it (its materials by slot), for what is no record of the world
+        /// cells (World.LooseTrees). Null when none of it is drawn into the G-buffer, or the capture fails.
         /// </summary>
         public static Impostor? OfMesh(Mesh mesh, Func<int, Material?> materialOf)
         {
-            if (mesh == null || mesh.LODs.Count < 2) return null;
+            if (mesh == null || mesh.MeshParts.Count == 0) return null;
             var id = new System.Text.StringBuilder(mesh.Guid ?? "").Append('#').Append(mesh.GetInstanceId());
             foreach (int head in mesh.DrawPartIndices)
                 if (head < mesh.MeshParts.Count) id.Append('|').Append(materialOf(mesh.MeshParts[head].MaterialSlot)?.MaterialID ?? -1);
@@ -243,8 +297,11 @@ namespace Freefall.Graphics
 
             var draws = new List<Piece>();
             var materials = new List<Material>();
-            bool vegetation = false;
-            foreach (int part in mesh.LODs[0].MeshPartIndices.Concat(mesh.NonLodPartIndices ?? Array.Empty<int>()))
+            bool vegetation = false, upright = false;
+            IEnumerable<int> finest = mesh.LODs.Count > 0
+                ? mesh.LODs[0].MeshPartIndices.Concat(mesh.NonLodPartIndices ?? Array.Empty<int>())
+                : Enumerable.Range(0, mesh.MeshParts.Count);
+            foreach (int part in finest)
             {
                 if (part < 0 || part >= mesh.MeshParts.Count) continue;
                 var meshPart = mesh.MeshParts[part];
@@ -258,19 +315,26 @@ namespace Freefall.Graphics
                 draws.Add(new Piece(mesh, part, material, Matrix4x4.Identity, slot));
                 if (effect.Contains("foliage", StringComparison.OrdinalIgnoreCase)) vegetation = true;
             }
-            // Where its last LOD, the cards, would start (as PrefabShapes.Renderer.CoarseTerm)
-            var coarsest = mesh.LODs[^1];
-            var box = mesh.BoundingBox;
-            float handTerm = coarsest.ScreenSize > 0f && coarsest.ScreenSize < float.MaxValue
-                ? Vector3.Distance(box.Max, (box.Min + box.Max) * 0.5f) * mesh.LODBias / coarsest.ScreenSize : 0f;
-            if (draws.Count == 0 || handTerm <= 0f || string.IsNullOrEmpty(mesh.Guid))
+            // A tree (a chain of it is cards): it stands upright, and its cards never show: where they would start (as
+            // PrefabShapes.Renderer.CoarseTerm)
+            static bool IsCards(Material? m) => (m?.Effect?.Name ?? "").Contains("crossmesh", StringComparison.OrdinalIgnoreCase);
+            foreach (int head in mesh.DrawPartIndices)
+                if (head < mesh.MeshParts.Count && IsCards(materialOf(mesh.MeshParts[head].MaterialSlot))) upright = true;
+            float cardsTerm = 0f;
+            if (mesh.LODs.Count > 1 && mesh.LODs[^1] is { } coarsest && coarsest.ScreenSize > 0f && coarsest.ScreenSize < float.MaxValue
+                && coarsest.MeshPartIndices.Any(p => p >= 0 && p < mesh.MeshParts.Count && IsCards(materialOf(mesh.MeshParts[p].MaterialSlot))))
+            {
+                var box = mesh.BoundingBox;
+                cardsTerm = Vector3.Distance(box.Max, (box.Min + box.Max) * 0.5f) * mesh.LODBias / coarsest.ScreenSize;
+            }
+            if (draws.Count == 0 || string.IsNullOrEmpty(mesh.Guid))
             {
                 s_ofMesh[known] = null;
                 return null;
             }
 
             Impostor? impostor;
-            try { impostor = CaptureFrom(mesh.Name ?? "", mesh.Guid, draws, materials, vegetation, true, handTerm); }
+            try { impostor = CaptureFrom(mesh.Name ?? "", mesh.Guid, draws, materials, vegetation, upright, cardsTerm); }
             catch (Exception ex)
             {
                 Debug.LogWarning("Impostors", $"'{mesh.Name}': capture failed: {ex}");
@@ -281,19 +345,90 @@ namespace Freefall.Graphics
             return impostor;
         }
 
-        /// <summary>The far forest draws with it: its meshes' cards draw nothing from now on (counted).</summary>
+        /// <summary>The far forest draws with it (counted): its meshes' draws that have a tree of the far forest stop
+        /// where it takes over from now on (<see cref="Mesh.ImpostorTerm"/>), and whatever else draws those meshes as
+        /// an entity gets a tree of its own (World.LooseTrees).</summary>
         internal static void Hold(Impostor impostor)
         {
             if (impostor.Holds++ > 0) return;
-            foreach (var mesh in impostor.Meshes)
-                if (mesh.ImpostorHolds++ == 0) { mesh.ImpostorStandsIn = true; mesh.RegisterMeshParts(); }
+            foreach (var (mesh, scale) in impostor.Meshes)
+                if (mesh.HoldImpostor(impostor, scale, true)) World.LooseTrees.MeshHeld(mesh);
+        }
+
+        /// <summary>
+        /// Where the impostors take over changed (the view's lines, LODScale, <see cref="Magnify"/>): the meshes they
+        /// stand in for and the far forest's kinds take the new distance together, so neither leaves a gap.
+        /// <paramref name="rings"/>: the world cells' rings are made again too, for the view as it is now
+        /// (<see cref="SetReference"/>; every owner's cells are made again: a second or two in a large scene). A ring
+        /// that is not is only where a placement's instances end: past it the impostor shows whatever the view.
+        /// </summary>
+        public static void TermsChanged(bool rings)
+        {
+            if (rings) SetReference();
+            foreach (var impostor in All())
+                if (impostor.Holds > 0)
+                    foreach (var mesh in impostor.Meshes.Keys) mesh.RefreshImpostorTerm();
+            World.WorldCells.Forest.DescribeAgain();
+            if (rings) World.WorldCells.FarFormsChanged();
+        }
+
+        /// <summary>The view as it is now becomes the one the world cells' rings are made for (<see cref="RingLines"/>,
+        /// <see cref="RingLodFactor"/>). Whoever calls it has every owner's rings made again, or none are made yet (a
+        /// scene's load is starting).</summary>
+        public static void SetReference()
+        {
+            var camera = Components.Camera.Main;
+            if (camera?.Target == null) return;
+            float scale = MathF.Max(Engine.Settings.LODScale, 0.01f);
+            RingLines = MathF.Max(camera.Target.Height, 16) / scale;
+            RingLodFactor = scale * MathF.Sqrt(camera.FoVFactor > 0f ? camera.FoVFactor : 5.8284f);
+            s_referenceSet = true;
+            s_offFrames = 0;
+        }
+
+        private static bool s_referenceSet;
+        private static int s_offFrames;
+
+        // Frames the view must stay a fifth off the one the rings were made for before they are made again: a window
+        // dragged to another size, an options menu's slider on its way
+        private const int OffFrames = 120;
+
+        /// <summary>
+        /// The main view's lines over LODScale, once a frame (from <see cref="Pump"/>): what the hand-over distances
+        /// are worked out with. They are in the mesh registry and the far forest's kinds, which the GPU reads, so a
+        /// change (the view resized, another render scale or upscaler mode, LODScale) is written there when it is seen:
+        /// a comparison of two numbers a frame, since no one event says all of those.
+        /// </summary>
+        private static void TrackView()
+        {
+            var camera = Components.Camera.Main;
+            if (camera?.Target == null) return;
+            float lines = MathF.Max(camera.Target.Height, 16) / MathF.Max(Engine.Settings.LODScale, 0.01f);
+            if (MathF.Abs(lines - SharpLines) > 0.01f * SharpLines)
+            {
+                SharpLines = lines;
+                TermsChanged(rings: false);
+            }
+
+            // The rings were made for another view (its lines or LODScale; a zoom is a moment, and RingRoom is for it):
+            // made again once it has stayed
+            if (!s_referenceSet)
+            {
+                bool any = Count > 0;
+                SetReference();
+                if (any) TermsChanged(rings: true);
+            }
+            else if (MathF.Abs(lines - RingLines) > 0.2f * RingLines)
+            {
+                if (++s_offFrames >= OffFrames) TermsChanged(rings: true);
+            }
+            else s_offFrames = 0;
         }
 
         internal static void Release(Impostor impostor)
         {
             if (--impostor.Holds > 0) return;
-            foreach (var mesh in impostor.Meshes)
-                if (--mesh.ImpostorHolds == 0) { mesh.ImpostorStandsIn = false; mesh.RegisterMeshParts(); }
+            foreach (var (mesh, scale) in impostor.Meshes) mesh.HoldImpostor(impostor, scale, false);
             // Nothing draws with it any more (its last owner went, a scene was left): its atlases go. Asked for again,
             // it is read from the cache in a few milliseconds.
             Drop(impostor);
@@ -363,12 +498,16 @@ namespace Freefall.Graphics
             return Vector3.Normalize(new Vector3(p.X, p.Y, MathF.Max(1f - MathF.Abs(p.X) - MathF.Abs(p.Y), 0f)));
         }
 
-        // A view's texels a side by how large the thing is: what stands a few metres high is a few pixels where it
-        // hands over
+        // A view's texels a side by how large the thing is. The tile is how large on the screen the thing is where its
+        // impostor takes over (Magnify x the tile in pixels), so a smaller tile hands over later and leaves more of the
+        // mesh's LODs in use. A plant is never under half the full tile: a bush of 3.6 m with 64 texels takes over about
+        // 50 m off (1080 lines, 45 degrees), where its mesh would go to an eighth of its leaves, each three times the
+        // size; with 32 it was 100 m, past two more of those LODs (the user: "bad LODs (geometry clumps)").
         private static int TileFor(bool upright, float radius)
         {
             int full = upright ? UprightTile : FreeTile;
             float large = upright ? 6f : 3f;    // a tree stands 12 m and more; a rock of the kits is 6 m and more across
+            if (upright) return radius >= large ? full : Math.Max(full / 2, 16);
             return radius >= large ? full : radius >= large * 0.4f ? Math.Max(full / 2, 16) : Math.Max(full / 4, 16);
         }
 
@@ -408,7 +547,7 @@ namespace Freefall.Graphics
             var draws = new List<Piece>();
             var materials = new List<Material>();
             bool vegetation = false, upright = false;
-            float handTerm = 0f;
+            float cardsTerm = 0f;
             foreach (var rd in PrefabShapes.RenderersOf(prefab))
             {
                 if (!rd.Enabled || rd.Mesh == null) continue;
@@ -448,8 +587,8 @@ namespace Freefall.Graphics
                 // A tree, in leaf or bare (a snag): it has a crossmesh, so it stands upright and only turns about up
                 foreach (var (_, chainMaterial) in rd.Chains)
                     if ((chainMaterial.Effect?.Name ?? "").Contains("crossmesh", StringComparison.OrdinalIgnoreCase)) upright = true;
-                // Where its last LOD, the cards, would start: the impostor takes that LOD's place
-                if (rd.CoarseCards) handTerm = MathF.Max(handTerm, rd.CoarseTerm);
+                // Where its last LOD, the cards, would start: the impostor takes over no later than there
+                if (rd.CoarseCards) cardsTerm = MathF.Max(cardsTerm, rd.CoarseTerm);
             }
             if (draws.Count == 0)
             {
@@ -463,12 +602,12 @@ namespace Freefall.Graphics
             string source = prefab.Guid;
             var all = PrefabShapes.RenderersOf(prefab);
             if (all.Length == 1 && all[0].ToRoot.IsIdentity && !string.IsNullOrEmpty(all[0].Mesh?.Guid)) source = all[0].Mesh.Guid;
-            return CaptureFrom(prefab.Name ?? "", source, draws, materials, vegetation, upright, handTerm);
+            return CaptureFrom(prefab.Name ?? "", source, draws, materials, vegetation, upright, cardsTerm);
         }
 
         // The capture of what was gathered: bounds, the cache or the views, the atlases
         private static Impostor? CaptureFrom(string name, string sourceGuid, List<Piece> draws, List<Material> materials,
-            bool vegetation, bool upright, float handTerm)
+            bool vegetation, bool upright, float cardsTerm)
         {
             var watch = Stopwatch.StartNew();
             var device = Engine.Device;
@@ -505,10 +644,14 @@ namespace Freefall.Graphics
             {
                 Name = name, Frames = frames, Tile = tile, Hemi = hemi, Vegetation = vegetation,
                 Centre = centre, HalfWidth = halfWidth, HalfHeight = halfHeight, Depth = depth, Radius = radius,
-                HandTerm = handTerm,
+                CardsTerm = cardsTerm,
             };
 
-            foreach (var d in draws) impostor.Meshes.Add(d.Mesh);
+            foreach (var d in draws)
+            {
+                float scale = World.PrefabShapes.MaxAxisScale(d.World);
+                impostor.Meshes[d.Mesh] = impostor.Meshes.TryGetValue(d.Mesh, out float had) ? MathF.Min(had, scale) : scale;
+            }
 
             // From the cache, if nothing it is captured from was imported since
             string? key = CacheKeyOf(sourceGuid, impostor, materials);
@@ -1046,8 +1189,14 @@ namespace Freefall.Graphics
                         seenShare[i] = total > 0f ? (byte)Math.Clamp((int)MathF.Round(255f * seen / total), 0, 255) : (byte)255;
                     }
                 });
+                // A solid takes all of it. A plant takes PlantSkyShare of it, on top of all of what its own shaders wrote
+                // (a tree's canopy occlusion, a bush's leaf levels and its dark hull): with all of the sky share the
+                // far forest went dark and grey beside the real trees. Until 2026-11-28 the draw took half of the
+                // product instead, the plant's own occlusion with it: right on average for the trees, whose shade is
+                // in their leaves' colour, and a bush, whose shade is all in this channel, came out pale beside its mesh.
+                int share = plant ? (int)MathF.Round(255f * Math.Clamp(PlantSkyShare, 0f, 1f)) : 255;
                 for (int i = 0; i < seenShare.Length; i++)
-                    if (_filled[i]) shape[i * 4 + 3] = (byte)(shape[i * 4 + 3] * seenShare[i] / 255);
+                    if (_filled[i]) shape[i * 4 + 3] = (byte)(shape[i * 4 + 3] * (255 - (255 - seenShare[i]) * share / 255) / 255);
             }
 
             // Each empty texel next to filled ones takes their mean, a ring a pass, never across a view's edge

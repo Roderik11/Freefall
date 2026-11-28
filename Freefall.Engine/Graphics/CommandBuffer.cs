@@ -58,6 +58,9 @@ namespace Freefall.Graphics
         /// Left out of the sky captures and the shelter map (MeshRenderer.InSkyCaptures off): something that moves.
         /// </summary>
         public bool NoSkyCapture;
+        /// <summary>The instance has a tree of the far forest: it draws nothing from where its mesh's impostor takes
+        /// over (<see cref="DrawBucket.ImpostorCutBit"/>).</summary>
+        public bool ImpostorCut;
         /// <summary>
         /// The object's slot of the instance data buffer (InstanceData), the draw's InstanceDescriptor.CustomDataIdx.
         /// 0 = none of its own: the effect's defaults (Effect.DefaultInstanceSlot).
@@ -153,6 +156,12 @@ namespace Freefall.Graphics
         /// </summary>
         public const uint NoSkyCaptureBit = 0x20000000u;
         /// <summary>
+        /// Bit 28 of a staged subbatch ID: the instance has a tree of the far forest, so it draws nothing from where its
+        /// mesh's impostor is as sharp as the mesh would be (cull_instances.hlsl IMPOSTOR_CUT_BIT, MeshPartLod.HandK):
+        /// the LODs past that distance are never reached. A draw without it keeps its whole chain.
+        /// </summary>
+        public const uint ImpostorCutBit = 0x10000000u;
+        /// <summary>
         /// In a cull's skipBits (<see cref="InstanceBatch.CullShadowAll"/>): keep only the instances that have one of the other
         /// bits instead of leaving them out (cull_instances.hlsl SHADOW_ONLY_BITS): a ship's own cover map draws only what
         /// moves, <see cref="NoSkyCaptureBit"/> | this. Bit 0, a mesh part's, never a skip bit.
@@ -164,7 +173,7 @@ namespace Freefall.Graphics
         /// </summary>
         public const uint ShadowNoBones = 0x2u;
 
-        public void Add(Mesh mesh, int partIndex, Material material, MaterialBlock block, int transformSlot, uint boneBufferIdx = 0, bool lodManaged = false, bool noPointShadow = false, bool noSkyCapture = false)
+        public void Add(Mesh mesh, int partIndex, Material material, MaterialBlock block, int transformSlot, uint boneBufferIdx = 0, bool lodManaged = false, bool noPointShadow = false, bool noSkyCapture = false, bool impostorCut = false)
         {
             // Get or register MeshPartId (done during parallel Enqueue!)
             int meshPartId = mesh.GetMeshPartId(partIndex);
@@ -199,7 +208,7 @@ namespace Freefall.Graphics
 
             StageCore(DescriptorsHash, 20, descriptor);       // InstanceDescriptor: 20 bytes (5 uints)
             StageCore(SubbatchIdsHash, 4,  (uint)meshPartId | (lodManaged ? LodManagedBit : 0u) | (noPointShadow ? NoPointShadowBit : 0u)
-                                          | (noSkyCapture ? NoSkyCaptureBit : 0u)); // uint: 4 bytes
+                                          | (noSkyCapture ? NoSkyCaptureBit : 0u) | (impostorCut ? ImpostorCutBit : 0u)); // uint: 4 bytes
             UniqueMeshPartIds.Add(meshPartId);
             
             if(block == null) return;
@@ -388,7 +397,7 @@ namespace Freefall.Graphics
                     bucket = new DrawBucket();
                     buckets[drawCall.Key] = bucket;
                 }
-                bucket.Add(drawCall.Mesh, drawCall.MeshPartIndex, drawCall.Material, drawCall.MaterialBlock, drawCall.TransformSlot, drawCall.BoneBufferIdx, drawCall.LodManaged, drawCall.NoPointShadow, drawCall.NoSkyCapture);
+                bucket.Add(drawCall.Mesh, drawCall.MeshPartIndex, drawCall.Material, drawCall.MaterialBlock, drawCall.TransformSlot, drawCall.BoneBufferIdx, drawCall.LodManaged, drawCall.NoPointShadow, drawCall.NoSkyCapture, drawCall.ImpostorCut);
             }
 
             /// <summary>
@@ -811,7 +820,7 @@ namespace Freefall.Graphics
         /// add a new one. <paramref name="farTier"/>: an instance of the far tier's near side (DrawCall.FarTier), giving
         /// way at <paramref name="farProfile"/> (DrawCall.FarProfile).
         /// </summary>
-        public static void AddPersistent(DrawGroup group, Mesh mesh, int meshPartIndex, Material material, MaterialBlock materialBlock, int transformSlot, uint boneBufferIdx = 0, bool lodManaged = false, int instanceSlot = 0, bool farTier = false, int farProfile = 0, bool noPointShadow = false, bool noSkyCapture = false)
+        public static void AddPersistent(DrawGroup group, Mesh mesh, int meshPartIndex, Material material, MaterialBlock materialBlock, int transformSlot, uint boneBufferIdx = 0, bool lodManaged = false, int instanceSlot = 0, bool farTier = false, int farProfile = 0, bool noPointShadow = false, bool noSkyCapture = false, bool impostorCut = false)
         {
             var op = new PersistentOp
             {
@@ -829,6 +838,7 @@ namespace Freefall.Graphics
                     LodManaged = lodManaged,
                     NoPointShadow = noPointShadow,
                     NoSkyCapture = noSkyCapture,
+                    ImpostorCut = impostorCut,
                     InstanceSlot = instanceSlot,
                     FarTier = farTier,
                     FarProfile = (byte)(farProfile & (Graphics.FarTier.MaxProfiles - 1)),

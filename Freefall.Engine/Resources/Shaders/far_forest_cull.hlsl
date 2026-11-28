@@ -62,7 +62,8 @@ cbuffer FarForestView : register(b4)
     uint HiZTexture;            // the camera's Hi-Z pyramid (linear depth, farthest of 2x2); 0 = none
     float2 HiZSize;
     uint HiZMipCount;
-    float LodFactor;            // LODScale x sqrt(FoVFactor): x FarKind.HandTerm x a tree's scale = where its mesh's last LOD starts
+    float LodFactor;            // LODScale x sqrt(FoVFactor): x FarKind.HandTerm x a tree's scale = where its impostor takes over
+    float SmallPixels;          // a small kind's radius on screen below which its mesh would not be drawn (Mesh.LODCullScreenSize)
 };
 
 #include "far_forest.hlsli"
@@ -251,9 +252,16 @@ void CSCullTrees(uint3 group : SV_GroupID, uint gi : SV_GroupIndex)
             // In place of its mesh's last LOD: from just before that LOD would start, by its own distance
             float from = k.HandTerm * FarTreeScale(t) * LodFactor;
             float share = saturate((distance - FAR_LOD_FROM * from) / max((FAR_LOD_FULL - FAR_LOD_FROM) * from, 1.0));
-            // and past the ring its instances end at, whatever its LOD (far_forest.hlsli FAR_IMPOSTOR_RING)
-            if ((k.Impostor & FAR_IMPOSTOR_RING) != 0u)
-                share = max(share, (float)FarShare(TreeCell(c, t), k.Profile) / 127.0);
+            // and whole by where its mesh's instances end, whatever the view (far_forest.hlsli RingTerm)
+            if (k.RingTerm > 0.0)
+            {
+                float ring = k.RingTerm * FarTreeScale(t);
+                share = max(share, saturate((distance - 0.9 * ring) / max(0.1 * ring, 1.0)));
+            }
+            // A small thing ends where its mesh would: too small on screen (cull_instances.hlsl CullK), dithered out
+            // over the last of its way there. A tree or a large rock stays to MinPixels: it is the far land's look.
+            if ((k.Impostor & FAR_IMPOSTOR_SMALL) != 0u)
+                share = min(share, saturate((radius * PixelsPerMetre / distance - SmallPixels) / max(0.25 * SmallPixels, 0.01)));
             if (share <= 0.0) continue;
             bits = max((uint)(share * 255.0 + 0.5), 1u);
         }
@@ -358,12 +366,13 @@ void CSCullShadowTrees(uint3 group : SV_GroupID, uint gi : SV_GroupIndex)
         float grow = 1.0;
         if (k.HandTerm > 0.0)
         {
-            // In place of its mesh's last LOD: it casts from where the mesh stops, or from half way through the
-            // band of the ring its instances end at
+            // In its mesh's place: it casts from where the mesh stops, or from where its instances end
             bool casts = length(centre - CamPos) >= FAR_LOD_FULL * k.HandTerm * FarTreeScale(t) * LodFactor;
-            if (!casts && (k.Impostor & FAR_IMPOSTOR_RING) != 0u)
-                casts = FarShare(TreeCell(c, t), k.Profile) >= 64u;
+            if (!casts && k.RingTerm > 0.0)
+                casts = length(centre - CamPos) >= 0.95 * k.RingTerm * FarTreeScale(t);
             if (!casts) continue;
+            if ((k.Impostor & FAR_IMPOSTOR_SMALL) != 0u
+                && radius * PixelsPerMetre < SmallPixels * 1.125 * max(length(centre - CamPos), 1.0)) continue;   // half way through its dither
         }
         else
         {

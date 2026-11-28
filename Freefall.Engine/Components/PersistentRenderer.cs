@@ -380,9 +380,27 @@ namespace Freefall.Components
             if (Loose) World.LooseTrees.Moved();
         }
 
-        /// <summary>A tree outside the world cells with a tree of the far forest of its own (World.LooseTrees): it says
-        /// when it moves.</summary>
+        /// <summary>Outside the world cells with a tree of the far forest of its own (World.LooseTrees): it says when
+        /// it moves.</summary>
         internal bool Loose;
+
+        /// <summary>
+        /// Its draws keep their whole LOD chain, whoever holds an impostor of its mesh: a world cells' copy of a kind
+        /// without an impostor, which has no tree of the far forest to hand over to. Otherwise a MeshRenderer's draws
+        /// stop where its mesh's impostor takes over (DrawBucket.ImpostorCutBit, Mesh.ImpostorTerm): a copy's records
+        /// have trees of the far forest, and anything else gets one of its own (World.LooseTrees).
+        /// </summary>
+        internal bool NoImpostorCut
+        {
+            get => _noImpostorCut;
+            set
+            {
+                if (_noImpostorCut == value) return;
+                _noImpostorCut = value;
+                Invalidate();
+            }
+        }
+        private bool _noImpostorCut;
 
         /// <summary>Its draws were registered (true) or taken back (false). Main thread.</summary>
         protected virtual void DrawsChanged(bool drawn) { }

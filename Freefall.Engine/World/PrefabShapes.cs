@@ -87,6 +87,30 @@ namespace Freefall.World
             Matrix4x4.CreateScale(t.Scale) * Matrix4x4.CreateFromQuaternion(t.Rotation) * Matrix4x4.CreateTranslation(t.Position);
 
         private static readonly Dictionary<Prefab, Part[]> s_parts = new();
+        private static readonly HashSet<Prefab> s_wants = new();
+
+        /// <summary>A plant is given an impostor by Auto from this radius on (a bush; a grass cluster or a flower is
+        /// too small to be worth a picture and a tree of the far forest a placement).</summary>
+        public const float MinPlantRadius = 1f;
+
+        /// <summary>
+        /// What FarForm.Auto gives an impostor: a tree (its coarsest LOD is cards), a rock (a CliffRock shell), or a
+        /// bush: a renderer with a LOD chain whose finest LOD draws with a foliage effect, <see cref="MinPlantRadius"/>
+        /// or more in radius. Its impostor takes the mesh's place where it is sharp enough, so the chain's coarse LODs
+        /// are never drawn (the generated bushes' were clumps of large leaves).
+        /// </summary>
+        public static bool WantsImpostor(Prefab prefab)
+        {
+            if (!s_parts.ContainsKey(prefab)) Of(prefab);
+            return s_wants.Contains(prefab);
+        }
+
+        // A plant's effect (gbuffer_foliage, a project's OpaqueFoliage), as Impostors takes it
+        private static bool IsFoliage(Material? m)
+        {
+            string name = m?.Effect?.Name ?? "";
+            return name.Contains("foliage", StringComparison.OrdinalIgnoreCase);
+        }
         private static readonly Dictionary<Prefab, Renderer[]> s_renderers = new();
 
         public static Renderer[] RenderersOf(Prefab prefab)
@@ -103,6 +127,7 @@ namespace Freefall.World
         public static void Forget(Prefab prefab)
         {
             s_parts.Remove(prefab);
+            s_wants.Remove(prefab);
             s_renderers.Remove(prefab);
             s_live.Remove(prefab);
             s_stateful.Remove(prefab);
@@ -145,6 +170,7 @@ namespace Freefall.World
             var list = new List<Part>();
             var renderers = new List<Renderer>();
             string? live = null;
+            bool plant = false;
             var root = prefab.Instantiate();
             if (root != null)
             {
@@ -201,6 +227,11 @@ namespace Freefall.World
                     // distance, so they count as well)
                     var meshBox = mesh.BoundingBox;
                     float radius = Vector3.Distance(meshBox.Max, (meshBox.Min + meshBox.Max) * 0.5f) * MaxAxisScale(toRoot);
+                    // A bush: a plant with a LOD chain, large enough to be worth an impostor
+                    if (r.Enabled && mesh.LODs.Count > 1 && radius >= MinPlantRadius)
+                        foreach (int pi in mesh.LODs[0].MeshPartIndices)
+                            if (pi >= 0 && pi < mesh.MeshParts.Count && mesh.MeshParts[pi].Enabled && IsFoliage(MaterialOf(mesh.MeshParts[pi].MaterialSlot)))
+                                plant = true;
                     IEnumerable<int> coarseParts;
                     if (mesh.LODs.Count > 1)
                     {
@@ -238,6 +269,7 @@ namespace Freefall.World
                 root.Destroy();
             }
             parts = list.ToArray();
+            if (parts.Length > 0 || plant) s_wants.Add(prefab);
             s_parts[prefab] = parts;
             s_renderers[prefab] = renderers.ToArray();
             s_live[prefab] = root == null ? "nothing (the prefab made no entity)" : live;
