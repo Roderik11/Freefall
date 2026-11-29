@@ -223,7 +223,7 @@ namespace Freefall.Graphics
             public Matrix4x4 ShelterViewProjection;     // SkyCapture.Shelter: world → the top-down capture
             public uint ShelterDepth, ShelterSlice, TerrainPages; public float TerrainMaxHeight;
             public Vector3 TerrainOrigin; public uint BurstPlaces;    // StructuredBuffer<BurstPlace>: this frame's places (BurstAt)
-            public Vector2 TerrainSize; public uint WaterSlice; public float _pad1;   // SkyCapture.Water: the lakes' and rivers' slice
+            public Vector2 TerrainSize; public uint WaterSlice; public float SnowDrift;   // SkyCapture.Water: the lakes' and rivers' slice; Weather.SnowDrift (SnowEdge)
         }
 
         // Pool contents still to be copied into the grown buffers
@@ -641,7 +641,7 @@ namespace Freefall.Graphics
             bool depthCollision = collision == ParticleCollisionMode.Depth;
             _anyDepthCollision |= depthCollision;
             _anyVolumetric |= e.Volumetric && e.Lit && !mesh;
-            _anyWeather |= !mesh && (e.StopUnderCover || e.Shape == EmissionShape.Ground);
+            _anyWeather |= !mesh && (e.StopUnderCover || e.Shape is EmissionShape.Ground or EmissionShape.SnowEdge);
             _anyRain |= !mesh && e.Enabled && e.Water && e.Lit && e.EmitRateScale > 0f && e.EmitRate > 0f
                 && (e.StopUnderCover || e.Shape == EmissionShape.Ground);
 
@@ -820,7 +820,7 @@ namespace Freefall.Graphics
                 BoundsCenter = position + e.Gravity * (0.25f * life * life),
                 // Surf: born anywhere round the camera where the sea breaks, Ground on whatever surface lies under the sky
                 // there (roofs high over the emitter, a valley floor far below), so never culled as a whole (each particle is)
-                BoundsRadius = e.Shape is EmissionShape.Surf or EmissionShape.Ground ? 1e6f
+                BoundsRadius = e.Shape is EmissionShape.Surf or EmissionShape.Ground or EmissionShape.SnowEdge ? 1e6f
                     : shape + topSpeed * life + 0.25f * gravity * life * life + drift * life + particleRadius,
                 RenderMode = (uint)mode,
                 // A mesh takes only what moves it: how it looks is its material's
@@ -858,7 +858,7 @@ namespace Freefall.Graphics
 
             // Places whose particles may still live: the bounds take in their box (and its own place while what it let go
             // there may live), and how far what they were given carries them
-            if (entry.PlaceUntil >= _clock && e.Shape is not (EmissionShape.Surf or EmissionShape.Ground))
+            if (entry.PlaceUntil >= _clock && e.Shape is not (EmissionShape.Surf or EmissionShape.Ground or EmissionShape.SnowEdge))
             {
                 var lo = entry.PlaceMin;
                 var hi = entry.PlaceMax;
@@ -1121,6 +1121,7 @@ namespace Freefall.Graphics
                         TerrainOrigin = terrain.Origin,
                         TerrainSize = terrain.Size,
                         WaterSlice = SkyCapture.Water,
+                        SnowDrift = Weather.SnowDrift,
                         BurstPlaces = _places!.SrvIndex,
                     };
                 }

@@ -41,10 +41,13 @@ namespace Freefall.Graphics
         }
 
         /// <summary>Whether anything falls to draw this frame.</summary>
-        public static bool Due => Engine.Settings.PrecipitationLayers && (Rain > 0.002f || Weather.Snow > 0.002f);
+        public static bool Due => Engine.Settings.PrecipitationLayers && (Rain > 0.002f || Snow > 0.002f);
 
         /// <summary>The rain the layers draw: none while the rain is a field (RainField), whose boxes reach as far.</summary>
         private static float Rain => RainField.Enabled ? 0f : Weather.Rain;
+
+        /// <summary>The snow the layers draw: none while the snow is a field (SnowField), whose boxes reach as far.</summary>
+        private static float Snow => SnowField.Enabled ? 0f : Weather.Snow;
 
         /// <summary>
         /// Draw the layers over <paramref name="composite"/> (in NonPixelShaderResource on entry and on return); the
@@ -68,7 +71,7 @@ namespace Freefall.Graphics
             {
                 Shelter0 = shelter.L0, Shelter1 = shelter.L1, Shelter2 = shelter.L2,
                 ShelterMinY = shelter.MinY, ShelterRangeY = shelter.RangeY,
-                Rain = Rain, Snow = Weather.Snow,
+                Rain = Rain, Snow = Snow,
                 Wind = new Vector2(wind.X, wind.Z),
                 HazeKm = Weather.HazeKm,
                 RainDensity = Weather.RainDensity, RainFall = Weather.RainFallSpeed,

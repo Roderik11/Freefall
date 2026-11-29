@@ -49,9 +49,9 @@ namespace Freefall.Graphics
         private const int DropStride = 32;      // rain_field.hlsli RainDrop
         private const int SplashStride = 48;    // rain_field.hlsli RainSplash
 
-        /// <summary>Must match RainFrame in rain_field.hlsli (288 bytes).</summary>
+        /// <summary>Must match RainFrame in rain_field.hlsli (288 bytes). The snow field fills one too (SnowField).</summary>
         [StructLayout(LayoutKind.Sequential)]
-        private struct Frame
+        internal struct Frame
         {
             public Matrix4x4 ShelterVP;
             public uint ShelterDepth, ShelterSlice, WaterSlice, TerrainPages;

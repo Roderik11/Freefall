@@ -75,6 +75,9 @@ namespace Freefall.Components
         [ValueRange(0f, 0.2f)]
         public float SplashShare = 0.036f;
 
+        [Description("Snow blown off edges: an emitter of the SnowEdge shape, on while the wind lifts lying snow (Weather.SnowDrift; how much it throws is the shape's), kept at the camera")]
+        public ParticleEmitter PlumeEmitter;
+
         [Description("Emitter scaled by DustIntensity")]
         public ParticleEmitter DustEmitter;
 
@@ -126,7 +129,7 @@ namespace Freefall.Components
         private static readonly Comparison<WeatherZone> ByPriority = (a, b) => a.Priority.CompareTo(b.Priority);
 
         // Emitters we touched last frame, so we can reset their runtime overrides when unassigned
-        private ParticleEmitter _lastRain, _lastSnow, _lastHail, _lastDust, _lastSplash;
+        private ParticleEmitter _lastRain, _lastSnow, _lastHail, _lastDust, _lastSplash, _lastPlume;
 
         protected override void Awake()
         {
@@ -362,8 +365,10 @@ namespace Freefall.Components
             float falls = Graphics.Underwater.CameraUnder ? 0f : 1f;
             // The rain as a field (Graphics.RainField) makes the drops and their splashes itself: these two emitters rest
             float rainFalls = Graphics.RainField.Enabled ? 0f : falls;
+            // ... and the snow as a field (Graphics.SnowField) its flakes: the snow emitter rests too
+            float snowFalls = Graphics.SnowField.Enabled ? 0f : falls;
             DriveEmitter(ref _lastRain, RainEmitter, Graphics.Weather.Rain * rainFalls, FallWind(RainEmitter), camPos, EmitterHeight);
-            DriveEmitter(ref _lastSnow, SnowEmitter, Graphics.Weather.Snow * falls, FallWind(SnowEmitter), camPos, EmitterHeight);
+            DriveEmitter(ref _lastSnow, SnowEmitter, Graphics.Weather.Snow * snowFalls, FallWind(SnowEmitter), camPos, EmitterHeight);
             DriveEmitter(ref _lastHail, HailEmitter, Graphics.Weather.Hail * falls, FallWind(HailEmitter), camPos, EmitterHeight);
             // ... and the far layers past them hold as many drops, falling as fast (Weather.RainDensity and the rest)
             if (RainEmitter != null)
@@ -392,6 +397,8 @@ namespace Freefall.Components
             float groundY = _terrain != null ? _terrain.GetHeight(camPos) : camPos.Y - 1.7f;
             var dustAnchor = new Vector3(camPos.X, groundY, camPos.Z);
             DriveEmitter(ref _lastDust, DustEmitter, _current.DustIntensity, wind, dustAnchor, DustHeight);
+            // Snow blown off edges: the SnowEdge shape finds them round the camera and throws as much as the drift lifts
+            DriveEmitter(ref _lastPlume, PlumeEmitter, Graphics.Weather.SnowDrift > 0.001f ? 1f : 0f, wind, camPos, 0f);
         }
 
         private TerrainRenderer _terrain;
@@ -457,7 +464,8 @@ namespace Freefall.Components
             if (_lastHail != null) ReleaseEmitter(_lastHail);
             if (_lastDust != null) ReleaseEmitter(_lastDust);
             if (_lastSplash != null) ReleaseEmitter(_lastSplash);
-            _lastRain = _lastSnow = _lastHail = _lastDust = _lastSplash = null;
+            if (_lastPlume != null) ReleaseEmitter(_lastPlume);
+            _lastRain = _lastSnow = _lastHail = _lastDust = _lastSplash = _lastPlume = null;
         }
 
         private static void ReleaseEmitter(ParticleEmitter emitter)
@@ -479,6 +487,7 @@ namespace Freefall.Components
             if (_lastHail != null) ReleaseEmitter(_lastHail);
             if (_lastDust != null) ReleaseEmitter(_lastDust);
             if (_lastSplash != null) ReleaseEmitter(_lastSplash);
+            if (_lastPlume != null) ReleaseEmitter(_lastPlume);
         }
     }
 }

@@ -56,7 +56,7 @@ cbuffer ParticleFrame : register(b1)
     uint BurstPlacesIdx;                    // StructuredBuffer<BurstPlace>: this frame's places (BurstAt), read only for an emitter with Places
     float2 TerrainSize;
     uint WaterSlice;                        // the captures' top-down slice of the lakes' and rivers' surfaces alone; 0 = none
-    float _framePad1;
+    float SnowDrift;                        // Weather.SnowDrift: how much lying snow the wind lifts (SHAPE_SNOW_EDGE)
 };
 
 SamplerState LinearClampSampler : register(s2);
@@ -118,6 +118,7 @@ struct ParticleCascade
 #define SHAPE_CONE       5
 #define SHAPE_SURF       6
 #define SHAPE_GROUND     7
+#define SHAPE_SNOW_EDGE  8
 
 #define DIR_DIRECTIONAL  0
 #define DIR_RADIAL       1
@@ -702,19 +703,67 @@ bool spawn_ground(ParticleEmitter e, uint seed, inout ParticleCore p, out bool o
     return true;
 }
 
+// Shape SnowEdge: snow blown off the edges by the wind, as the surf's mist is born where a wave breaks (spawn_surf). A
+// candidate place is picked round the camera (ShapeExtents.xz half sizes) and the surface the sky sees decides whether
+// anything is born: an edge the wind blows over, where the surface falls away downwind (a cliff's top, a ridge, a
+// roof's eave, a wall's top) and nothing stands higher just upwind, more the deeper the drop and the more lying snow the
+// wind lifts (SnowDrift). Born just past the edge, a little over it, and carried off by the wind (the emitter's Wind,
+// which the EnvironmentController sets to the weather's) plus SpeedRange up. Not on water. False = no candidate was
+// used (the slot stays dead)
+#define EDGE_TRIES 16           // places a slot tries: edges are thin lines across the square
+#define EDGE_PROBE 1.5          // m downwind and upwind the surface is asked for
+#define EDGE_DROP 0.6           // m it must fall away downwind for snow to be blown off ...
+#define EDGE_FULL 3.0           // ... and how far for the most
+#define EDGE_SHELTER 0.3        // m something just upwind may stand higher and still leave the edge in the wind
+bool spawn_snow_edge(ParticleEmitter e, uint seed, inout ParticleCore p)
+{
+    float wl = length(e.Wind.xz);
+    if (SnowDrift <= 0.0 || wl < 0.5)
+        return false;
+    float2 way = e.Wind.xz / wl;
+    float2 xz = 0;
+    float height = 0;
+    bool found = false;
+    [loop]
+    for (uint attempt = 0; attempt < EDGE_TRIES && !found; attempt++)
+    {
+        uint s = seed + attempt * 7u;
+        xz = CameraPosition.xz + (float2(rand01(s), rand01(s + 1u)) * 2.0 - 1.0) * e.ShapeExtents.xz;
+        bool sea;
+        if (!SurfaceUnderSky(xz, height, sea) || sea || LakeOrRiverAt(xz, height))
+            continue;
+        float below, above;
+        bool seaBelow, seaAbove;
+        if (!SurfaceUnderSky(xz + way * EDGE_PROBE, below, seaBelow))
+            continue;
+        if (SurfaceUnderSky(xz - way * EDGE_PROBE, above, seaAbove) && above > height + EDGE_SHELTER)
+            continue;
+        float chance = SnowDrift * smoothstep(EDGE_DROP, EDGE_FULL, height - below);
+        found = rand01(s + 2u) < chance;
+    }
+    if (!found)
+        return false;
+    p.Position = float3(xz.x + way.x * 0.3, height + rand_range(0.05, 0.4, seed + 3u), xz.y + way.y * 0.3);
+    float carried = rand_range(0.4, 0.9, seed + 4u);
+    p.Velocity = float3(e.Wind.x * carried, rand_range(e.SpeedRange.x, e.SpeedRange.y, seed + 5u), e.Wind.z * carried);
+    return true;
+}
+
 // ringPos: the slot's place in the frame's emission (Jets picks a jet by it); atPlace: born at a burst's place of its own
 // (BurstAt), as if the emitter stood there turned by its rotation, with its velocity
 void spawn(ParticleEmitter e, uint seed, uint ringPos, bool atPlace, BurstPlace place, out ParticleCore p, out ParticleVisual v)
 {
     [branch]
-    if (e.Shape == SHAPE_SURF || e.Shape == SHAPE_GROUND)
+    if (e.Shape == SHAPE_SURF || e.Shape == SHAPE_GROUND || e.Shape == SHAPE_SNOW_EDGE)
     {
         p.Age = 0.0;
         p.Position = e.Position;
         p.Velocity = 0.0;
         p.Lifetime = max(0.01, e.Lifetime * rand_range(1.0 - e.LifetimeRandomness, 1.0 + e.LifetimeRandomness, seed + 3u));
         bool onWater = false;
-        bool born = e.Shape == SHAPE_SURF ? spawn_surf(e, seed + 300u, p) : spawn_ground(e, seed + 300u, p, onWater);
+        bool born = e.Shape == SHAPE_SURF ? spawn_surf(e, seed + 300u, p)
+                  : e.Shape == SHAPE_SNOW_EDGE ? spawn_snow_edge(e, seed + 300u, p)
+                  : spawn_ground(e, seed + 300u, p, onWater);
         if (!born)
             p.Lifetime = 0.0;                                       // nothing breaking or nothing known here: the slot stays dead
         v.SizeScale = rand_range(1.0 - e.SizeRandomness, 1.0 + e.SizeRandomness, seed + 5u);

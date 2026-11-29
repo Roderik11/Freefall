@@ -51,7 +51,7 @@ cbuffer Params : register(b4)
     uint3 GridSize;                             // froxels across, down, slices
     float ExposureRatio;                        // this frame's exposure / last frame's: the history is pre-exposed
     float2 TileUV;                              // a froxel's width and height as a share of the screen
-    float _fogPad0;
+    float SnowDrift;                            // Weather.SnowDrift: blowing snow, a haze of it near the ground, 0..1
     float _fogPad;
 };
 
@@ -61,6 +61,70 @@ cbuffer Params : register(b4)
 #include "particle_common.hlsli"
 
 #define FOG_SLICES 64           // VolumetricFog.Slices
+
+// Blown snow near the ground (Params.SnowDrift, CSFogScatter)
+#define DRIFT_HAZE_PER_KM 160.0 // its scattering at the ground at full drift, per km (white: as much scattered as stopped)
+#define DRIFT_HAZE_SCALE 0.5    // m: it thins by e every this far up ...
+#define DRIFT_HAZE_TOP 3.0      // ... and is gone this far up
+#define DRIFT_HAZE_STREAM 0.8   // its gusts come down the wind at this share of its speed
+#define DRIFT_HAZE_G 0.5        // its forward scattering (ice grains, as the snow flakes)
+#define DRIFT_HAZE_LOOP 3600.0  // s: the clock its gusts run on wraps
+
+float DriftHazeHash(float2 c) { return frac(sin(dot(c, float2(127.1, 311.7))) * 43758.5453); }
+
+// Smooth value noise, 0..1
+float DriftHazeNoise(float2 p)
+{
+    float2 i = floor(p), f = p - i;
+    f = f * f * (3.0 - 2.0 * f);
+    return lerp(lerp(DriftHazeHash(i), DriftHazeHash(i + float2(1, 0)), f.x),
+                lerp(DriftHazeHash(i + float2(0, 1)), DriftHazeHash(i + float2(1, 1)), f.x), f.y);
+}
+// The ground fog in banks drifting down the wind (CSFogScatter): the preset's fog (atmosphere_common.hlsli SampleAtmMedium,
+// an even layer thinning upward) made denser and thinner in banks, as the blown snow's haze has its gusts. Only in this
+// volume: its density times a factor whose mean is 1, fading to 1 before the volume hands over to the aerial perspective,
+// so the air past it (even, as the aerial perspective has it) goes on from the same mean
+#define FOG_BANK_LENGTH 26.0    // m: a bank's length along the wind ...
+#define FOG_BANK_WIDTH 14.0     // ... across it ...
+#define FOG_BANK_HEIGHT 6.0     // ... and up: banks lie in sheets
+#define FOG_BANK_SWING 0.75     // how far the density swings either way of its mean (0..1)
+#define FOG_BANK_STREAM 0.6     // the banks come down the wind at this share of its speed (the small ones a little faster)
+#define FOG_BANK_FADE_FROM 0.55 // share of the range at which the banks start giving way to the even fog ...
+#define FOG_BANK_FADE_TO 0.85   // ... and are gone (the handover to the aerial perspective starts at 0.9)
+
+float FogBankHash(float3 c) { return frac(sin(dot(c, float3(127.1, 311.7, 74.7))) * 43758.5453); }
+
+// Smooth value noise, 0..1
+float FogBankNoise(float3 p)
+{
+    float3 i = floor(p), f = p - i;
+    f = f * f * (3.0 - 2.0 * f);
+    float a = lerp(lerp(FogBankHash(i), FogBankHash(i + float3(1, 0, 0)), f.x),
+                   lerp(FogBankHash(i + float3(0, 1, 0)), FogBankHash(i + float3(1, 1, 0)), f.x), f.y);
+    float b = lerp(lerp(FogBankHash(i + float3(0, 0, 1)), FogBankHash(i + float3(1, 0, 1)), f.x),
+                   lerp(FogBankHash(i + float3(0, 1, 1)), FogBankHash(i + float3(1, 1, 1)), f.x), f.y);
+    return lerp(a, b, f.z);
+}
+
+// The factor on the ground fog's density at a place (world), its mean 1. Two sizes of bank going at slightly different
+// speeds, so they pass through each other and change shape instead of sliding by whole; their sum's contrast raised
+// symmetrically round its middle, which keeps the mean
+float FogBanks(float3 worldPos, float viewDepth)
+{
+    float fade = 1.0 - smoothstep(FOG_BANK_FADE_FROM, FOG_BANK_FADE_TO, viewDepth / FogRange);
+    if (fade <= 0.0)
+        return 1.0;
+    float wl = length(WindDirection.xz);
+    float2 way = wl > 0.5 ? WindDirection.xz / wl : float2(1.0, 0.0);
+    float t = fmod(Time, DRIFT_HAZE_LOOP);
+    float along = dot(worldPos.xz, way), across = dot(worldPos.xz, float2(-way.y, way.x));
+    float3 size = float3(FOG_BANK_LENGTH, FOG_BANK_HEIGHT, FOG_BANK_WIDTH);
+    float big = FogBankNoise(float3(along - t * WindStrength * FOG_BANK_STREAM, worldPos.y, across) / size);
+    float small = FogBankNoise(float3(along - t * WindStrength * FOG_BANK_STREAM * 1.3, worldPos.y, across) / (0.4 * size) + 31.7);
+    float n = smoothstep(0.2, 0.8, 0.65 * big + 0.35 * small);
+    return 1.0 + FOG_BANK_SWING * (2.0 * n - 1.0) * fade;
+}
+
 // The air closer to a light than this (m²) takes the light it gets there: a froxel's sample can sit in the flame itself,
 // where 1 / d² would make single samples flare (the flame or the lamp glass hides that air anyway)
 #define FOG_POINT_LIGHT_MIN_D2 0.25
@@ -318,7 +382,7 @@ float SmokePhase(float g, float cosTheta)
 
 float SmokeShadow(FroxelSmoke smoke, float3 relPos, float3 ray)
 {
-    if (smoke.Scattering <= 0.0)
+    if (smoke.Scattering <= 0.0 || DensityUAVIdx == 0)     // the blown snow alone (no smoke this frame): nothing to march
         return 1.0;
     RWByteAddressBuffer density = ResourceDescriptorHeap[DensityUAVIdx];
     float3 stepRay = ray * (1.0 / SMOKE_SHADOW_STEPS);
@@ -440,6 +504,18 @@ void CSFogScatter(uint3 id : SV_DispatchThreadID, uint groupIndex : SV_GroupInde
     float3 posKm = float3(0, AtmosphereViewHeight(A, CamPos.y), 0) + relPos * 0.001;
     posKm.y = max(posKm.y, A.BottomRadius + 0.001);
     AtmMedium medium = SampleAtmMedium(posKm, A);
+    // The ground fog in banks (FogBanks): its share of the medium times the banks' factor
+    if (dot(A.FogExtinction, 1.0) > 0.0)
+    {
+        float banks = FogBanks(worldPos, viewDepth) - 1.0;
+        if (banks != 0.0)
+        {
+            float fog = banks * exp(A.FogExpScale * max(length(posKm) - A.BottomRadius, 0.0));
+            medium.scatteringMie += fog * A.FogScattering;
+            medium.scattering += fog * A.FogScattering;
+            medium.extinction = max(medium.extinction + fog * A.FogExtinction, 1e-7);
+        }
+    }
 
     // Volumetric particles (smoke) injected into this froxel: grey, with their own phase
     FroxelSmoke smoke = (FroxelSmoke)0;
@@ -458,6 +534,30 @@ void CSFogScatter(uint3 id : SV_DispatchThreadID, uint groupIndex : SV_GroupInde
     // Under the terrain (in a cave, inside a hill) neither the sun nor the sky; past the meshes (walls, roofs, crowns)
     // only the share of the sky that they leave, never less than the light bouncing in (SkyCaptureBounce)
     TerrainCover terrain = LoadTerrainCover();
+
+    // Blown snow (Weather.SnowDrift): over lying snow in a wind a haze of it near the ground, most in the lowest half
+    // metre and thinning upward, in gusts that come down the wind. It is the air's, so it flows over every edge and down
+    // every slope as the ground goes (the streamers on the snow are the decal pass's, the plumes off edges particles)
+    if (SnowDrift > 0.0 && terrain.Pages != 0)
+    {
+        float above = worldPos.y - TerrainHeightAt(terrain, AtmosphereLinearClamp, worldPos.xz);
+        if (above > -0.5 && above < DRIFT_HAZE_TOP)
+        {
+            float wl = length(WindDirection.xz);
+            float2 way = wl > 0.5 ? WindDirection.xz / wl : float2(1.0, 0.0);
+            float t = fmod(Time, DRIFT_HAZE_LOOP);
+            float2 q = float2(dot(worldPos.xz, way) - t * WindStrength * DRIFT_HAZE_STREAM, dot(worldPos.xz, float2(-way.y, way.x)));
+            float gust = 0.65 * DriftHazeNoise(q / float2(7.0, 3.5)) + 0.35 * DriftHazeNoise(q / float2(2.5, 1.2) + 17.3);
+            float sigma = DRIFT_HAZE_PER_KM * SnowDrift * exp(-max(above, 0.0) / DRIFT_HAZE_SCALE)
+                        * smoothstep(0.2, 0.8, gust) * saturate((above + 0.5) * 4.0);
+            float before = smoke.Scattering;
+            smoke.Scattering += sigma;
+            smoke.G = (smoke.G * before + DRIFT_HAZE_G * sigma) / max(smoke.Scattering, 1e-6);
+            medium.scattering += sigma;
+            medium.extinction += sigma;
+        }
+    }
+
     float open = TerrainOpenAt(terrain, AtmosphereLinearClamp, worldPos, float3(0, 1, 0), TerrainTolerance(length(relPos)));
     float fogMeshes = open > 0.0 ? FogMeshSkyVisibility(A, worldPos) : 0.0;
     open = RoofedOpen(terrain, AtmosphereLinearClamp, worldPos, open, fogMeshes);

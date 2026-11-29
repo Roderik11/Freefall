@@ -229,6 +229,28 @@ namespace Freefall.Graphics
         public static float PuddleFill { get; private set; }
         public static float SnowCover { get; private set; }
 
+        /// <summary>The wind near the ground (m/s) at which it starts to lift lying snow, and at which it lifts all it can.</summary>
+        public const float DriftFrom = 4f, DriftFull = 14f;
+
+        /// <summary>
+        /// Blowing snow: how much lying snow the wind lifts and drives along round the camera, 0..1: the snow cover under
+        /// the camera (<see cref="SnowCover"/>) × the wind near the ground (<see cref="Wind.Local"/>) from
+        /// <see cref="DriftFrom"/> to <see cref="DriftFull"/> m/s, smoothly. Snow need not be falling: a gale over old snow is a
+        /// ground blizzard. The fog volume draws it as a haze near the ground (volumetric_fog_cs.hlsl), the particles'
+        /// SnowEdge shape as plumes off the edges the wind blows over (an EnvironmentController's PlumeEmitter). Streamers
+        /// painted on the snow were tried and dropped: on the surface they read as paint. Docs: atmospheric_effects/weather.md §3.
+        /// </summary>
+        public static float SnowDrift
+        {
+            get
+            {
+                var w = Wind.Local;
+                float speed = MathF.Sqrt(w.X * w.X + w.Z * w.Z);
+                float t = Math.Clamp((speed - DriftFrom) / (DriftFull - DriftFrom), 0f, 1f);
+                return Math.Clamp(SnowCover, 0f, 1f) * t * t * (3f - 2f * t);
+            }
+        }
+
         /// <summary>
         /// How much snow has fallen on the ground under the camera since start, 1 per FallenSeconds of the heaviest snow
         /// (what laid SnowCover 0 → 1 until the cover was sped up); only grows. A footprint keeps the value it was made at,

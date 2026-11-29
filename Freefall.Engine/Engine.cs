@@ -1144,6 +1144,30 @@ namespace Freefall
          public float RainSplashLife { get; set; } = 0.34f;
 
          /// <summary>
+         /// The snow as a field (Graphics.SnowField): a lattice of flakes fixed in the world that the camera moves through,
+         /// in boxes round it, swaying and carried by the whole wind, ending on what they fall onto. Off: the snow emitter an
+         /// EnvironmentController drives and the far layers' snow, as before 2026-11-29.
+         /// </summary>
+         [System.ComponentModel.Description("Snow as a field of flakes fixed in the world round the camera, carried by the whole wind (a blizzard flies nearly level). Off: the scene's snow emitter and the far layers")]
+         public bool SnowField { get; set; } = true;
+
+         /// <summary>The snow field's boxes round the camera, each three times the one inside it (1-4).</summary>
+         [System.ComponentModel.Description("Snow field: boxes of flakes round the camera, each three times the size of the one inside it and holding as many flakes (1-4)")]
+         public int SnowFieldCascades { get; set; } = 3;
+
+         /// <summary>Flakes in each of the snow field's boxes in the heaviest snow.</summary>
+         [System.ComponentModel.Description("Snow field: flakes in each box in the heaviest snow")]
+         public int SnowFieldFlakes { get; set; } = 65536;
+
+         /// <summary>Half the width of the snow field's first box, metres.</summary>
+         [System.ComponentModel.Description("Snow field: half the width of the box nearest the camera, in metres")]
+         public float SnowFieldExtent { get; set; } = 8f;
+
+         /// <summary>The height of the snow field's first box, metres.</summary>
+         [System.ComponentModel.Description("Snow field: the height of the box nearest the camera, in metres")]
+         public float SnowFieldHeight { get; set; } = 12f;
+
+         /// <summary>
          /// The camera in the water (Graphics.Underwater, underwater_cs.hlsl): what it sees fades into the water's own
          /// light with the distance, things down there take less light the deeper they lie, and a waterline runs across the
          /// picture where the eye is half in. Off, the water is only seen from above.

@@ -26,8 +26,11 @@ namespace Freefall.Components
         Box,         // Box of ShapeExtents (half sizes)
         Cone,        // Disc of ShapeRadius; velocity fans outward by ConeAngle
         Surf,        // Where the ocean's surf breaks, within ShapeExtents.XZ of the camera (SurfMist; particle_compute.hlsl)
-        Ground       // On whatever the sky sees within ShapeExtents.XZ of the emitter: the highest mesh (a roof, a street, a
+        Ground,      // On whatever the sky sees within ShapeExtents.XZ of the emitter: the highest mesh (a roof, a street, a
                      // crown) or the terrain (the sky captures' top-down view); rain's splashes
+        SnowEdge     // Where the wind blows lying snow off an edge, within ShapeExtents.XZ of the camera: a place whose surface
+                     // falls away downwind (a cliff's top, a ridge, a roof's eave, a wall), as much as Weather.SnowDrift
+                     // lifts; born at the edge and carried off by the wind (an EnvironmentController's PlumeEmitter)
     }
 
     /// <summary>How the initial velocity direction is chosen.</summary>
