@@ -40,6 +40,7 @@ cbuffer PushConstants : register(b3)
 #include "common.fx"
 #include "atmosphere_common.hlsli"
 #include "decals.hlsli"
+#include "climate.hlsli"
 #include "decal_settings.hlsli"
 #include "weather_cover.hlsli"
 #include "weather_frames.hlsli"
@@ -683,8 +684,9 @@ float3 TerrainNormal(DecalFrame f, float2 xz)
 // hull: how wet a ship's hull is here from the water that reached up its side (x), how much of a running film is on it
 // (y) and where its drops stand (z) with their gloss (w; HullWetness), wet as the rain makes it, in the open or not.
 // space: what the snow's pattern is laid in (WeatherSpaceOf): the world, or a moving thing it rides with
-void ApplyWeather(DecalFrame f, float3 rel, float3 geo, uint surfaceClass, float open, float normalVariance, float4 hull,
-                  WeatherSpace space, inout Surface s)
+// snowCover: how much snow lies at this place in the open, by its own cold (climate.hlsli SnowCoverAt)
+void ApplyWeather(DecalFrame f, float3 rel, float3 geo, uint surfaceClass, float open, float snowCover, float normalVariance,
+                  float4 hull, WeatherSpace space, inout Surface s)
 {
     float hullWet = hull.x;
     // Emissive pixels (lamp glass, windows) hold their light in the albedo: left as they are
@@ -710,7 +712,7 @@ void ApplyWeather(DecalFrame f, float3 rel, float3 geo, uint surfaceClass, float
     // deepens it fills down into the joints and hollows and buries them. Only what faces up; not on characters (they
     // move). A noise alone made random patches (user, 2026-10-22: "shouldnt it accumulate on the height spots first")
     float snow = 0.0;
-    float cover = saturate(f.SnowCover) * open;      // less falls where it is partly sheltered
+    float cover = saturate(snowCover) * open;        // less falls where it is partly sheltered
     if (cover > 0.0 && surfaceClass != 3u)
     {
         float up = smoothstep(0.35, 0.85, lerp(N.y, geo.y, cover)) * smoothstep(0.2, 0.6, geo.y);
@@ -943,12 +945,28 @@ void CSDecals(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : S
 
     // A mesh that follows a frame (a ship, a cart): the weather's pattern on it and its cover ride with it. Its transform
     // slot from EntityId (part in bits 0-7, slot in 8-29), looked up only while there is weather
+    // The weather at this place: what the camera's has left on open surfaces (wet, puddles, the rain's rings) and the
+    // snow by the place's own cold (climate.hlsli): a cold land is white while the camera stands in a dry one, and no
+    // snow reaches a warm one from a snowfall elsewhere. Where none of it reaches the pixel its cover is not looked up
+    float snowHere = 0.0;
+    bool weatherHere = false;
+    if (f.WeatherOn != 0u)
+    {
+        snowHere = SnowCoverAt(f.ClimateMap, f.ClimateRect, f.ClimateNow, LinearClamp, rel + CamPos, f.SnowCover,
+                               f.SnowUniform != 0u);
+        // None on the seabed: the sea is no WaterBody, so the cover map does not hold its surface. A cold land's snow
+        // shone white through its coast's shallows
+        if (rel.y + CamPos.y < f.SeaLevel)
+            snowHere = 0.0;
+        weatherHere = snowHere > 0.0 || f.Wetness > 0.001 || f.PuddleFill > 0.001 || f.Rain > 0.001;
+    }
+
     WeatherSpace space = WorldWeatherSpace();
-    if (surfaceClass == 0u && f.WeatherOn != 0u && WeatherFramesIdx != 0)
+    if (surfaceClass == 0u && weatherHere && WeatherFramesIdx != 0)
         space = WeatherSpaceOf((entityId & 0x3FFFFFFFu) >> 8);
 
     // The weather reaches puddles and surfaces alike: a puddle under a stall's roof stays dry, no rings under an eave
-    float open = f.WeatherOn != 0u ? SurfaceOpenness(f, rel, geo, surfaceClass, s.Data.a, space) : 1.0;
+    float open = weatherHere ? SurfaceOpenness(f, rel, geo, surfaceClass, s.Data.a, space) : 1.0;
     if (g_TileAny != 0u)
     {
         for (uint w2 = 0; w2 < words; w2++)
@@ -974,7 +992,7 @@ void CSDecals(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : S
         hull = HullWetness(rel + CamPos, hullN);
     }
     // (also where footprints lie in dry weather: what they do there is the ground's to say)
-    if (f.WeatherOn != 0u || s.Print > 0.0 || hull.x > 0.0)
+    if (weatherHere || s.Print > 0.0 || hull.x > 0.0)
     {
         // (vegetation: its own dome normal, gbuffer_foliage.fx / gbuffer_crossmesh.fx: the depth's normal of a far tree's
         // vertical cards pointed sideways, and the snow stopped a few hundred metres out, far trees stood green)
@@ -994,7 +1012,7 @@ void CSDecals(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : S
             // points down. The G-buffer's normal cannot say so: two-sided cards, and the dome normal faces up on both
             open *= smoothstep(-0.5, -0.15, geo.y);
         }
-        ApplyWeather(f, rel, largeN, surfaceClass, open, NormalVariance(gtid.xy, before.Normal.xyz), hull, space, s);
+        ApplyWeather(f, rel, largeN, surfaceClass, open, snowHere, NormalVariance(gtid.xy, before.Normal.xyz), hull, space, s);
     }
 
     if (any(s.Albedo != before.Albedo))

@@ -47,8 +47,123 @@ namespace Freefall.Graphics
         /// 0..1: how much of what falls at <paramref name="height"/> (m above sea level) is snow: all of it over the
         /// freezing level, none under its <see cref="MeltDepth"/>, sleet in between.
         /// </summary>
-        public static float SnowShareAt(float height) =>
-            Math.Clamp((height - (Clouds.Settings.FreezingLevel - MeltDepth)) / MeltDepth, 0f, 1f);
+        public static float SnowShareAt(float height) => SnowShareAt(height, Clouds.Settings.FreezingLevel);
+
+        /// <summary>As <see cref="SnowShareAt(float)"/>, for a freezing level given (m above sea level).</summary>
+        public static float SnowShareAt(float height, float freezingLevel) =>
+            Math.Clamp((height - (freezingLevel - MeltDepth)) / MeltDepth, 0f, 1f);
+
+        /// <summary>
+        /// The freezing level at a place (m above sea level): its climate's (ClimateMap: the biomes' climates by where
+        /// they lie), the camera's where no biome names one. Any thread.
+        /// </summary>
+        public static float FreezingLevelAt(Vector3 place) => ClimateMap.FreezingLevelAt(place);
+
+        /// <summary>
+        /// How much snow lies at a place whose freezing level is <paramref name="freezingLevel"/> (0..1), of
+        /// <paramref name="laid"/>, what the weather has laid of late (0..1): it stands at <paramref name="standsAt"/>
+        /// (the place's climate's: Climate.StandingSnow, ClimateMap.StandingAt) from
+        /// <see cref="StandsOver"/> metres above the freezing level and gives out down to <see cref="LingersUnder"/> below
+        /// it (a cold land is white whatever fell lately; on a mountain the line climbs and sinks with the season and the
+        /// spells), and what was laid lies on top where what falls there is snow, up to the full cover. climate.hlsli
+        /// SnowLying is the same.
+        /// </summary>
+        public static float SnowLying(float height, float freezingLevel, float laid, float standsAt = StandsAt)
+        {
+            float standing = standsAt * SmoothStep(-LingersUnder, StandsOver, height - freezingLevel);
+            float cold = Math.Clamp(2f * SnowShareAt(height, freezingLevel), 0f, 1f);
+            // The fresh snow on top of what stands, filling what that left open: a fall shows from its first minute
+            return standing + (1f - standing) * laid * cold;
+        }
+
+        /// <summary>Metres over the freezing level at which the standing snow is whole (climate.hlsli SNOW_STANDS_OVER).</summary>
+        public const float StandsOver = 250f;
+
+        /// <summary>
+        /// The cover the standing snow reaches where no climate says it (nothing drives the sky); with one it is the
+        /// climate's own number, by place (Climate.StandingSnow, default this; ClimateMap.StandingAt). A solid cover in
+        /// which the relief, the grass's tips and the trees' inner boughs still show, not the blanket of 1 that buries
+        /// them. A snowfall lays the rest on top and it settles back (<see cref="SettleSeconds"/>). At 1 a cold land had
+        /// nothing left for a fall to change (user, 2026-11-29: "so there is still some change happening when its
+        /// actually snowing"); the dwarf lands at 0.7 were still "too much snow by default" and 0.4 "too low": their
+        /// climate has 0.55.
+        /// </summary>
+        public const float StandsAt = 0.7f;
+
+        /// <summary>
+        /// Metres under the freezing level down to which some snow still lies (SNOW_LINGERS_UNDER): what lingers into
+        /// the thaw. Wide on purpose: a cold land ends within a kilometre here, where the real one takes a hundred, so at
+        /// 250 m the snow ended at a line 60 m wide along the biome's edge.
+        /// </summary>
+        public const float LingersUnder = 1000f;
+
+        /// <summary>The most <see cref="SnowPatches"/> moves the freezing level (m; SNOW_PATCH_LEVEL).</summary>
+        public const float PatchLevel = 500f;
+
+        /// <summary>
+        /// What the lie of the land does to where snow stays, as metres on the freezing level: patches some 200 m and
+        /// 60 m across, so where the snow gives out it breaks into fields and patches instead of ending at a line.
+        /// climate.hlsli SnowPatches is the same pattern: a step sounds as the ground under it shows.
+        /// </summary>
+        public static float SnowPatches(float x, float z) =>
+            0.7f * PatchLevel * PatchNoise(x / 220f, z / 220f) + 0.3f * PatchLevel * PatchNoise(x / 60f + 37.3f, z / 60f + 37.3f);
+
+        // Value noise over the plane, −1..1 (climate.hlsli ClimateNoise: the same hash of the same lattice)
+        private static float PatchNoise(float x, float z)
+        {
+            float cx = MathF.Floor(x), cz = MathF.Floor(z);
+            float tx = x - cx, tz = z - cz;
+            tx = tx * tx * (3f - 2f * tx);
+            tz = tz * tz * (3f - 2f * tz);
+            int ix = (int)cx, iz = (int)cz;
+            float a = PatchCorner(ix, iz), b = PatchCorner(ix + 1, iz), c = PatchCorner(ix, iz + 1), d = PatchCorner(ix + 1, iz + 1);
+            float top = a + (b - a) * tx, bottom = c + (d - c) * tx;
+            return top + (bottom - top) * tz;
+        }
+
+        private static float PatchCorner(int x, int z)
+        {
+            uint h = unchecked((uint)x * 0x9E3779B1u ^ (uint)z * 0x85EBCA77u);
+            h ^= h >> 15; h = unchecked(h * 0x2C1B3C6Du); h ^= h >> 12; h = unchecked(h * 0x297A2D39u); h ^= h >> 15;
+            return (h & 0xFFFFFFu) / 16777215f * 2f - 1f;
+        }
+
+        /// <summary>
+        /// How much snow lies at a place (0..1; its y is the ground's height there): by its own climate's freezing level
+        /// (<see cref="SnowLying"/>), not the camera's; Settings › OverrideWeatherSurfaces sets it for every place. What
+        /// the decal pass shows there on open ground. Any thread.
+        /// </summary>
+        public static float SnowCoverAt(Vector3 place)
+        {
+            var settings = Engine.Settings;
+            if (settings != null && settings.OverrideWeatherSurfaces) return Math.Clamp(settings.OverrideSnowCover, 0f, 1f);
+            return SnowLying(place.Y, PatchedLevelAt(place), _snow, ClimateMap.StandingAt(place));
+        }
+
+        // The freezing level at a place with the snow's patches on it, as climate.hlsli SnowCoverAt takes it
+        private static float PatchedLevelAt(Vector3 place)
+        {
+            float level = FreezingLevelAt(place);
+            float over = place.Y - level;
+            if (over > -LingersUnder - PatchLevel && over < StandsOver + PatchLevel)
+                level += SnowPatches(place.X, place.Z);
+            return level;
+        }
+
+        /// <summary>
+        /// What the weather has laid of late round the camera (0..1), before the place's own cold is asked: with
+        /// <see cref="SnowUniform"/> off the shaders make <see cref="SnowLying"/> of it per place (climate.hlsli).
+        /// </summary>
+        public static float SnowLaid { get; private set; }
+
+        /// <summary>The snow cover is set by hand (Settings › OverrideWeatherSurfaces): <see cref="SnowLaid"/> is it, everywhere.</summary>
+        public static bool SnowUniform { get; private set; }
+
+        /// <summary>
+        /// Snow may lie somewhere in the world now: the weather has laid some, or some ground is over its place's
+        /// freezing level (ClimateMap.CoolestNow against the highest ground). False = what draws the snow can rest.
+        /// </summary>
+        public static bool SnowAnywhere { get; private set; }
 
         /// <summary>
         /// The haze the falling rain and snow make of the air: extinction per km at the ground, which Atmosphere adds to
@@ -97,7 +212,8 @@ namespace Freefall.Graphics
         /// snow melts where it is warmer than the freezing level, faster in sun and rain. Real seconds, not game time.
         /// What falls is split into rain and snow at the ground under the camera, not at the camera: until 2026-10-27 a
         /// camera flown over the freezing level laid snow on ground where it rained. Settings › OverrideWeatherSurfaces
-        /// sets them by hand.
+        /// sets them by hand. <see cref="SnowCover"/> is the snow on the ground under the camera, by that place's own
+        /// climate (<see cref="SnowCoverAt"/>): the standing snow of a cold land and what the weather laid.
         /// </summary>
         public static float SurfaceWetness { get; private set; }
         public static float PuddleFill { get; private set; }
@@ -126,9 +242,13 @@ namespace Freefall.Graphics
         /// 2026-10-27 one ice for all of them grew while it froze at the camera, and the editor's camera over 3350 m froze
         /// every lake on a Clear Day ("lakes shouldnt take the temperature from the camera position", user).
         /// </summary>
-        public static float StepIce(float ice, float height)
+        public static float StepIce(float ice, Vector3 place, bool first = false)
         {
-            float share = SnowShareAt(height);
+            // By the climate of its own place (ClimateMap): a lake in a cold land freezes while the camera stands in a
+            // warm one. A water's first step finds it as the cold has left it: frozen where it freezes, since a land that
+            // is always cold did not start to freeze when the scene loaded
+            float share = SnowShareAt(place.Y, FreezingLevelAt(place));
+            if (first) return share > 0.5f ? 1f : 0f;
             float freezing = share > 0.5f ? 1f / FreezeSeconds : 0f;
             float thawing = share < 0.5f ? (1f + 3f * Precipitation * (1f - share) + 2f * _sun) / ThawSeconds : 0f;
             return Math.Clamp(ice + (freezing - thawing) * _dt, 0f, 1f);
@@ -182,6 +302,8 @@ namespace Freefall.Graphics
         private const float SoakSeconds = 15f, DrySeconds = 600f;
         private const float FillSeconds = 60f, DrainSeconds = 2400f;
         private const float CoverSeconds = 90f, MeltSeconds = 1200f, FallenSeconds = 600f;
+        // Seconds a full fresh cover takes to settle into the standing snow once it stops falling
+        private const float SettleSeconds = 1800f;
         // Seconds of frost to freeze the deepest still water over (1200 until 2026-10-24, sped up with the above), a third
         // slower than the snow covers the land: at 180 a lake was frozen and white before the land around it ("should be
         // in sync or a bit delayed", user). In the Snowfall preset a lake's edge starts at ~35 s, its middle is frozen
@@ -268,7 +390,9 @@ namespace Freefall.Graphics
             // what reaches the ground under the camera, rain or snow as it is there; the waters' ice by their own heights
             // (StepIce, from WaterBody)
             _ground = GroundUnder(cameraPos);
-            _groundShare = SnowShareAt(_ground);
+            var groundPlace = new Vector3(cameraPos.X, _ground, cameraPos.Z);
+            float freezingHere = FreezingLevelAt(groundPlace);
+            _groundShare = SnowShareAt(_ground, freezingHere);
             float rain = Precipitation * (1f - _groundShare), snow = Precipitation * _groundShare;
             float sun = Math.Clamp(Daylight.SunIlluminance() * Daylight.SunHeight() / SunLux, 0f, 1.5f);
             _sun = sun;
@@ -281,12 +405,23 @@ namespace Freefall.Graphics
             float covering = snow / CoverSeconds;
             SnowFallen += snow / FallenSeconds * dt;
             float melting = _groundShare < 0.5f ? (1f + 3f * rain + 2f * sun) / MeltSeconds : 0f;
-            _snow = Math.Clamp(_snow + (covering - melting) * dt, 0f, 1f);
+            // Fresh snow settles once the fall stops: what it laid sinks back into the snow that stands by the cold
+            // (SnowLying: StandsAt where it freezes), so the next fall shows again. Until 2026-11-29 it stayed for as long
+            // as it froze
+            float settling = (1f - MathF.Min(snow * 5f, 1f)) / SettleSeconds;
+            _snow = Math.Clamp(_snow + (covering - melting - settling) * dt, 0f, 1f);
             var settings = Engine.Settings;
             bool manual = settings != null && settings.OverrideWeatherSurfaces;
             SurfaceWetness = manual ? Math.Clamp(settings!.OverrideWetness, 0f, 1f) : _wetness;
             PuddleFill = manual ? Math.Clamp(settings!.OverridePuddleFill, 0f, 1f) : _puddles;
-            SnowCover = manual ? Math.Clamp(settings!.OverrideSnowCover, 0f, 1f) : _snow;
+            // The snow by place: what was laid, and the standing snow of wherever it is cold (SnowLying). The camera's
+            // ground has SnowCover; the shaders make every place's own from SnowLaid (climate.hlsli)
+            SnowUniform = manual;
+            SnowLaid = manual ? Math.Clamp(settings!.OverrideSnowCover, 0f, 1f) : _snow;
+            SnowCover = manual ? SnowLaid
+                               : SnowLying(_ground, PatchedLevelAt(groundPlace), _snow, ClimateMap.StandingAt(groundPlace));
+            SnowAnywhere = SnowLaid > 0.001f
+                           || (!manual && ClimateMap.CoolestNow - PatchLevel < HighestGround() + LingersUnder);
             // Taken while no snow lies, then held: the ice's drifts followed the gusty wind near the ground, turned about
             // the world's origin, and slid to and fro across Lake Mere, 2 km out, with every gust (user, 2026-10-24)
             if (SnowCover < 0.005f || SnowLaidAlong == Vector2.Zero)
@@ -324,6 +459,20 @@ namespace Freefall.Graphics
                 return MathF.Min(cameraPos.Y, terrain.GetHeight(cameraPos));
             }
             return cameraPos.Y;
+        }
+
+        // The highest any terrain's ground can be (its height range's top): over it no standing snow is looked for.
+        // Without a terrain the camera's own height and a mountain's more
+        private static float HighestGround()
+        {
+            float top = float.MinValue;
+            foreach (var terrain in Base.ComponentCache<Components.TerrainRenderer>.All)
+            {
+                var asset = terrain.Enabled ? terrain.Terrain : null;
+                if (asset == null || terrain.Transform == null) continue;
+                top = MathF.Max(top, terrain.Transform.Position.Y + asset.MaxHeight);
+            }
+            return top > float.MinValue ? top : _ground + 3000f;
         }
 
         /// <summary>The deck's rule, as clouds_cs.hlsl PrecipitationAt applies it to a column: deep enough, and its top in
@@ -420,8 +569,10 @@ namespace Freefall.Graphics
             snowFall = new[] { SnowDensity, SnowFallSpeed },
             // By what reaches the ground under the camera (its height, the snow share there); each water's ice is its own
             // (WaterBody.Ice)
+            // snowCover: on the ground under the camera, by its place's climate; snowLaid: what the weather laid of late;
+            // snowAnywhere: some place may hold snow now (the decal pass's weather runs for it)
             surfaces = new { ground = _ground, groundSnowShare = _groundShare, wetness = SurfaceWetness, puddleFill = PuddleFill,
-                             snowCover = SnowCover, snowFallen = SnowFallen },
+                             snowCover = SnowCover, snowLaid = SnowLaid, snowAnywhere = SnowAnywhere, snowFallen = SnowFallen },
             // What the probe measured at the camera (not eased): the rate, hail, the cloud column's depth and top (m)
             column = new { rate = _column.X, hail = _column.Y, depth = _column.Z, top = _column.W },
             freezingLevel = Clouds.Settings.FreezingLevel,

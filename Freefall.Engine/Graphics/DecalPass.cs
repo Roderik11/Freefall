@@ -25,7 +25,7 @@ namespace Freefall.Graphics
         /// <summary>Hulls wetted by the water are shaded so within this of the camera (m, from their outside).</summary>
         private const float HullsWetWithin = 400f;
 
-        /// <summary>The view and its weather. Must match DecalFrame in decals.hlsli (240 bytes).</summary>
+        /// <summary>The view and its weather. Must match DecalFrame in decals.hlsli (288 bytes).</summary>
         [StructLayout(LayoutKind.Sequential, Pack = 4)]
         private struct Frame
         {
@@ -36,8 +36,11 @@ namespace Freefall.Graphics
             public float ShelterMinY, ShelterRangeY; public uint TerrainPages; public float TerrainMaxHeight;
             public Vector3 TerrainOrigin; public float Wetness;
             public Vector2 TerrainSize; public float PuddleFill, SnowCover;
-            public float Rain; public uint TilesY, WeatherOn, _pad;
+            public float Rain; public uint TilesY, WeatherOn, SnowUniform;
             public float Time, SnowFallen, ShelterEyeX, ShelterEyeZ;
+            public Vector4 ClimateRect;
+            public Vector3 ClimateNow; public uint ClimateMap;
+            public float SeaLevel; public Vector3 _pad;
         }
 
         private static ComputeShader? _cullCS, _applyCS;
@@ -124,7 +127,8 @@ namespace Freefall.Graphics
             // (the spawned ring's slots come first: walked only while a placed decal or a spawned one can show)
             int slots = registry != null && registry.Active ? registry.SlotCount : 0;
             // Puddles outlast the wet ground (they drain 4× slower) and still need the shelter
-            bool weather = Weather.SurfaceWetness > 0.001f || Weather.SnowCover > 0.001f || Weather.PuddleFill > 0.001f;
+            // ... and snow may stand in a cold land far from the camera's own weather (Weather.SnowAnywhere)
+            bool weather = Weather.SurfaceWetness > 0.001f || Weather.SnowAnywhere || Weather.PuddleFill > 0.001f;
             // Ships' hulls near the camera: wet where the water has reached up their sides (WaterHull.Wet)
             bool hulls = WaterHulls.Count > 0 && WaterHulls.AnyWithin(camera.Position, HullsWetWithin);
             if ((slots == 0 && !weather && !hulls) || !Supported)
@@ -266,7 +270,14 @@ namespace Freefall.Graphics
                 Wetness = Weather.SurfaceWetness,
                 TerrainSize = terrain.Size,
                 PuddleFill = Weather.PuddleFill,
-                SnowCover = Weather.SnowCover,
+                // What the weather laid; the shader makes each place's cover of it by the place's own cold (climate.hlsli)
+                SnowCover = Weather.SnowLaid,
+                SnowUniform = Weather.SnowUniform ? 1u : 0u,
+                ClimateRect = ClimateMap.Rect,
+                ClimateNow = ClimateMap.Now,
+                ClimateMap = ClimateMap.Srv,
+                // No snow on the seabed (the lakes' and rivers' beds: the cover map holds their surfaces)
+                SeaLevel = Components.OceanRenderer.SeaLevel ?? float.MinValue,
                 Rain = Weather.Rain,
                 TilesY = (uint)_tilesY,
                 WeatherOn = weather ? 1u : 0u,

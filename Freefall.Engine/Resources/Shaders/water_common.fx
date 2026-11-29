@@ -37,7 +37,7 @@ cbuffer ObjectConstants : register(b1)
     float WaterTileScaleB;
     uint WaterBandA;
     uint WaterBandB;
-    float WaterSnowCover;                // Graphics.Weather.SnowCover: the snow lies on the ice too
+    float WaterSnowCover;                // Graphics.Weather.SnowLaid: what the weather laid; on the ice by its place's cold (below)
     float2 WaterSnowAlong;               // Graphics.Weather.SnowLaidAlong: the way the snow's drifts on the ice run
     uint WaterNearestDepthSRV;           // Graphics.WaterReflections (0 = no screen-space reflections)
     uint WaterNearestDepthMips;
@@ -57,6 +57,11 @@ cbuffer ObjectConstants : register(b1)
     uint WaterRainImpactsSRV;            // Graphics.RainImpacts: where the rain's drops struck the water near the eye (water.fx
                                          // RainImpactRingsAt); 0 = none, the rings at hashed places only
     uint WaterRainNowMs;                 // now as the impacts are stamped: RainImpacts.NowMs % RainImpacts.StampWrap + 1
+    // Since 2026-11-29: the cold by place (climate.hlsli), for the snow on each water's ice by its own place's climate
+    float4 WaterClimateRect;             // Graphics.ClimateMap.Rect
+    float3 WaterClimateNow;              // Graphics.ClimateMap.Now
+    uint WaterClimateMap;                // Graphics.ClimateMap.Srv; 0 = no map
+    uint WaterSnowUniform;               // 1: WaterSnowCover is the cover everywhere, set by hand (Weather.SnowUniform)
 #endif
 };
 

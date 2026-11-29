@@ -10,6 +10,7 @@ namespace Freefall.Assets
     {
         public double Hours;
         public float Season;         // −1 the depth of winter … +1 the height of summer
+        public float Spell;          // −1 a cold spell … +1 a warm one: these days against the season
         public float Pressure;       // −1 a deep low … +1 a strong high: the weather systems passing
         public float Overcast;       // 0 fair … 1 a deck over the sky (a low)
         public float Deep;           // 0 … 1 the deck deepened until it rains or snows
@@ -46,7 +47,15 @@ namespace Freefall.Assets
     /// What weather does not change (the sun, the air, the night sky) is the <see cref="Look"/>. The weather is a pure
     /// function of the seed, these numbers and the game time: a reload, a jump of the clock, another machine or the
     /// server land on the same. Presets only override it (a held preset, a WeatherZone). EnvironmentController plays it.
-    /// Docs: .agent/knowledge/atmospheric_effects/weather.md §6.
+    ///
+    /// One climate is the world's (EnvironmentController.Climate). A <see cref="Biome"/> may name another for where it
+    /// lies (Biome.Climate, Graphics.ClimateMap): that one is worked out under the world's (<c>Evaluate(h, world)</c>),
+    /// which keeps the calendar, the seed and the sea. So the same highs and lows pass over every land at the same
+    /// hours, in the same year and the same spells, and each land's climate says what they make of them there: how often
+    /// the sky decks over (<see cref="Cloudiness"/>), how cold it is (<see cref="FreezingLevel"/>, <see cref="Spells"/>),
+    /// its storms, mist and wind, and its <see cref="Look"/>. Its own Seed, YearDays, WarmestDay, SystemHours and sea
+    /// settings do nothing there.
+    /// Docs: .agent/knowledge/atmospheric_effects/weather.md §6, §6c.
     /// </summary>
     [CreateAsset("Climate")]
     public class Climate : Asset, IRebuildAfterLoad
@@ -76,10 +85,22 @@ namespace Freefall.Assets
         [ValueRange(0f, 3000f)]
         public float Spells = 700f;
 
+        [Description("How much snow stands where the ground is over the freezing level, whatever fell lately, as a cover " +
+                     "0..1: 0.3 is a dusting with patches on the ground, 0.5 a broken cover, 0.7 a solid one with the " +
+                     "relief and the grass's tips showing, 1 a blanket. A snowfall lays the rest on top and it settles " +
+                     "back, so a value under 1 leaves the weather something to change")]
+        [ValueRange(0f, 1f)]
+        public float StandingSnow = 0.7f;
+
         [Category("Sky")]
         [Description("The share of the time under a deck of cloud (the lows) rather than in fair weather (the highs)")]
         [ValueRange(0f, 1f)]
         public float Cloudiness = 0.4f;
+
+        [Description("How much cloud fair weather keeps, as a share of a temperate sky's (scattered cumulus, heaping up " +
+                     "through warm afternoons): 0.2 is a dry land's nearly empty sky, over 1 a damp one's")]
+        [ValueRange(0f, 2f)]
+        public float FairCloud = 1f;
 
         [Description("Game hours from a high to the next low, about: how fast weather systems pass (in a temperate place " +
                      "a front every two to five days)")]
@@ -117,57 +138,82 @@ namespace Freefall.Assets
         // The last state worked out (the clock stands still in the editor: no work then)
         private ClimateState _state;
         private bool _sampled;
+        private Climate _sampledUnder;
         private static readonly EnvironmentPreset Defaults = new();
 
         /// <summary>The weather's causes as of the last <see cref="Sample"/>.</summary>
         public ClimateState State => _state;
 
-        /// <summary>Fill <paramref name="dest"/> with the weather at a game time, and keep its causes in <see cref="State"/>.</summary>
-        public void Sample(double hours, EnvironmentPreset dest)
+        /// <summary>
+        /// Fill <paramref name="dest"/> with the weather at a game time, and keep its causes in <see cref="State"/>.
+        /// <paramref name="world"/>: the world's climate when this one is a biome's (see the class).
+        /// </summary>
+        public void Sample(double hours, EnvironmentPreset dest, Climate world = null)
         {
-            if (!_sampled || hours != _state.Hours)
+            world ??= this;
+            if (!_sampled || hours != _state.Hours || world != _sampledUnder)
             {
-                _state = Evaluate(hours);
+                _state = Evaluate(hours, world);
                 _sampled = true;
+                _sampledUnder = world;
             }
             Fill(_state, dest);
         }
 
-        /// <summary>The weather's causes at a game time (a pure function of the time and this asset).</summary>
-        public ClimateState Evaluate(double h)
+        /// <summary>The season at a game time: −1 the depth of winter … +1 the height of summer.</summary>
+        public float SeasonAt(double h) => (float)Math.Cos(2.0 * Math.PI * (h / 24.0 - WarmestDay) / Math.Max(YearDays, 1f));
+
+        /// <summary>The cold or warm spell of these days, −1 … +1: what moves the freezing level by <see cref="Spells"/>.</summary>
+        public float SpellAt(double h) => (float)Noise(h / 50.0, 3);
+
+        /// <summary>
+        /// The freezing level (m above sea level) in a season (−1 … +1) and a spell (−1 … +1). Linear in this climate's
+        /// numbers, so a blend of climates' numbers gives the blend of their freezing levels (Graphics.ClimateMap).
+        /// </summary>
+        public float FreezingLevelIn(float season, float spell) =>
+            Lerp(FreezingLevel.X, FreezingLevel.Y, 0.5f + 0.5f * season) + Spells * spell;
+
+        /// <summary>
+        /// The weather's causes at a game time (a pure function of the time, this asset and <paramref name="world"/>:
+        /// the world's climate when this one is a biome's, which then gives the year, the seed and the sea).
+        /// </summary>
+        public ClimateState Evaluate(double h, Climate world = null)
         {
+            world ??= this;
             var s = new ClimateState { Hours = h };
             float hour = (float)(h - 24.0 * Math.Floor(h / 24.0));
 
             // The season and the spells: the freezing level
-            s.Season = (float)Math.Cos(2.0 * Math.PI * (h / 24.0 - WarmestDay) / Math.Max(YearDays, 1f));
-            s.FreezingLevel = Lerp(FreezingLevel.X, FreezingLevel.Y, 0.5f + 0.5f * s.Season) + Spells * (float)Noise(h / 50.0, 3);
+            s.Season = world.SeasonAt(h);
+            s.Spell = world.SpellAt(h);
+            s.FreezingLevel = FreezingLevelIn(s.Season, s.Spell);
             float warmth = SmoothStep(1000f, 3000f, s.FreezingLevel);
 
-            // The weather systems
-            s.Pressure = Pressure(h);
+            // The weather systems: the world's, and what this climate makes of them
+            s.Pressure = world.Pressure(h);
             s.Overcast = Overcast(s.Pressure);
             s.Deep = Deep(s.Pressure);
-            s.Fair = 0.5f + 0.5f * (float)Noise(h / 14.0, 10);
+            s.Fair = 0.5f + 0.5f * (float)world.Noise(h / 14.0, 10);
 
             // The day's heating: heaped cloud in the afternoon; on an unstable day towers, and storms in a warm low at any hour
             float heat = Heat(hour);
-            float unstable = 0.5f + 0.5f * (float)Noise(h / 20.0, 4);
+            float unstable = 0.5f + 0.5f * (float)world.Noise(h / 20.0, 4);
             float storms = SmoothStep(1f - 0.6f * Storminess, 1.05f - 0.3f * Storminess, unstable);
             s.Cumulus = heat * SmoothStep(0.2f, 0.7f, unstable) * (0.4f + 0.6f * warmth) * (1f - s.Overcast);
             s.Thunder = Math.Clamp((heat + 0.6f * s.Deep) * warmth * storms, 0f, 1f);
 
             // The wind, and the turn the systems give its heading
-            s.Wind = WindAt(h, out s.Turn);
+            s.Wind = WindAt(h, out s.Turn, world);
 
             // Mist: a still, clear night's, from late evening until it burns off by mid-morning
             float sinceEvening = (hour - 21f + 24f) % 24f;
             float mistHours = SmoothStep(0f, 6f, sinceEvening) * (1f - SmoothStep(10f, 13f, sinceEvening));
-            float damp = 0.5f + 0.5f * (float)Noise(h / 24.0, 5);
+            float damp = 0.5f + 0.5f * (float)world.Noise(h / 24.0, 5);
             s.Mist = mistHours * (1f - s.Overcast) * (1f - SmoothStep(2f, 5f, s.Wind))
                      * SmoothStep(1f - Mistiness, 1.15f - Mistiness, damp);
 
-            // The sea
+            // The sea: the world's alone (a biome's climate leaves it at 0; EnvironmentController keeps the world's)
+            if (world != this) return s;
             Sea(h, out s.SeaWind, out s.SeaHeading);
             float far = 0.5f + 0.5f * (float)Noise(h / 40.0, 8);
             float ahead = Deep(Pressure(h + 8.0));              // a low's swell runs ahead of it
@@ -200,14 +246,16 @@ namespace Freefall.Assets
         /// The wind near the ground at a game time (m/s), and the turn the weather systems give its heading (radians): a
         /// noise of its own around <see cref="Windiness"/>, spread over a calm to several times it, raised as a front
         /// passes (the pressure changing fast) and in a deep low, by the day's mixing, lowered at night.
+        /// <paramref name="world"/>: the world's climate when this one is a biome's: its systems and its own noise.
         /// </summary>
-        public float WindAt(double h, out float turn)
+        public float WindAt(double h, out float turn, Climate world = null)
         {
+            world ??= this;
             float hour = (float)(h - 24.0 * Math.Floor(h / 24.0));
-            float p = Pressure(h);
-            float change = MathF.Abs(Pressure(h + 0.5) - Pressure(h - 0.5)) * SystemHours;
+            float p = world.Pressure(h);
+            float change = MathF.Abs(world.Pressure(h + 0.5) - world.Pressure(h - 0.5)) * world.SystemHours;
             float front = SmoothStep(0.5f, 1.6f, change);
-            float own = (float)(Noise(h / 9.0, 6) + 0.35 * Noise(h / 2.7, 7));
+            float own = (float)(world.Noise(h / 9.0, 6) + 0.35 * world.Noise(h / 2.7, 7));
             float wind = Windiness * MathF.Exp(own) * (1f + 0.6f * front + 0.5f * Deep(p))
                          * (1f + 0.3f * Heat(hour) - 0.3f * Night(hour));
             turn = 0.6f * p;
@@ -277,7 +325,7 @@ namespace Freefall.Assets
 
             // The clouds: fair weather's scattered cumulus, heaped by the afternoon; a low's deck, stratus while it is thin,
             // deep enough to rain or snow as it deepens; towers and lightning in a storm
-            float fairCover = 0.15f + 0.2f * s.Fair + 0.3f * s.Cumulus;
+            float fairCover = (0.15f + 0.2f * s.Fair + 0.3f * s.Cumulus) * FairCloud;
             dest.CloudCoverage = MathF.Min(Lerp(fairCover, Lerp(0.78f, 0.9f, s.Deep), s.Overcast) + 0.1f * s.Thunder, 0.92f);
             dest.CloudType = MathF.Max(Lerp(1f, Lerp(0.1f, 0.3f, s.Deep), s.Overcast), 0.75f * s.Thunder);
             dest.CloudAltitude = Lerp(1800f + 700f * s.Fair, Lerp(1400f, 1000f, s.Deep), s.Overcast);
@@ -348,6 +396,7 @@ namespace Freefall.Assets
         private void Forget()
         {
             _sampled = false;
+            _sampledUnder = null;
             _seaGrid = long.MinValue;
         }
     }

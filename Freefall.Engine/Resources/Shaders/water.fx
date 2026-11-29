@@ -38,6 +38,7 @@ cbuffer PushConstants : register(b3)
 #include "sky_common.fx"
 #define WATER_FRAME_CONSTANTS            // the frame's water values in ObjectConstants (water_common.fx)
 #include "water_common.fx"
+#include "climate.hlsli"
 #include "underwater.hlsli"
 #include "water_ripples.hlsli"
 #include "water_hulls.hlsli"
@@ -74,7 +75,7 @@ struct WaterData
     uint BandB;
     float Flowing;              // 1 = river (open spline), 0 = lake
     float Ice;                  // WaterBody.Ice: how frozen this water is, 0..1
-    float SnowCover;            // Graphics.Weather.SnowCover: the snow lies on the ice too
+    float SnowCover;            // Graphics.Weather.SnowLaid: what the weather laid of late (the ice's snow by place: SnowCoverAt)
     uint ShoreField;            // Texture2D<float>: the share of the way from the shore to the middle (0 = none yet)
     float2 ShoreOrigin;         // world xz of its corner
     float2 ShoreSize;           // metres it spans
@@ -665,7 +666,10 @@ PSOutput PS(VSOutput input, bool front : SV_IsFrontFace)
         float2 windAlong = dot(water.SnowAlong, water.SnowAlong) > 1e-4 ? normalize(water.SnowAlong) : float2(1, 0);
         float2 windFrame = float2(dot(p, windAlong), dot(p, float2(-windAlong.y, windAlong.x)));
         float drift = MacroNoise(windFrame / float2(14.0, 3.5)) * 0.65 + MacroNoise(windFrame / float2(5.0, 1.4) + 21.0) * 0.35;
-        float bare = 1.0 - saturate(water.SnowCover);
+        // (as much as lies at this place by its own cold, climate.hlsli: a cold land's lakes are white while the camera's
+        // weather is dry)
+        float bare = 1.0 - saturate(SnowCoverAt(WaterClimateMap, WaterClimateRect, WaterClimateNow, AtmosphereLinearClamp,
+                                                worldPos, water.SnowCover, WaterSnowUniform != 0u));
         float snow = smoothstep(bare - 0.08, bare + 0.08, (0.35 + 0.65 * drift) * smoothstep(0.5, 1.0, ice));
         float3 snowLit = SNOW_ON_ICE * (sunRadiance * saturate(L.y) + SkyAmbient(float3(0, 1, 0)) * skyVisible);
         iceColor = lerp(iceColor, snowLit, snow);

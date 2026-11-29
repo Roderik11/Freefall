@@ -95,7 +95,11 @@ namespace Freefall.Graphics
         /// Draw the top-down slice again, the sky's directions as they are: a lake's or river's surface was built, or the
         /// water went (WaterBody). They are only in that slice.
         /// </summary>
-        public static void InvalidateShelter() => System.Threading.Interlocked.Or(ref _pending, 1 << ShelterSlice);
+        public static void InvalidateShelter()
+        {
+            System.Threading.Interlocked.Or(ref _pending, 1 << ShelterSlice);
+            ShelterMap.InvalidateWaters();      // the cover map holds the waters' surfaces too
+        }
 
         // Cosine-weighted about the zenith: ring r at sin²(elevation) = (r + 0.5) / Rings (21°, 38°, 52°, 69°), so each
         // direction counts alike for a surface facing up; four azimuths per ring, each ring turned 22.5° on from the last.
@@ -293,17 +297,23 @@ namespace Freefall.Graphics
         // The lakes' and rivers' surfaces (WaterBody) into the top-down slice, depth only (water_shelter.fx), one draw per
         // surface part with its world matrix times the slice's view-projection in push constants; those whose bounds miss
         // the captured square are left out. The slice's depth target is bound. Nothing when the effect has no pipeline
-        private static void DrawWaters(ID3D12GraphicsCommandList list, Matrix4x4 vp)
+        private static void DrawWaters(ID3D12GraphicsCommandList list, Matrix4x4 vp) => DrawWaters(list, vp, _centre, Size * 0.5f);
+
+        /// <summary>
+        /// As above into any top-down depth target that is bound, for a square of <paramref name="half"/> metres round
+        /// <paramref name="centre"/> (the cover map's levels, Graphics.ShelterMap: no snow on a bed under open water).
+        /// False: there are waters but the effect's pipeline is not made yet (ask again next frame).
+        /// </summary>
+        internal static bool DrawWaters(ID3D12GraphicsCommandList list, Matrix4x4 vp, Vector3 centre, float half)
         {
             var waters = ComponentCache<WaterBody>.All;
-            var material = _waterMaterial;
-            if (waters.Count == 0 || material == null) return;
+            if (waters.Count == 0) return true;
+            var material = _waterMaterial ??= new Material(new Effect("water_shelter"));
             material.SetPass(RenderPass.Shadow);
             if (material.Effect?.Pipelines.Ready is not { } set || (uint)material.Pass >= (uint)set.Capture.Length
                 || set.Capture[material.Pass] == null)
-                return;
+                return false;
 
-            float half = Size * 0.5f;
             PixMarker.Begin(list, "Water");
             Material.SkyCaptureRaster = true;
             try
@@ -316,7 +326,7 @@ namespace Freefall.Graphics
                         || mesh.PosBufferIndex == 0 || mesh.IndexBufferIndex == 0)
                         continue;
                     var world = water.Transform.WorldMatrix;
-                    if (!Reaches(mesh.BoundingBox, world, _centre, half)) continue;
+                    if (!Reaches(mesh.BoundingBox, world, centre, half)) continue;
                     if (!applied)
                     {
                         material.Apply(list, Engine.Device);
@@ -344,6 +354,7 @@ namespace Freefall.Graphics
                 Material.SkyCaptureRaster = false;
             }
             PixMarker.End(list);
+            return true;
 
             static void Row(ID3D12GraphicsCommandList list, uint slot, float x, float y, float z, float w)
             {

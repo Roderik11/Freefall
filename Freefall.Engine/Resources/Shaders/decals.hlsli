@@ -35,7 +35,7 @@ struct DecalRecord
 #define DECAL_TILE 16u
 #define DECAL_MASK_WORDS (MAX_VISIBLE_DECALS / 32u)     // a bit per visible decal in each tile's mask
 
-// The view the pass runs for, and the weather it applies (DecalPass.Frame, 240 bytes)
+// The view the pass runs for, and the weather it applies (DecalPass.Frame, 288 bytes)
 struct DecalFrame
 {
     float4 Planes[5];           // camera-relative left, right, bottom, top, near; normals point in
@@ -52,14 +52,19 @@ struct DecalFrame
     float Wetness;              // Weather.SurfaceWetness: how wet the open surfaces are
     float2 TerrainSize;
     float PuddleFill;           // Weather.PuddleFill: how full rain-filled puddles are
-    float SnowCover;            // Weather.SnowCover: how much snow lies on the open ground
+    float SnowCover;            // Weather.SnowLaid: the snow the weather has laid of late; each place's cover by its own cold (SnowHere)
     float Rain;                 // Weather.Rain at the camera: puddles' rings
     uint TilesY;
     uint WeatherOn;             // 0: no weather to apply, only the decals
-    uint _framePad;
+    uint SnowUniform;           // 1: SnowCover is the cover everywhere, set by hand (Weather.SnowUniform)
     float Time;                 // Time.TotalTime: spawned decals' age
     float SnowFallen;           // Weather.SnowFallen: covers' worth of snow fallen so far (prints fill with it)
     float2 ShelterEye;          // world xz the cover map's levels are centred on (ShelterMap.EyeFor): their blend
+    float4 ClimateRect;         // the cold by place (climate.hlsli): ClimateMap.Rect
+    float3 ClimateNow;          // ClimateMap.Now
+    uint ClimateMap;            // ClimateMap.Srv, 0 = no map
+    float SeaLevel;             // the sea's rest height (OceanRenderer.SeaLevel; far below everything without a sea): no snow under it
+    float3 _framePad;
 };
 
 #define DECAL_CARRIER_SHIFT 8u      // DecalBuffer.CarrierShift

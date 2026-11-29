@@ -47,6 +47,12 @@ namespace Freefall.Components
         [ValueRange(0f, 120f)]
         public float TransitionDuration = 5f;
 
+        [Description("Seconds the sky takes at the least to go over to another biome's climate (Biome.Climate): riding " +
+                     "across a border it changes with the way anyhow, a teleport does not whip it round. What lies on " +
+                     "the ground does not wait: the snow of a cold land is there on arrival")]
+        [ValueRange(0f, 120f)]
+        public float PlaceSeconds = 20f;
+
         [Description("Skybox to drive. Found automatically when left empty.")]
         public SkyboxRenderer Skybox;
 
@@ -106,6 +112,12 @@ namespace Freefall.Components
         private EnvironmentPreset _held;                      // the Preset the last transition went to (null: the climate)
         private readonly EnvironmentPreset _climate = new();  // the climate's weather this frame (held presets lie over it)
         private bool _climateSampled;
+        // The biomes' climates where the camera is (Graphics.ClimateMap): their shares, eased, in the map's order
+        // ([0] the world's), the list they were eased for, and one of them's weather to blend in
+        private float[] _placeShares = new float[8], _placeTargets = new float[8];
+        private int _placeCount;
+        private IReadOnlyList<Climate> _placeClimates;
+        private readonly EnvironmentPreset _placeWeather = new();
         private float _elapsed;
         private float _duration;
         private bool _primed;
@@ -183,6 +195,13 @@ namespace Freefall.Components
             else
                 _current.CopyFrom(_world);
 
+            // The cold by place (Graphics.ClimateMap): the world's season and spell, and what a held preset, a zone or a
+            // running change moves the freezing level by at the camera, which every place then moves by
+            var state = _climateSampled ? Climate.State : default;
+            Graphics.ClimateMap.SetNow(_climateSampled ? 0.5f + 0.5f * state.Season : 1f, state.Spell,
+                                       _climateSampled ? _current.FreezingLevel - _climate.FreezingLevel : 0f,
+                                       _current.FreezingLevel);
+
             _toAltitude = _world.CloudAltitude;
             if (first) _fromAltitude = _toAltitude;
             ApplyCurrent();
@@ -193,12 +212,16 @@ namespace Freefall.Components
         private void MakeWorld(bool first)
         {
             // The climate is sampled under a held preset too: the wind's heading and the sea's are always its
+            var place = Camera.Main?.Position ?? Vector3.Zero;
             _climateSampled = Climate != null;
+            Graphics.ClimateMap.Update(Climate);
             if (_climateSampled)
+            {
                 Climate.Sample(GameClock.Hours, _climate);
+                BlendPlaces(place, first);
+            }
             _world.CopyFrom(Preset ?? _climate);
 
-            var place = Camera.Main?.Position ?? Vector3.Zero;
             _zones.Clear();
             foreach (var zone in ComponentCache<WeatherZone>.All)
                 _zones.Add(zone);
@@ -209,6 +232,58 @@ namespace Freefall.Components
                 if (weight > 0f)
                     EnvironmentPreset.Lerp(_world, zone.Preset, weight, _world);
             }
+        }
+
+        // The biomes' climates where the camera is (Biome.Climate, Graphics.ClimateMap), laid over the world's weather in
+        // _climate by their shares there. Each is worked out under the world's climate, so the same systems pass over all
+        // of them; the sea stays the world's. The shares are eased over PlaceSeconds (not on a scene's first frame, nor
+        // when the map was made again: an edit shows at once)
+        private void BlendPlaces(Vector3 place, bool snap)
+        {
+            var climates = Graphics.ClimateMap.Climates;
+            int count = climates.Count;
+            if (count <= 1)
+            {
+                _placeCount = 0;
+                _placeClimates = null;
+                return;
+            }
+            if (_placeShares.Length < count)
+            {
+                _placeShares = new float[count];
+                _placeTargets = new float[count];
+                _placeClimates = null;
+            }
+            Graphics.ClimateMap.SharesAt(place, _placeTargets.AsSpan(0, count));
+            if (!ReferenceEquals(climates, _placeClimates))
+            {
+                _placeClimates = climates;
+                snap = true;
+            }
+            _placeCount = count;
+            float step = PlaceSeconds > 0f ? (float)Time.Delta / PlaceSeconds : 1f;
+            float sum = 0f;
+            for (int k = 0; k < count; k++)
+            {
+                float target = _placeTargets[k], share = _placeShares[k];
+                share = snap ? target : share < target ? MathF.Min(share + step, target) : MathF.Max(share - step, target);
+                _placeShares[k] = share;
+                sum += share;
+            }
+            if (sum <= 1e-4f) return;
+
+            var world = Climate.State;
+            float taken = _placeShares[0];
+            for (int k = 1; k < count; k++)
+            {
+                float share = _placeShares[k];
+                if (share <= 0.001f || climates[k] == null) continue;
+                climates[k].Sample(GameClock.Hours, _placeWeather, Climate);
+                taken += share;
+                EnvironmentPreset.Lerp(_climate, _placeWeather, share / taken, _climate);
+            }
+            _climate.SeaWind = world.SeaWind;
+            _climate.Swell = world.Swell;
         }
 
         /// <summary>For engine_stats: what the weather is made of now.</summary>
@@ -237,6 +312,10 @@ namespace Freefall.Components
                 swell = _current.Swell,
                 sea = Graphics.SeaState.Describe(),
                 zones,
+                // The biomes' climates where the camera is: the map's climates and their shares there, the freezing level
+                // of the place (m), and the shares the sky has gone over to so far (eased over PlaceSeconds)
+                places = Graphics.ClimateMap.Describe(Camera.Main?.Position ?? Vector3.Zero),
+                sky = _placeCount > 0 ? _placeShares.AsSpan(0, _placeCount).ToArray() : null,
             };
         }
 
@@ -372,6 +451,7 @@ namespace Freefall.Components
             Graphics.Wind.Speed = Graphics.Wind.DefaultSpeed;
             Graphics.Wind.Turn = 0f;
             Graphics.SeaState.Release();
+            Graphics.ClimateMap.Release();
             if (_lastRain != null) ReleaseEmitter(_lastRain);
             if (_lastSnow != null) ReleaseEmitter(_lastSnow);
             if (_lastHail != null) ReleaseEmitter(_lastHail);
@@ -392,6 +472,7 @@ namespace Freefall.Components
             {
                 Graphics.Wind.Turn = 0f;
                 Graphics.SeaState.Release();
+                Graphics.ClimateMap.Release();
             }
             if (_lastRain != null) ReleaseEmitter(_lastRain);
             if (_lastSnow != null) ReleaseEmitter(_lastSnow);

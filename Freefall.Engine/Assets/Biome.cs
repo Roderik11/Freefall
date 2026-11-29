@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using Freefall.Base;
 using Freefall.Components;
+using Category = System.ComponentModel.CategoryAttribute;
+using Description = System.ComponentModel.DescriptionAttribute;
 
 namespace Freefall.Assets
 {
@@ -24,6 +26,24 @@ namespace Freefall.Assets
 
         /// <summary>The ground cover it grows.</summary>
         public List<BiomeDecoratorRule> Decorators = [];
+
+        /// <summary>
+        /// How the weather goes where the biome lies, in place of the world's climate (EnvironmentController.Climate):
+        /// Graphics.ClimateMap lays it over the biome's stamps, the sky at the camera goes over to it, and the snow lies
+        /// by its freezing level there. It runs under the world's climate, which keeps the year, the seed and the sea
+        /// (see <see cref="Assets.Climate"/>).
+        /// </summary>
+        [Category("Climate")]
+        [Description("How the weather goes where this biome lies: how cold it is (snow lies where the ground is over its " +
+                     "freezing level), how often the sky decks over, its storms, mist, wind and look. The year, the " +
+                     "weather systems and the sea stay the world's (the scene's EnvironmentController). Empty = the " +
+                     "world's climate")]
+        public Climate Climate;
+
+        [Description("Metres to either side of the biome's edge over which its climate comes in. The weather changes " +
+                     "over a kilometre, not at a line; an island smaller than this never gets all of it")]
+        [ValueRange(50f, 3000f)]
+        public float ClimateFade = 600f;
     }
 
     /// <summary>One layer a <see cref="Biome"/> paints and where, as a <see cref="SplatStamp"/> would.</summary>

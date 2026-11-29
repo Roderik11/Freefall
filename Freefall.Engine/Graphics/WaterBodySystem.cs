@@ -101,7 +101,12 @@ namespace Freefall.Graphics
             effect.SetParameter("WaterTileScaleB", tileB);
             effect.SetParameter("WaterBandA", bandA);
             effect.SetParameter("WaterBandB", bandB);
-            effect.SetParameter("WaterSnowCover", Weather.SnowCover);
+            // The snow on the ice by each place's own cold (climate.hlsli), of what the weather laid
+            effect.SetParameter("WaterSnowCover", Weather.SnowLaid);
+            effect.SetParameter("WaterClimateRect", ClimateMap.Rect);
+            effect.SetParameter("WaterClimateNow", ClimateMap.Now);
+            effect.SetParameter("WaterClimateMap", ClimateMap.Srv);
+            effect.SetParameter("WaterSnowUniform", Weather.SnowUniform ? 1u : 0u);
             effect.SetParameter("WaterSnowAlong", Weather.SnowLaidAlong);
             effect.SetParameter("WaterNearestDepthSRV", (uint)(reflections?.NearestDepthSrv ?? 0u));
             effect.SetParameter("WaterNearestDepthMips", (uint)(reflections?.NearestDepthMips ?? 0u));

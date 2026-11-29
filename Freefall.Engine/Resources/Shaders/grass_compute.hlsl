@@ -26,6 +26,7 @@
 #include "terrain_paint.hlsli"      // the layers' weights for the plants' tint, from the paint pages
 #include "terrain_deco.hlsli"       // the top 8 decorators per metre, from the decoration pages
 #include "weather_cover.hlsli"      // ShelterTexels: how much the cover map keeps the snow off a plant's root
+#include "climate.hlsli"            // SnowCoverAt: the snow by the cold of the place a plant stands at
 
 // Push constants (root parameter 0, register b3) — bindless indices only
 cbuffer PushConstants : register(b3)
@@ -157,6 +158,14 @@ cbuffer DecoParams : register(b4)
     uint   ShelterMap0;
     float3 ShelterLevel1;
     uint   ShelterMap1;
+    // ... and the snow lies by the cold of each plant's own place (climate.hlsli; SnowCover is what the weather laid):
+    // ClimateMap.Rect, .Now and .Srv, whether the cover is set by hand (Weather.SnowUniform), and whether snow may lie
+    // anywhere now (Weather.SnowAnywhere: 0 = nothing to bury)
+    float4 ClimateRect;
+    float3 ClimateNow;
+    uint   ClimateMapIdx;
+    uint   SnowUniform;
+    uint   SnowAnywhere;
 };
 
 #define BLADE_CLUMPS_PER_AS 32  // grass_blades.fx: one AS group launches this many clump MS groups
@@ -342,7 +351,8 @@ SamplerState ClampSampler  : register(s2);
 // 2026-10-23)
 float SnowBurial(float3 root, float vary)
 {
-    if (SnowCover <= 0.0)
+    float cover = SnowCoverAt(ClimateMapIdx, ClimateRect, ClimateNow, ClampSampler, root, SnowCover, SnowUniform != 0u);
+    if (cover <= 0.0)
         return 0.0;
     WeatherShelter s = (WeatherShelter)0;
     s.MinY = ShelterMinY;
@@ -367,7 +377,7 @@ float SnowBurial(float3 root, float vary)
         ShelterTexels(s, l, ClampSampler, root.xz, tops, shares, f);
         covered = WeatherBilinear(shares * step(root.y + 0.5, tops), f);
     }
-    float lying = SnowCover * (1.0 - covered);
+    float lying = cover * (1.0 - covered);
     return smoothstep(0.15, 0.85, lying * lerp(0.8, 1.2, vary));
 }
 
@@ -893,7 +903,7 @@ void CS_SpawnInstances(uint3 gid : SV_GroupID, uint3 gtid3 : SV_GroupThreadID)
 
             // Under the snow: as much shorter as it buries them, gone once it nearly does. Not the meshes: stones and
             // bushes stand out of it
-            if (mode != MODE_MESH && SnowCover > 0.0)
+            if (mode != MODE_MESH && SnowAnywhere != 0u)
             {
                 float buried = SnowBurial(instancePos, frac(instanceSeedVal * 7.31));
                 if (buried > 0.92) continue;

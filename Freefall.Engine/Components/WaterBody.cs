@@ -180,10 +180,15 @@ namespace Freefall.Components
         private const float IceCell = 2f, IceCellSmallest = 0.25f;
         private const int IceCellsMax = 2048;
 
-        // Its own ice (Weather.StepIce), the height it takes the cold at (a lake's surface, a river's mean), the weather
-        // update it last stepped at
-        private float _ice, _iceHeight;
+        // Its own ice (Weather.StepIce), the place it takes the cold at (the middle of its surface at its mean height: its
+        // own climate's freezing level there, Graphics.ClimateMap), the weather update it last stepped at
+        private float _ice;
+        private Vector3 _icePlace;
         private int _iceTick = -1;
+        // No step of the ice taken yet: the first finds it as the cold has left it (Weather.StepIce), once the sky's driver
+        // has given this scene's climate its time (ClimateMap.Settled), or after a few weather updates without one
+        private bool _iceFresh = true, _icePlaced;
+        private int _iceWaits;
 
         // How far each place of the water lies from its shore, for where the ice forms first (Weather.IceThickness): a
         // grid over the surface's bounds in world xz (ShoreCellsMax cells a side at most, none finer than a metre), each
@@ -320,8 +325,8 @@ namespace Freefall.Components
         // ═══════════════════════════
 
         /// <summary>
-        /// How frozen this water is (0..1): it freezes and thaws by the weather at its own surface's height
-        /// (Weather.StepIce), not the camera's; Settings › OverrideWeatherSurfaces / OverrideIce set it by hand.
+        /// How frozen this water is (0..1): it freezes and thaws by the cold at its own place and its surface's height
+        /// (Weather.StepIce: the freezing level of the climate there), not the camera's, and starts as that cold has left it; Settings › OverrideWeatherSurfaces / OverrideIce set it by hand.
         /// </summary>
         public float Ice => Weather.ShownIce(_ice);
 
@@ -350,7 +355,20 @@ namespace Freefall.Components
             if (_iceTick != Weather.UpdatedTick)
             {
                 _iceTick = Weather.UpdatedTick;
-                _ice = Weather.StepIce(_ice, _iceHeight);
+                if (!_icePlaced)
+                {
+                    // No surface yet: nowhere to take the cold at. (Stepped from the world's origin, every lake of a
+                    // frozen land started open and took four minutes to freeze)
+                }
+                else if (_iceFresh && !ClimateMap.Settled && _iceWaits++ < 3)
+                {
+                    // (the freezing level is still the last scene's)
+                }
+                else
+                {
+                    _ice = Weather.StepIce(_ice, _icePlace, _iceFresh);
+                    _iceFresh = false;
+                }
             }
 
             if (_meshDirty || _drawDirty || _slotDirty || _shoreTask is { IsCompleted: true }) return true;
@@ -851,9 +869,12 @@ namespace Freefall.Components
             Graphics.SkyCapture.InvalidateShelter();   // the weather ends on the new surface
             PublishMouth(Enabled ? _builtMouth : null);
             var world = Transform.WorldMatrix;
-            float heights = 0f;
-            foreach (var p in _surfacePoints) heights += Vector3.Transform(p, world).Y;
-            _iceHeight = _surfacePoints.Length > 0 ? heights / _surfacePoints.Length : Transform.WorldPosition.Y;
+            // Where it takes the cold: the middle of its surface, at its mean height (one ice for the whole water, so a
+            // long river takes its middle's climate)
+            var middle = Vector3.Zero;
+            foreach (var p in _surfacePoints) middle += Vector3.Transform(p, world);
+            _icePlace = _surfacePoints.Length > 0 ? middle / _surfacePoints.Length : Transform.WorldPosition;
+            _icePlaced = true;
             StartShoreField();
             StartLookup(world);
         }

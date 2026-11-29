@@ -14,7 +14,7 @@ cbuffer PushConstants : register(b3)
 {
     uint DepthIdx;              // Texture2DArray<float>: the drawn depth (slice 0), standard Z, 1 = nothing
     uint OutputUAVIdx;          // RWTexture2D<uint>: the level's map, (height << 16) | share
-    uint Merge;                 // 0: the solid meshes, written; 1: the vegetation, merged in
+    uint Merge;                 // 0: the solid meshes, written; 1: the vegetation, merged in; 2: the waters' surfaces, merged in whole
     uint Resolution;            // the map's texels a side (the depth has twice as many)
     uint TerrainPages;      // R16 heights; 0 = no terrain (nothing is dropped as low)
     float TerrainMaxHeight;
@@ -69,7 +69,8 @@ void CSReduce(uint3 id : SV_DispatchThreadID)
         // The sample's place: u along +x, v down from the top edge (−z)
         float2 uv = (float2(p) + 0.5) / (2.0 * Resolution);
         float2 xz = float2(Left + uv.x * Size, Top - uv.y * Size);
-        if (TerrainPages != 0)
+        // (not the waters: a surface a hand over its bed keeps the snow off it as one a fathom over it does)
+        if (TerrainPages != 0 && Merge != 2u)
         {
             float2 tuv = (xz - float2(TerrainOriginX, TerrainOriginZ)) / float2(TerrainSizeX, TerrainSizeZ);
             if (all(tuv >= 0.0) && all(tuv <= 1.0)
@@ -80,7 +81,17 @@ void CSReduce(uint3 id : SV_DispatchThreadID)
         share += 0.25;
     }
 
-    if (Merge != 0)
+    if (Merge == 2u)
+    {
+        // The waters' surfaces over what stands there: whole, since nothing falls through water onto its bed; the higher
+        // of the two as the cover's height (a bridge over the river stays the cover over it)
+        float beforeTop, beforeShare;
+        UnpackCover(output[id.xy], beforeTop, beforeShare);
+        if (beforeShare > 0.0)
+            top = share > 0.0 ? max(top, beforeTop) : beforeTop;
+        share = max(share, beforeShare);
+    }
+    else if (Merge != 0)
     {
         // The vegetation over what the solid meshes left open: the crowns let some of the fall through
         float solidTop, solidShare;

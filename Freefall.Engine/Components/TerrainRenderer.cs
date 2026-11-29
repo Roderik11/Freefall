@@ -3155,7 +3155,13 @@ namespace Freefall.Components
 
                 // The snow buries the grass and flowers (grass_compute.hlsl SnowBurial), less where the cover map keeps it off
                 var shelter = ShelterMap.Current;
-                cs.SetParam("SnowCover", Weather.SnowCover);
+                // by the cold of each plant's own place (climate.hlsli: ClimateMap), of what the weather laid
+                cs.SetParam("SnowCover", Weather.SnowLaid);
+                cs.SetParam("ClimateRect", ClimateMap.Rect);
+                cs.SetParam("ClimateNow", ClimateMap.Now);
+                cs.SetParam("ClimateMapIdx", ClimateMap.Srv);
+                cs.SetParam("SnowUniform", Weather.SnowUniform ? 1u : 0u);
+                cs.SetParam("SnowAnywhere", Weather.SnowAnywhere ? 1u : 0u);
                 cs.SetParam("ShelterMinY", shelter.MinY);
                 cs.SetParam("ShelterRangeY", shelter.RangeY);
                 cs.SetParam("ShelterLevel0", new Vector3(shelter.L0.Left, shelter.L0.Top, shelter.L0.Size));
