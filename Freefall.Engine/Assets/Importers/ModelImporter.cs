@@ -922,8 +922,9 @@ namespace Freefall.Assets.Importers
             if (_skeleton.Count > 0)
                 BuildMeshTransformMap(scene.RootNode, Matrix4x4.Identity, meshWorldTransforms);
 
-            // Meshes bound to the skeleton where it no longer stands: baked onto it as they were bound (MovedSinceBound)
-            var movedSinceBound = _skeleton.Count > 0 && !isDAE ? MovedSinceBound(scene, meshWorldTransforms) : null;
+            // Meshes bound with the skeleton somewhere else than it was put back to: baked with the rest of their move
+            // (PutBackWhereBound, in GenerateSkeleton)
+            var movedSinceBound = _skeleton.Count > 0 && !isDAE ? _meshesRebound : null;
 
             var nodeMeshCounts = new Dictionary<string, int>();
             foreach (var kvp in meshNodeNames)
@@ -1537,13 +1538,13 @@ namespace Freefall.Assets.Importers
         /// The meshes of a file whose skeleton was moved after they were bound to it, each with the move W that takes
         /// where the skin binds a bone to where the bone's node stands (node world = skin bind · W, one W for every
         /// bone of the mesh). Horse Animset Pro's horse: every node of its rig 44 cm along Z from where its skin binds
-        /// it. The skinning offsets are made from the nodes (CorrectOffsetMatrices), so the vertices, baked into world
-        /// space where the skin has them, were skinned W away from their bones: right while the bones stood still,
-        /// limbs pulled apart and the separately bound mane off the neck once they turned. Baked with W as well they lie
-        /// on the skeleton as they lay on it when bound, as Unity skins them.
-        /// A file counts only when every mesh of it with three bones or more is moved so, unscaled, and one of them
-        /// by something: a mesh of one or two bones proves nothing (the Medieval Civil &amp; Soldier pack's one-bone
-        /// pieces differ from its nodes by turns and are right as the offsets have them). Null when nothing moved.
+        /// it. The skinning offsets are made from the nodes (CorrectOffsetMatrices) and the vertices are baked into
+        /// world space where the skin has them, so left as it was each vertex was skinned W away from its bone: right
+        /// while the bones stood still, limbs pulled apart and the separately bound mane off the neck once they turned.
+        /// <see cref="PutBackWhereBound"/> moves the skeleton back. A file counts only when every mesh of it with three
+        /// bones or more is moved so, unscaled, and one of them by something: a mesh of one or two bones proves nothing
+        /// (the Medieval Civil &amp; Soldier pack's one-bone pieces differ from its nodes by turns and are right as the
+        /// offsets have them). Null when nothing moved.
         /// </summary>
         private Dictionary<int, Matrix4x4> MovedSinceBound(Scene scene, Dictionary<int, Matrix4x4> meshWorlds)
         {
@@ -1590,10 +1591,7 @@ namespace Freefall.Assets.Importers
                 if (many) movedMany = true;
                 moves[m] = first.Value;
             }
-            if (!movedMany) return null;
-
-            Debug.LogWarning("ModelImporter", $"'{System.IO.Path.GetFileName(_currentFilePath)}': {moves.Count} meshes bound to the skeleton where it no longer stands, baked onto it as they were bound");
-            return moves;
+            return movedMany ? moves : null;
         }
 
         private static bool SameMove(Matrix4x4 a, Matrix4x4 b, float near, float nearDegrees)
@@ -2169,8 +2167,79 @@ namespace Freefall.Assets.Importers
             FindBones(scene.RootNode);
             ValidateBones(scene);
             FlattenHierarchy(scene.RootNode);
+            // A skeleton moved after its meshes were bound to it is put back where they were bound, before the
+            // offsets are made from it (PutBackWhereBound)
+            _meshesRebound = isDAE ? null : PutBackWhereBound(scene);
             CorrectOffsetMatrices();
 
+        }
+
+        /// <summary>The meshes PutBackWhereBound found bound elsewhere than the skeleton was put back to, with the move
+        /// their vertices are baked with; null when the file's skeleton stands where its meshes were bound.</summary>
+        private Dictionary<int, Matrix4x4> _meshesRebound;
+
+        /// <summary>
+        /// A file whose skeleton was moved after its meshes were bound to it (<see cref="MovedSinceBound"/>: Horse Animset
+        /// Pro's horse, its rig's nodes 44 cm along Z from where its skin binds them) gets its skeleton put back: the top
+        /// bones under the scene's root are moved by the move of the mesh with the most bones, so every bone stands
+        /// where the skin binds it, as the separately exported mane and tail of the same rig stand. The offsets are then
+        /// made from those nodes as for any file (CorrectOffsetMatrices), the vertices stay where the skin has them, and
+        /// a pose made by clips is the same as before (clips key the top bones). So the meshes line up whether a clip
+        /// poses them or not; moving the vertices onto the moved skeleton instead parted a body from a mane of another
+        /// file whenever nothing posed them. A mesh bound with the skeleton somewhere else again (their reins, their
+        /// eyes) is baked with what is left of its own move. Null when nothing moved.
+        /// </summary>
+        private Dictionary<int, Matrix4x4> PutBackWhereBound(Scene scene)
+        {
+            if (_skeleton.Count == 0) return null;
+            var meshWorlds = new Dictionary<int, Matrix4x4>();
+            BuildMeshTransformMap(scene.RootNode, Matrix4x4.Identity, meshWorlds);
+            var moves = MovedSinceBound(scene, meshWorlds);
+            if (moves == null) return null;
+
+            // The move of the mesh with the most bones is the skeleton's
+            int most = -1;
+            Matrix4x4 skeletonMove = Matrix4x4.Identity;
+            foreach (var (m, w) in moves)
+                if (scene.Meshes[m].BoneCount > most) { most = scene.Meshes[m].BoneCount; skeletonMove = w; }
+            if (!Matrix4x4.Invert(skeletonMove, out var back)) return null;
+
+            // world(bone) · back for every bone: the top bones take it, their children follow. A top bone hangs from
+            // nothing, or from the scene's root, which stays as it is (no clip keys it: its bind is what poses it)
+            for (int i = 0; i < _skeleton.Count; i++)
+            {
+                int parent = _skeleton[i].Parent;
+                bool underSceneRoot = parent >= 0 && _skeleton[parent].Parent < 0 && _boneNames[parent] == scene.RootNode.Name;
+                bool top = parent < 0 && _boneNames[i] != scene.RootNode.Name;
+                if (!top && !underSceneRoot) continue;
+
+                var local = _skeleton[i].BindPoseMatrix;
+                if (top) local *= back;
+                else
+                {
+                    var root = _skeleton[parent].BindPoseMatrix;
+                    if (!Matrix4x4.Invert(root, out var rootInv)) continue;
+                    local = local * root * back * rootInv;
+                }
+                _skeleton[i].BindPoseMatrix = local;
+                Matrix4x4.Decompose(local, out var s, out var r, out var t);
+                _skeleton[i].BindPose = new BonePose { Position = t, Rotation = r, Scale = s };
+            }
+
+            // What is left for each skinned mesh: its own move after the skeleton's (W_m · back), where that is a move
+            float near = 1e-3f;
+            var rebound = new Dictionary<int, Matrix4x4>();
+            for (int m = 0; m < scene.MeshCount; m++)
+            {
+                if (!scene.Meshes[m].HasBones) continue;
+                var own = moves.TryGetValue(m, out var w) ? w : Matrix4x4.Identity;
+                var left = own * back;
+                if (!Matrix4x4.Decompose(left, out _, out var r, out var t)) continue;
+                if (t.Length() > near || MathF.Abs(r.W) < 0.99999f) rebound[m] = left;
+            }
+
+            Debug.LogWarning("ModelImporter", $"'{System.IO.Path.GetFileName(_currentFilePath)}': its skeleton stood where its meshes were not bound; put back where they were (moved by {skeletonMove.Translation}), {rebound.Count} meshes bound elsewhere again baked with the rest of their move");
+            return rebound;
         }
 
         /// <summary>
