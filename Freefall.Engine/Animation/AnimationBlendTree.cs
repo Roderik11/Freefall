@@ -42,6 +42,15 @@ namespace Freefall.Animation
 
         public float LevelFade = 0.6f;
 
+        /// <summary>
+        /// The <see cref="LevelParameter"/> is a measure, not a choice: between two whole numbers
+        /// the variants of both play, each by how near the parameter is to it, and nothing fades
+        /// (the parameter moves smoothly by itself). Horse Animset Pro's walk by the slope: the
+        /// walk down at -1, the walk at 0, the walk up at +1, the slope over the steepest it
+        /// climbs (50 degrees), so a 12 degree rise is a quarter of the walk up, not all of it.
+        /// </summary>
+        public bool LevelBlend;
+
         public override AnimationClip GetDominantClip() => _cachedDominantClip;
         private AnimationClip _cachedDominantClip;
 
@@ -265,6 +274,21 @@ namespace Freefall.Animation
 
             if (string.IsNullOrEmpty(LevelParameter))
                 Weigh(input, 0, normalizedWeights);
+            else if (LevelBlend)
+            {
+                // The two whole numbers either side of the parameter, by how near it is to each
+                float value = animator.GetParam(LevelParameter);
+                int lower = (int)MathF.Floor(value);
+                float share = value - lower;
+                Weigh(input, lower, normalizedWeights);
+                if (share > 1e-4f)
+                {
+                    Span<float> upper = count <= 32 ? stackalloc float[count] : new float[count];
+                    Weigh(input, lower + 1, upper);
+                    for (int i = 0; i < count; ++i)
+                        normalizedWeights[i] += (upper[i] - normalizedWeights[i]) * share;
+                }
+            }
             else
             {
                 // Which variants play: the level asked for, and on the way there a share of the last one
