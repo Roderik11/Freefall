@@ -216,14 +216,14 @@ namespace Freefall.Serialization
                 return;
             }
 
-            // ── Enum → int ──
+            // ── Enum → int (of any underlying type: an enum of bytes does not unbox as an int) ──
             if (field.Type.IsEnum)
             {
                 var defaultValue = field.GetAttribute<DefaultValueAttribute>();
                 if (defaultValue == null || !Equals(value, defaultValue.Value))
                 {
                     WriteFieldName(field, valueType, ref emitter);
-                    emitter.WriteInt32((int)value);
+                    emitter.WriteInt32(Convert.ToInt32(value));
                 }
                 return;
             }
@@ -706,10 +706,12 @@ namespace Freefall.Serialization
                 return;
             }
 
-            // ── Enum ──
+            // ── Enum: its number as written (a name in a hand-written file too), as the enum itself: an enum of bytes
+            // takes no boxed int ──
             if (field.Type.IsEnum)
             {
-                object value = parser.ReadScalarAsInt32();
+                object value = ReadEnum(ref parser, field.Type);
+                if (value == null) return;
                 field.SetValue(parent, value);
                 RecordSet(parent, field, value);
                 return;
