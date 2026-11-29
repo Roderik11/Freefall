@@ -1631,11 +1631,18 @@ namespace Freefall.Assets.Importers
             return (ta - tb).Length() <= near && degrees <= nearDegrees && (sa - sb).Length() < 0.01f;
         }
 
-        private static void BuildMeshTransformMap(Node node, Matrix4x4 parentTransform, Dictionary<int, Matrix4x4> map)
+        /// <summary>
+        /// Every mesh's world transform: the nodes above it composed. <paramref name="geometry"/> false leaves out the
+        /// geometric pivot nodes (an FBX geometric transform, Max's object offset): the world the skin was bound in.
+        /// A skin's vertices take the geometric transform before the bind (FBX SDK: TransformLink⁻¹ · Transform ·
+        /// Geometry), so where a skin was bound is told by the node's world without it (MovedSinceBound).
+        /// </summary>
+        private static void BuildMeshTransformMap(Node node, Matrix4x4 parentTransform, Dictionary<int, Matrix4x4> map,
+            bool geometry = true)
         {
             // Convert Assimp's Matrix4x4 to System.Numerics.Matrix4x4
             var at = node.Transform;
-            var localTransform = new Matrix4x4(
+            var localTransform = !geometry && IsGeometricPivot(node) ? Matrix4x4.Identity : new Matrix4x4(
                 at.A1, at.B1, at.C1, at.D1,
                 at.A2, at.B2, at.C2, at.D2,
                 at.A3, at.B3, at.C3, at.D3,
@@ -1650,7 +1657,7 @@ namespace Freefall.Assets.Importers
 
             if (node.HasChildren)
                 foreach (var child in node.Children)
-                    BuildMeshTransformMap(child, worldTransform, map);
+                    BuildMeshTransformMap(child, worldTransform, map, geometry);
         }
 
         private static bool IsCollisionPart(string name)
@@ -2317,8 +2324,12 @@ namespace Freefall.Assets.Importers
         private Dictionary<int, Matrix4x4> PutBackWhereBound(Scene scene)
         {
             if (_skeleton.Count == 0) return null;
+            // Where each skin was bound: the mesh's world without its geometric transform, which its vertices take
+            // before the bind. With it, Horse Animset Pro's reins (a Max object offset of 55 cm) counted that as a move
+            // of their own and were baked with it taken back out: every strap hung 0.52 m from its bones, and with the
+            // rein bones in the rider's hands the reins ran to his face (2026-11-29)
             var meshWorlds = new Dictionary<int, Matrix4x4>();
-            BuildMeshTransformMap(scene.RootNode, Matrix4x4.Identity, meshWorlds);
+            BuildMeshTransformMap(scene.RootNode, Matrix4x4.Identity, meshWorlds, geometry: false);
             var moves = MovedSinceBound(scene, meshWorlds);
             if (moves == null) return null;
 

@@ -226,9 +226,12 @@ namespace Freefall.Components
         public int ParticleCount, VertexFirst, VertexCount;
         public GraphicsBuffer Particles, Links, Vertices, VertexTris;
 
-        // Each particle's place at rest (the mesh's space), and the hips' height, for what hangs free and the tethers
+        // Each particle's place at rest (the mesh's space), and the hips' height, for what hangs free and the tethers; the
+        // bone each particle is skinned to most and the rig's bone names, for a cloth held by bones
         private Vector3[] _rest;
         private float _hipsY;
+        private int[] _mainBone;
+        private string[] _boneNames;
 
         /// <summary>Each particle's place at rest (the mesh's space): Cloth.RestPlaces.</summary>
         public IReadOnlyList<Vector3>? RestPlaces => _rest;
@@ -270,9 +273,10 @@ namespace Freefall.Components
 
         /// <summary>What decides a particle's limits (WriteLimits), from a Cloth Settings asset.</summary>
         public readonly record struct LimitsKey(ClothHold Held, float Anchor, Vector3 HeldToward, float HeldWithin, float Slope,
-                                                float MostAway, float Tether)
+                                                float MostAway, float Tether, string HeldBones)
         {
-            public static LimitsKey Of(ClothSettings s) => new(s.Held, s.Anchor, s.HeldToward, s.HeldWithin, s.Slope, s.MostAway, s.Tether);
+            public static LimitsKey Of(ClothSettings s) => new(s.Held, s.Anchor, s.HeldToward, s.HeldWithin, s.Slope, s.MostAway, s.Tether,
+                s.Held == ClothHold.Bones && s.HeldBones != null ? string.Join(",", s.HeldBones) : "");
         }
 
         /// <summary>Its particles' limits for these settings: made the first time they are asked for.</summary>
@@ -647,6 +651,18 @@ namespace Freefall.Components
 
             cloth._rest = rest.ToArray();
             cloth._hipsY = HipsHeight(mesh.Skeleton);
+            cloth._boneNames = mesh.Skeleton?.BoneNames;
+            cloth._mainBone = new int[count];
+            for (int i = 0; i < count; i++)
+            {
+                var w = bones[i];
+                int main = (int)w.BoneIDs.X;
+                float most = w.Weights.X;
+                if (w.Weights.Y > most) { main = (int)w.BoneIDs.Y; most = w.Weights.Y; }
+                if (w.Weights.Z > most) { main = (int)w.BoneIDs.Z; most = w.Weights.Z; }
+                if (w.Weights.W > most) main = (int)w.BoneIDs.W;
+                cloth._mainBone[i] = most > 0f ? main : -1;
+            }
             cloth.ParticleCount = count;
             cloth.VertexFirst = first;
             cloth.VertexCount = vertexCount;
@@ -678,14 +694,34 @@ namespace Freefall.Components
                 for (int i = 0; i < ParticleCount; i++) edge = MathF.Max(edge, Vector3.Dot(_rest[i], toward));
 
             var held = new List<int>();
-            for (int i = 0; i < ParticleCount; i++)
+            if (settings.Held == ClothHold.Bones)
             {
-                float away = settings.Held == ClothHold.Edge
-                    ? edge - settings.HeldWithin - Vector3.Dot(_rest[i], toward)
-                    : _hipsY + settings.Anchor - _rest[i].Y;
-                most[i] = Math.Clamp(away * settings.Slope, 0f, settings.MostAway);
-                if (most[i] <= 0f) held.Add(i);
+                // Held: what is skinned most to a named bone; the rest by its distance from the nearest of that at rest.
+                // None named or found: all of it held, as skinning has it
+                var named = new HashSet<string>(settings.HeldBones ?? new List<string>(), StringComparer.Ordinal);
+                for (int i = 0; i < ParticleCount; i++)
+                {
+                    int bone = _mainBone != null ? _mainBone[i] : -1;
+                    if (_boneNames != null && bone >= 0 && bone < _boneNames.Length && named.Contains(_boneNames[bone])) held.Add(i);
+                }
+                for (int i = 0; i < ParticleCount; i++)
+                {
+                    float nearest = float.MaxValue;
+                    foreach (int h in held) nearest = MathF.Min(nearest, Vector3.DistanceSquared(_rest[i], _rest[h]));
+                    most[i] = held.Count == 0 ? 0f : Math.Clamp(MathF.Sqrt(nearest) * settings.Slope, 0f, settings.MostAway);
+                }
+                if (held.Count == 0)
+                    for (int i = 0; i < ParticleCount; i++) held.Add(i);
             }
+            else
+                for (int i = 0; i < ParticleCount; i++)
+                {
+                    float away = settings.Held == ClothHold.Edge
+                        ? edge - settings.HeldWithin - Vector3.Dot(_rest[i], toward)
+                        : _hipsY + settings.Anchor - _rest[i].Y;
+                    most[i] = Math.Clamp(away * settings.Slope, 0f, settings.MostAway);
+                    if (most[i] <= 0f) held.Add(i);
+                }
 
             for (int i = 0; i < ParticleCount; i++)
             {

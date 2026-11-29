@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Numerics;
 using Category = System.ComponentModel.CategoryAttribute;
 using Description = System.ComponentModel.DescriptionAttribute;
@@ -12,6 +13,13 @@ namespace Freefall.Assets
 
         /// <summary>A banner or a flag: the cloth's edge furthest toward a side of the mesh (its bar, its pole) is held.</summary>
         Edge,
+
+        /// <summary>
+        /// Held where named bones move it: what is skinned most to one of <see cref="ClothSettings.HeldBones"/> stays
+        /// with its bones, the rest is free by its distance from that. Reins held in the rider's fists and at the bit
+        /// (Horse Animset Pro's reins are a Unity Cloth on the same three bones a side).
+        /// </summary>
+        Bones,
     }
 
     /// <summary>What a cloth's <see cref="ClothSettings.Damping"/> holds its motion against.</summary>
@@ -54,6 +62,9 @@ namespace Freefall.Assets
         [Description("A banner or a flag: how wide a band along that edge is held, in metres.")]
         [ValueRange(0f, 1f)]
         public float HeldWithin = 0.05f;
+
+        [Description("Held by bones: the bones whose part of the mesh is held (what is skinned most to one of them), by name as the rig has them: Reins_Bn_Hand_L, Reins_Bn_Head_L and so on for reins.")]
+        public List<string> HeldBones = new();
 
         [Description("How far a vertex may leave its held place for every metre it is from what is held.")]
         [ValueRange(0f, 3f)]
