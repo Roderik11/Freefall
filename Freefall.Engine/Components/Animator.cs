@@ -440,6 +440,7 @@ namespace Freefall.Components
             {
                 RootMotionDelta = Vector3.Zero;
                 RootTurnDelta = 0f;
+                RootLiftHeight = 0f;
             }
             else
             {
@@ -592,16 +593,28 @@ namespace Freefall.Components
         // --- Root motion ---
 
         /// <summary>
-        /// The travel over the ground that the playing states with
-        /// <see cref="AnimationState.RootMotion"/> asked for in the last update, in this entity's
-        /// local space: +Z forward, in metres on a character of scale 1. Zero for states without
-        /// the flag, which play in place.
+        /// The travel that the playing states with <see cref="AnimationState.RootMotion"/> asked for
+        /// in the last update, in this entity's local space: +Z forward, in metres on a character of
+        /// scale 1. Zero for states without the flag, which play in place. Over the ground in X and
+        /// Z; in Y the rise or fall of a state that has <see cref="AnimationState.RootLift"/> as
+        /// well (a leap carried up and down by its clip's arc, as Unity's root motion carries
+        /// height), else 0.
         ///
         /// It is not applied here. Whoever moves the character adds it to its own movement, in
         /// full, scaled, or with more on top (a knock-back that carries further than the clip):
         /// <c>move = velocity * dt + Transform.Rotation * animator.RootMotionDelta</c>.
         /// </summary>
         public Vector3 RootMotionDelta { get; private set; }
+
+        /// <summary>
+        /// How high the playing states with <see cref="AnimationState.RootLift"/> lift the character
+        /// now: their clip's lowest point over where it stands in the bind pose, which the pose has
+        /// taken out (metres on a character of scale 1; 0 without such a state). Its change over the
+        /// last update is <see cref="RootMotionDelta"/>'s Y for the states with RootMotion too. For
+        /// placing what the clips lift alike: a rider whose own clips carry the same leap.
+        /// </summary>
+        [Freefall.Reflection.DontSerialize]
+        public float RootLiftHeight { get; private set; }
 
         /// <summary>
         /// The turn about the vertical that the playing states with
@@ -1157,6 +1170,7 @@ namespace Freefall.Components
         private Vector3 _frameRootMotion; // blended over the layers updated so far this frame
         private Vector3 _layerRootMotion; // what the layer being updated asked for
         private float _frameRootTurn, _layerRootTurn;
+        private float _frameRootLift, _layerRootLift;
         private bool _layerRootPlays;
 
         // Un-retargeted: the first skeleton this Animator posed that has a root to travel by, and that root
@@ -1181,11 +1195,15 @@ namespace Freefall.Components
             return bones != null && rootBone >= 0;
         }
 
-        /// <summary>A state reports the travel and turn of its clip for this update (zero when it plays in place).</summary>
-        internal void AddRootMotion(Vector3 travel, float turned = 0f)
+        /// <summary>
+        /// A state reports the travel and turn of its clip for this update (zero when it plays in place), and with
+        /// RootLift how high its clip lifts the character now.
+        /// </summary>
+        internal void AddRootMotion(Vector3 travel, float turned = 0f, float lift = 0f)
         {
             _layerRootMotion += travel;
             _layerRootTurn += turned;
+            _layerRootLift += lift;
             _layerRootPlays = true;
         }
 
@@ -1193,6 +1211,7 @@ namespace Freefall.Components
         {
             _layerRootMotion = Vector3.Zero;
             _layerRootTurn = 0f;
+            _layerRootLift = 0f;
             _layerRootPlays = false;
         }
 
@@ -1218,11 +1237,13 @@ namespace Freefall.Components
             {
                 _frameRootMotion = _layerRootMotion;
                 _frameRootTurn = _layerRootTurn;
+                _frameRootLift = _layerRootLift;
             }
             else
             {
                 _frameRootMotion = Vector3.Lerp(_frameRootMotion, _layerRootMotion, share);
                 _frameRootTurn += (_layerRootTurn - _frameRootTurn) * share;
+                _frameRootLift += (_layerRootLift - _frameRootLift) * share;
             }
         }
 
@@ -1230,22 +1251,26 @@ namespace Freefall.Components
         {
             _frameRootMotion = Vector3.Zero;
             _frameRootTurn = 0f;
+            _frameRootLift = 0f;
 
             foreach (AnimationLayer layer in Animation.Layers)
                 layer.Update(this, Playback);
 
             // Into the entity's space: at the character's size, and turned the way its meshes are
             var travel = _frameRootMotion;
+            float lift = _frameRootLift;
             bool flip;
             if (_boneMap != null)
             {
                 travel *= _boneMap.PositionScale;
+                lift *= _boneMap.PositionScale;
                 flip = _boneMap.Target.FlipXZ;
             }
             else
                 flip = _poseRootSkeleton != null && _poseRootSkeleton.FlipXZ;
 
             RootMotionDelta = flip ? new Vector3(-travel.X, travel.Y, -travel.Z) : travel;
+            RootLiftHeight = lift;
 
             // Turning the meshes round by half a turn does not change which way a turn goes
             RootTurnDelta = _frameRootTurn;
@@ -1797,6 +1822,10 @@ namespace Freefall.Components
                 pose.PreviousSamples.RootBone = state.RootBone;
                 pose.Samples.Skeleton = skeleton;
                 pose.PreviousSamples.Skeleton = skeleton;
+                // A piece with a skeleton of its own is lifted as the body is (its own lowest point is no hoof)
+                var liftBones = state.NamedRoot && _poseRootSkeleton != null ? _poseRootSkeleton.Bones : null;
+                pose.Samples.LiftBones = pose.PreviousSamples.LiftBones = liftBones;
+                pose.Samples.LiftRoot = pose.PreviousSamples.LiftRoot = _poseRootBone;
                 pose.Samples.WantStance = Feet != null && Feet.Active;
 
                 pose.Weight = layer.GetWeight(this);

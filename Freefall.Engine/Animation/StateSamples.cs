@@ -65,6 +65,13 @@ namespace Freefall.Animation
         /// <summary>The skeleton being posed: a mirrored clip looks up its bone pairs by it.</summary>
         public Skeleton Skeleton;
 
+        /// <summary>
+        /// For a skeleton of a few bones beside the body's (a horse's mane or tail from a file of its own): the
+        /// body's bones and root, whose lowest point a lifting state measures its lift by. Null: its own.
+        /// </summary>
+        public Bone[] LiftBones;
+        public int LiftRoot = -1;
+
         /// <summary>The pose stands its feet on the ground: the clips say when each foot is down (see <see cref="Down"/>).</summary>
         public bool WantStance;
 

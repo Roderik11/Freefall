@@ -69,6 +69,13 @@ namespace Freefall.Animation
 
             /// <summary>The in-place channels with the clip's lift taken out as well; built when first asked for.</summary>
             public AnimationChannel[] LiftChannels;
+
+            /// <summary>The lift (in X) at each of the hips' position keys, built with <see cref="LiftChannels"/>; null for a clip with no position keys on the hips.</summary>
+            public VectorKeys Lift;
+
+            /// <summary>The in-place channels lifted by another skeleton's lift instead (the body's, for a mane or tail of its own), and that lift.</summary>
+            public AnimationChannel[] LiftChannelsFrom;
+            public VectorKeys LiftFrom;
         }
 
         // A clip whose lowest point never rises further than this above the ground has no lift (model units)
@@ -189,21 +196,41 @@ namespace Freefall.Animation
         /// <see cref="GetRootMotion(Bone[], int)"/>). With no root bone, or for a clip that does
         /// not travel, the clip's own channels.
         /// </summary>
-        internal AnimationChannel[] ChannelsFor(Bone[] bones, int rootBone, bool turning = false, bool lifting = false)
+        internal AnimationChannel[] ChannelsFor(Bone[] bones, int rootBone, bool turning = false, bool lifting = false,
+            VectorKeys liftFrom = null)
         {
             var binding = BindingFor(bones);
             if ((uint)rootBone >= (uint)bones.Length) return binding.Channels;
 
             var root = RootFor(binding, rootBone);
-            if (lifting) return LiftFor(binding, root);
+            if (lifting) return liftFrom != null ? LiftFor(binding, root, liftFrom) : LiftFor(binding, root);
             return turning ? root.TurnChannels : root.Channels;
+        }
+
+        /// <summary>
+        /// How high this clip lifts a skeleton whose hips are <paramref name="rootBone"/> at a time of it (ticks): its
+        /// lowest point over where it stands in the bind pose, as a lifting state takes it out of the pose. 0 for a
+        /// clip that does not lift it.
+        /// </summary>
+        internal float LiftAt(Bone[] bones, int rootBone, float ticks)
+            => LiftCurve(bones, rootBone) is { } lift ? lift.GetValue(ticks).X : 0f;
+
+        /// <summary>The lift <see cref="LiftAt"/> reads, at the hips' position keys (in X); null when there is none.</summary>
+        internal VectorKeys LiftCurve(Bone[] bones, int rootBone)
+        {
+            if (bones == null || (uint)rootBone >= (uint)bones.Length) return null;
+            var binding = BindingFor(bones);
+            var root = RootFor(binding, rootBone);
+            LiftFor(binding, root);
+            return root.Lift;
         }
 
         /// <summary>
         /// The in-place channels with the clip's lift taken out as well: how far the lowest point
         /// of the body is above where it stands in the bind pose (the flight of a jump, the drop
         /// before a landing). The pose then keeps its lowest point on the ground, and whoever
-        /// moves the character decides how high it is.
+        /// moves the character decides how high it is (by <c>Animator.RootMotionDelta</c>'s Y
+        /// for a state with RootMotion too).
         /// </summary>
         private AnimationChannel[] LiftFor(Binding binding, RootBinding root)
         {
@@ -212,11 +239,50 @@ namespace Freefall.Animation
 
             lock (_channels)
             {
-                return root.LiftChannels ??= BuildLift(binding, root);
+                return root.LiftChannels ??= BuildLift(binding, root, null, LiftNode());
             }
         }
 
-        private static AnimationChannel[] BuildLift(Binding binding, RootBinding root)
+        /// <summary>
+        /// The same, lifted by another skeleton's lift: a piece with a skeleton of its own beside the body (a horse's
+        /// mane or tail from a file of its own) has no hooves to measure by, and lifted by its own lowest point it rose
+        /// apart from the body.
+        /// </summary>
+        private AnimationChannel[] LiftFor(Binding binding, RootBinding root, VectorKeys liftFrom)
+        {
+            var lifted = root.LiftChannelsFrom;
+            if (lifted != null && root.LiftFrom == liftFrom) return lifted;
+
+            lock (_channels)
+            {
+                if (root.LiftChannelsFrom == null || root.LiftFrom != liftFrom)
+                {
+                    root.LiftChannelsFrom = BuildLift(binding, root, liftFrom, null);
+                    root.LiftFrom = liftFrom;
+                }
+                return root.LiftChannelsFrom;
+            }
+        }
+
+        /// <summary>
+        /// The channel named <see cref="LiftChannel"/>: a node of the clip's file whose height is the clip's lift
+        /// (ModelImporter's ClipConfig.LiftNode), or null.
+        /// </summary>
+        private AnimationChannel LiftNode()
+        {
+            foreach (var channel in _channels)
+                if (channel.Target == LiftChannel && channel.Position != null && channel.Position.Count > 0) return channel;
+            return null;
+        }
+
+        /// <summary>
+        /// The target of a channel whose height is the clip's lift, in place of its lowest point: the node Unity takes a
+        /// clip's root motion from (Horse Animset Pro's leaps carry a "Root" helper whose height is the leap's clean arc,
+        /// while the body's CG holds the crouch and the landing's give relative to it). Named so at import.
+        /// </summary>
+        public const string LiftChannel = "@lift";
+
+        private static AnimationChannel[] BuildLift(Binding binding, RootBinding root, VectorKeys liftFrom, AnimationChannel liftNode)
         {
             var bones = binding.Bones;
             int rootBone = root.RootBone;
@@ -254,11 +320,19 @@ namespace Freefall.Animation
 
             int count = positions.Count;
             var keys = new List<VectorKey>(count);
+            var lifts = new List<VectorKey>(count);
             float highest = 0f;
             for (int k = 0; k < count; k++)
             {
-                float lift = MathF.Max(0f, Lowest(positions[k].Time, bind: false) - ground);
+                // The model matrices at this key whatever the lift is measured by (the parent's is needed below); the
+                // lift node's height over where it starts, else the lowest point's over the bind pose's
+                float lowest = Lowest(positions[k].Time, bind: false);
+                float own = liftNode != null
+                    ? MathF.Max(0f, liftNode.Position.GetValue(positions[k].Time).Y - liftNode.Position[0].Value.Y)
+                    : MathF.Max(0f, lowest - ground);
+                float lift = liftFrom != null ? MathF.Max(0f, liftFrom.GetValue(positions[k].Time).X) : own;
                 highest = MathF.Max(highest, lift);
+                lifts.Add(new VectorKey { Time = positions[k].Time, Value = new Vector3(lift, 0f, 0f) });
 
                 var above = parent >= 0 ? model[parent] : Matrix4x4.Identity;
                 if (!Matrix4x4.Invert(above, out var toParent)) return root.Channels;
@@ -269,6 +343,7 @@ namespace Freefall.Animation
             }
 
             if (highest < LiftThreshold) return root.Channels;
+            if (liftFrom == null) root.Lift = new VectorKeys(lifts);
 
             var channels = (AnimationChannel[])root.Channels.Clone();
             channels[rootBone] = new AnimationChannel { Target = hips.Target, Position = new VectorKeys(keys), Rotation = hips.Rotation, Scale = hips.Scale };

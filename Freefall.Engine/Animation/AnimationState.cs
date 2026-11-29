@@ -253,7 +253,16 @@ namespace Freefall.Animation
                     }
                 }
 
-                animator.AddRootMotion(RootMotion ? travel : Vector3.Zero, turned);
+                // The lift taken out of the pose (RootLift), and with RootMotion its rise or fall as the travel's
+                // height: root motion carries the leap up and down, as Unity's does
+                float lift = 0f;
+                if (RootLift && !TravelInPose && !Reverse)
+                {
+                    lift = LiftAt(animator, pb, GetTimeElapsed(pb));
+                    if (RootMotion) travel.Y = lift - LiftAt(animator, pb, before);
+                }
+
+                animator.AddRootMotion(RootMotion ? travel : Vector3.Zero, turned, lift);
             }
         }
 
@@ -273,6 +282,14 @@ namespace Freefall.Animation
 
             clip.GetRootMotion(bones, rootBone)
                 .Step(clip.TicksAt(fromSeconds), clip.TicksAt(toSeconds), wraps, turning, out travel, out turned);
+        }
+
+        /// <summary>How high this state's clip lifts the character at a time of it (seconds), on the root motion's skeleton.</summary>
+        internal float LiftAt(Animator animator, AnimationPlayback pb, float seconds)
+        {
+            var clip = pb.ClipOf(this);
+            if (clip == null || !animator.TryGetRootSource(out var bones, out int rootBone)) return 0f;
+            return clip.LiftAt(bones, rootBone, clip.TicksAt(seconds));
         }
 
         /// <summary>
@@ -394,7 +411,8 @@ namespace Freefall.Animation
             ref var sample = ref samples.Add();
             sample.Mirror = mirrored && samples.Skeleton != null ? MirrorMap.Of(samples.Skeleton) : null;
             sample.MirrorLegsOnly = mirrored && pb.AnimationSet != null && pb.AnimationSet.MirrorLegsOnly;
-            sample.Channels = clip.ChannelsFor(bones, rootBone, turning, lifting);
+            var liftFrom = lifting && samples.LiftBones != null ? clip.LiftCurve(samples.LiftBones, samples.LiftRoot) : null;
+            sample.Channels = clip.ChannelsFor(bones, rootBone, turning, lifting, liftFrom);
             sample.Ticks = clip.TicksAt(Reverse ? MathF.Max(0f, clip.DurationSeconds - time) : time);
             sample.Share = share;
             sample.PreviousChannels = null;
@@ -417,7 +435,8 @@ namespace Freefall.Animation
                 {
                     float point = Aligned(time * clip.DurationSecondsInverse, pb.StartOf(this), pb.PreviousStartOf(this), Loop);
                     if (Reverse) point = 1f - point;
-                    sample.PreviousChannels = previous.ChannelsFor(bones, rootBone, turning, lifting);
+                    sample.PreviousChannels = previous.ChannelsFor(bones, rootBone, turning, lifting,
+                        lifting && samples.LiftBones != null ? previous.LiftCurve(samples.LiftBones, samples.LiftRoot) : null);
                     sample.PreviousTicks = previous.TicksAt(point * previous.DurationSeconds);
                     sample.SetFade = pb.SetFade;
                 }

@@ -70,6 +70,25 @@ namespace Freefall.Assets.Importers
         public float To;
 
         /// <summary>
+        /// With <see cref="From"/>: the clip starts with its hips over where the take began, as a clip of its own does,
+        /// not where the take had carried them by then. For a part of a take that travels into it: Horse Animset Pro's
+        /// canter leap is frames 8-52 of a take that canters into it, its landing 33-52, and played in place the pose
+        /// kept the hips where each part begins, 1.9 m and 6 m ahead of the horse (its body leapt 6 m forward at the
+        /// landing and slid back as the gait took over). Not for a part meant to begin elsewhere (a dismount that begins
+        /// in the saddle). Applied at import: a change needs a reimport.
+        /// </summary>
+        public bool FromTakeStart;
+
+        /// <summary>
+        /// A node of the file whose height is the clip's lift (AnimationState.RootLift), in place of the body's lowest
+        /// point: the node Unity takes the clip's root motion from (its motion node). Horse Animset Pro's leaps carry a
+        /// "Root" helper beside the CG whose height is the leap's clean arc; lifted by the lowest hoof instead, the root
+        /// stayed down at the take-off while the body reared up in the pose, and the rider fixed to the root hung at the
+        /// horse's side. The node's channel is kept under AnimationClip.LiftChannel. Applied at import.
+        /// </summary>
+        public string LiftNode;
+
+        /// <summary>
         /// The clip plays in place (an animal pack's walk or run): give it the travel its feet imply, so that root
         /// motion carries the creature at the clip's own pace with the surge of every step, and the feet that are
         /// down stay where they are (FootTravel). Applied at import: a change needs a reimport.
@@ -1960,7 +1979,25 @@ namespace Freefall.Assets.Importers
             // Only a part of the take is the clip (ClipConfig.From / To)
             var config = FindClipConfig(clip.Name);
             if (config != null && config.To > config.From)
+            {
+                var travelled = config.FromTakeStart && config.From > 0f ? TravelBefore(scene, anim, clip, config.From) : default;
                 clip.Cut(config.From, config.To);
+                if (travelled.Skeleton != null) BackToTakeStart(clip, travelled);
+            }
+
+            if (config != null && !string.IsNullOrEmpty(config.LiftNode))
+            {
+                bool found = false;
+                foreach (var channel in clip.Channels)
+                    if (channel.Target == config.LiftNode)
+                    {
+                        channel.Target = AnimationClip.LiftChannel;
+                        found = true;
+                        break;
+                    }
+                if (!found)
+                    Debug.LogWarning("ModelImporter", $"'{System.IO.Path.GetFileName(_currentFilePath)}' '{clip.Name}': no node '{config.LiftNode}' for the clip's lift");
+            }
 
             if (config != null && config.Turn != 0f)
                 TurnClip(scene, clip, config.Turn);
@@ -2001,6 +2038,79 @@ namespace Freefall.Assets.Importers
                         // The key's own turn first, then the clip's
                         channel.Rotation[i].Value = turn * channel.Rotation[i].Value;
             }
+        }
+
+        // How far a take's hips went over the ground before a cut (ClipConfig.FromTakeStart), on the skeleton measured by
+        private struct TakeTravel
+        {
+            public Skeleton Skeleton;
+            public int Hips;
+            public Vector3 Travel;
+        }
+
+        private TakeTravel TravelBefore(Scene scene, Assimp.Animation anim, AnimationClip clip, float fromTicks)
+        {
+            var skeleton = _skeleton.Count > 0
+                ? new Skeleton { Bones = _skeleton.ToArray(), BoneNames = _boneNames.ToArray() }
+                : SkeletonOfNodes(scene, anim);
+            int hips = FootTravel.RootOf(skeleton);
+            if (hips < 0) return default;
+            var channels = ChannelsByBone(clip, skeleton);
+            var keys = channels[hips]?.Position;
+            float start = keys != null && keys.Count > 0 ? keys[0].Time : 0f;
+            var travel = ModelOf(skeleton, channels, hips, fromTicks).Translation - ModelOf(skeleton, channels, hips, start).Translation;
+            travel.Y = 0f;
+            return travel.LengthSquared() < 1e-6f ? default : new TakeTravel { Skeleton = skeleton, Hips = hips, Travel = travel };
+        }
+
+        /// <summary>
+        /// The cut clip's hips moved back over the ground by what the take travelled before the cut: their position keys
+        /// sampled every frame, each moved in the space it is in (the bones above the hips as the clip has them then).
+        /// </summary>
+        private static void BackToTakeStart(AnimationClip clip, TakeTravel taken)
+        {
+            var bones = taken.Skeleton.Bones;
+            var channels = ChannelsByBone(clip, taken.Skeleton);
+            var hips = channels[taken.Hips];
+            if (hips == null) return;
+            int parent = bones[taken.Hips].Parent;
+            float step = MathF.Max(clip.TicksPerSecond / 30f, 1e-3f);
+            var keys = new List<VectorKey>();
+            for (float ticks = 0f; ; ticks += step)
+            {
+                float at = MathF.Min(ticks, clip.Duration);
+                var pose = bones[taken.Hips].BindPose;
+                hips.GetBoneTransform(bones[taken.Hips], at, ref pose);
+                var above = parent >= 0 ? ModelOf(taken.Skeleton, channels, parent, at) : Matrix4x4.Identity;
+                if (!Matrix4x4.Invert(above, out var toParent)) return;
+                keys.Add(new VectorKey { Time = at, Value = pose.Position - Vector3.TransformNormal(taken.Travel, toParent) });
+                if (at >= clip.Duration) break;
+            }
+            hips.Position = new VectorKeys(keys);
+        }
+
+        private static AnimationChannel[] ChannelsByBone(AnimationClip clip, Skeleton skeleton)
+        {
+            var byBone = new AnimationChannel[skeleton.Bones.Length];
+            foreach (var channel in clip.Channels)
+            {
+                int bone = skeleton.FindBone(channel.Target);
+                if (bone >= 0) byBone[bone] = channel;
+            }
+            return byBone;
+        }
+
+        // A bone's model matrix at a time of a clip (ticks): its pose and those of the bones above it
+        private static Matrix4x4 ModelOf(Skeleton skeleton, AnimationChannel[] channels, int bone, float ticks)
+        {
+            var model = Matrix4x4.Identity;
+            for (int b = bone; b >= 0; b = skeleton.Bones[b].Parent)
+            {
+                var pose = skeleton.Bones[b].BindPose;
+                channels[b]?.GetBoneTransform(skeleton.Bones[b], ticks, ref pose);
+                model *= Matrix4x4.CreateScale(pose.Scale) * Matrix4x4.CreateFromQuaternion(pose.Rotation) * Matrix4x4.CreateTranslation(pose.Position);
+            }
+            return model;
         }
 
         /// <summary>
