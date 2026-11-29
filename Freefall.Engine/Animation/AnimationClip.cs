@@ -573,6 +573,15 @@ namespace Freefall.Animation
         {
             ChannelsFor(bones)[boneIndex]?.GetBoneTransform(bones[boneIndex], TicksAt(time), ref result);
         }
+
+        /// <summary>
+        /// <see cref="GetBonePose"/> on the spot, as a state plays the clip: the travel over the ground taken off
+        /// the hips <paramref name="rootBone"/> (<see cref="GetRootMotion(Bone[], int)"/>). With no root bone, as it is.
+        /// </summary>
+        internal void GetBonePoseInPlace(Bone[] bones, int rootBone, int boneIndex, float time, ref BonePose result)
+        {
+            ChannelsFor(bones, rootBone)[boneIndex]?.GetBoneTransform(bones[boneIndex], TicksAt(time), ref result);
+        }
     }
 
     /// <summary>

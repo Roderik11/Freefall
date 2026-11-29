@@ -154,6 +154,7 @@ namespace Freefall.Components
 
         // Un-retargeted pose: model-space rotations while it is blended (see BlendLayers)
         private Bone[] _poseBones;
+        private int _poseBonesRoot = -1;   // their hips, for a clip previewed in place
         private Quaternion[] _poseModelRot;
         private bool _trackPoseModelRot;
         private bool _sourceEvaluated;
@@ -544,20 +545,25 @@ namespace Freefall.Components
         private float _previewSeconds;
         private long _previewUntil;
         private bool _previewing;
+        private bool _previewInPlace;
 
         /// <summary>
         /// Show one clip at one moment in place of what the graph plays: for an editor that
         /// scrubs through a clip on this character. It lasts <paramref name="holdSeconds"/>
         /// and has to be asked for again to stay (every frame while scrubbing), so a character
         /// is never left frozen by something that stopped asking. The clip shows as it is, with
-        /// its travel: a lunge reaches as far as it reaches. The graph stands still meanwhile
-        /// and no events are reported. Null ends it at once.
+        /// its travel: a lunge reaches as far as it reaches. With <paramref name="inPlace"/> the
+        /// travel over the ground is taken out as a state takes it out, so a looped walk stays
+        /// on the spot instead of walking off and jumping back at each loop; the surge of each
+        /// stride still shows. The graph stands still meanwhile and no events are reported. Null
+        /// ends it at once.
         /// </summary>
-        public void Preview(AnimationClip clip, float seconds, float holdSeconds = 0.25f)
+        public void Preview(AnimationClip clip, float seconds, float holdSeconds = 0.25f, bool inPlace = false)
         {
             _previewClip = clip;
             _previewSeconds = MathF.Max(0f, seconds);
             _previewUntil = Environment.TickCount64 + (long)(MathF.Max(0f, holdSeconds) * 1000f);
+            _previewInPlace = inPlace;
         }
 
         /// <summary>The clip being shown through <see cref="Preview"/> in the last update, or null.</summary>
@@ -1416,7 +1422,9 @@ namespace Freefall.Components
                 var srcBone = source.Bones[j];
                 BonePose blendPose = srcBone.BindPose;
 
-                if (preview != null)
+                if (preview != null && _previewInPlace)
+                    preview.GetBonePoseInPlace(source.Bones, _boneMap.SourceRoot, j, _previewSeconds, ref blendPose);
+                else if (preview != null)
                     preview.GetBonePose(source.Bones, j, _previewSeconds, ref blendPose);
                 else
                     BlendLayers(source.Bones, j, _srcAnimModelRot, ref blendPose);
@@ -1727,6 +1735,9 @@ namespace Freefall.Components
 
             /// <summary>The hips of the skeleton, -1 when it has none: clips are posed without their travel there.</summary>
             public int RootBone = -1;
+
+            /// <summary>A skeleton without hips of its own had its root looked for by the body's (see where it is set).</summary>
+            public bool NamedRoot;
 
             /// <summary>How far the skeleton reaches from its root (<see cref="SizeOf"/>).</summary>
             public float Size = 1f;
@@ -2123,9 +2134,21 @@ namespace Freefall.Components
                     }
                 }
 
+                // A piece skinned to a skeleton of its own that holds only the bones it needs (Horse Animset Pro's
+                // mane and tail come from files of their own: the tail's is CG, Pelvis and five tail bones) has no
+                // feet to find its hips by. It travels by the bone named as the body's root, or a clip played in
+                // place leaves it behind: the gallop carried the tail off 2 m ahead of the horse (2026-11-29). Looked
+                // for once, as soon as the body's skeleton has been posed.
+                if (state.RootBone < 0 && !state.NamedRoot && _poseRootSkeleton != null && _poseRootSkeleton != target)
+                {
+                    state.NamedRoot = true;
+                    state.RootBone = target.FindBone(_poseRootSkeleton.BoneNames[_poseRootBone]);
+                }
+
                 // Without retargeting the pose is blended on this skeleton directly: track its
                 // model-space rotations when a masked layer keeps its own orientation.
                 _poseBones = skeleton;
+                _poseBonesRoot = state.RootBone;
                 _trackPoseModelRot = !_previewing && PrepareLayers(state, target);
                 if (_trackPoseModelRot && (_poseModelRot == null || _poseModelRot.Length != count))
                     _poseModelRot = new Quaternion[count];
@@ -2296,7 +2319,9 @@ namespace Freefall.Components
             else
             {
                 blendPose = bone.BindPose;
-                if (_previewing)
+                if (_previewing && _previewInPlace)
+                    _previewClip.GetBonePoseInPlace(_poseBones, _poseBonesRoot, boneIndex, _previewSeconds, ref blendPose);
+                else if (_previewing)
                     _previewClip.GetBonePose(_poseBones, boneIndex, _previewSeconds, ref blendPose);
                 else
                     BlendLayers(_poseBones, boneIndex, _poseModelRot, ref blendPose);
