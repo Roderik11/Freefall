@@ -94,8 +94,8 @@ namespace Freefall.Assets.Importers
         /// <summary>
         /// Degrees the clip is turned about the upright through the model's origin: a take captured facing the other way
         /// from the rest of its pack (a rider pack's mount clips, made with the horse turned round, that would end in the
-        /// saddle facing its tail). The keys of the nodes at the top of the file are turned; a node there that the clip
-        /// does not key is not. Applied at import: a change needs a reimport.
+        /// saddle facing its tail). The keys of the nodes at the top of the file are turned, a node the take does not
+        /// key with them (its rest channel, AddRestChannels). Applied at import: a change needs a reimport.
         /// </summary>
         public float Turn;
 
@@ -922,6 +922,9 @@ namespace Freefall.Assets.Importers
             if (_skeleton.Count > 0)
                 BuildMeshTransformMap(scene.RootNode, Matrix4x4.Identity, meshWorldTransforms);
 
+            // Meshes bound to the skeleton where it no longer stands: baked onto it as they were bound (MovedSinceBound)
+            var movedSinceBound = _skeleton.Count > 0 && !isDAE ? MovedSinceBound(scene, meshWorldTransforms) : null;
+
             var nodeMeshCounts = new Dictionary<string, int>();
             foreach (var kvp in meshNodeNames)
             {
@@ -941,6 +944,8 @@ namespace Freefall.Assets.Importers
                 // Without this, each part's vertices are in its own node-local space.
                 bool bakeNodeTransform = meshWorldTransforms.TryGetValue(meshIdx, out var meshWorldXform) && !isDAE && _skeleton.Count > 0;                            ;
                 if (!bakeNodeTransform) meshWorldXform = Matrix4x4.Identity;
+                else if (movedSinceBound != null && movedSinceBound.TryGetValue(meshIdx, out var sinceBound))
+                    meshWorldXform *= sinceBound;
 
                 for (int i = 0; i < mesh.VertexCount; i++)
                 {
@@ -1528,6 +1533,77 @@ namespace Freefall.Assets.Importers
         /// Build a map of Assimp mesh index → accumulated world transform.
         /// This bakes the FBX node hierarchy transforms into each mesh's coordinate space.
         /// </summary>
+        /// <summary>
+        /// The meshes of a file whose skeleton was moved after they were bound to it, each with the move W that takes
+        /// where the skin binds a bone to where the bone's node stands (node world = skin bind · W, one W for every
+        /// bone of the mesh). Horse Animset Pro's horse: every node of its rig 44 cm along Z from where its skin binds
+        /// it. The skinning offsets are made from the nodes (CorrectOffsetMatrices), so the vertices, baked into world
+        /// space where the skin has them, were skinned W away from their bones: right while the bones stood still,
+        /// limbs pulled apart and the separately bound mane off the neck once they turned. Baked with W as well they lie
+        /// on the skeleton as they lay on it when bound, as Unity skins them.
+        /// A file counts only when every mesh of it with three bones or more is moved so, unscaled, and one of them
+        /// by something: a mesh of one or two bones proves nothing (the Medieval Civil &amp; Soldier pack's one-bone
+        /// pieces differ from its nodes by turns and are right as the offsets have them). Null when nothing moved.
+        /// </summary>
+        private Dictionary<int, Matrix4x4> MovedSinceBound(Scene scene, Dictionary<int, Matrix4x4> meshWorlds)
+        {
+            // Where each bone stands as the skeleton's bind, as CorrectOffsetMatrices builds it
+            var world = new Dictionary<string, Matrix4x4>(StringComparer.Ordinal);
+            var chain = new Matrix4x4[_skeleton.Count];
+            float extent = 0f;
+            for (int i = 0; i < _skeleton.Count; i++)
+            {
+                chain[i] = _skeleton[i].Parent >= 0 ? _skeleton[i].BindPoseMatrix * chain[_skeleton[i].Parent] : _skeleton[i].BindPoseMatrix;
+                world[_boneNames[i]] = chain[i];
+                extent = MathF.Max(extent, chain[i].Translation.Length());
+            }
+            // Half a percent of the skeleton's size, and half a degree, count as the same move
+            float near = MathF.Max(extent * 0.005f, 1e-5f);
+            const float NearDegrees = 0.5f;
+
+            var moves = new Dictionary<int, Matrix4x4>();
+            bool movedMany = false;
+            for (int m = 0; m < scene.MeshCount; m++)
+            {
+                var mesh = scene.Meshes[m];
+                if (!mesh.HasBones || !meshWorlds.TryGetValue(m, out var meshWorld)) continue;
+
+                Matrix4x4? first = null;
+                bool rigid = true;
+                foreach (var bone in mesh.Bones)
+                {
+                    if (!world.TryGetValue(bone.Name, out var node) || !Matrix4x4.Invert(ToMatrix(bone.OffsetMatrix), out var unbind)) continue;
+                    if (!Matrix4x4.Invert(unbind * meshWorld, out var fromSkin)) continue;
+                    var w = fromSkin * node;
+                    if (first == null) { first = w; continue; }
+                    if (!SameMove(first.Value, w, near, NearDegrees)) { rigid = false; break; }
+                }
+                if (first == null) continue;
+
+                bool many = mesh.BoneCount >= 3;
+                if (!Matrix4x4.Decompose(first.Value, out var s, out var r, out var t)) { if (many) return null; continue; }
+                bool unscaled = MathF.Abs(s.X - 1f) < 0.01f && MathF.Abs(s.Y - 1f) < 0.01f && MathF.Abs(s.Z - 1f) < 0.01f;
+                bool moved = t.Length() > near || 2f * MathF.Acos(MathF.Min(1f, MathF.Abs(r.W))) * 180f / MathF.PI > NearDegrees;
+
+                if (many && !(rigid && unscaled)) return null;   // not one skeleton moved: leave the file as it is
+                if (!moved || !rigid || !unscaled) continue;
+                if (many) movedMany = true;
+                moves[m] = first.Value;
+            }
+            if (!movedMany) return null;
+
+            Debug.LogWarning("ModelImporter", $"'{System.IO.Path.GetFileName(_currentFilePath)}': {moves.Count} meshes bound to the skeleton where it no longer stands, baked onto it as they were bound");
+            return moves;
+        }
+
+        private static bool SameMove(Matrix4x4 a, Matrix4x4 b, float near, float nearDegrees)
+        {
+            if (!Matrix4x4.Decompose(a, out var sa, out var ra, out var ta) || !Matrix4x4.Decompose(b, out var sb, out var rb, out var tb)) return false;
+            float degrees = 2f * MathF.Acos(MathF.Min(1f, MathF.Abs(System.Numerics.Quaternion.Dot(
+                System.Numerics.Quaternion.Normalize(ra), System.Numerics.Quaternion.Normalize(rb))))) * 180f / MathF.PI;
+            return (ta - tb).Length() <= near && degrees <= nearDegrees && (sa - sb).Length() < 0.01f;
+        }
+
         private static void BuildMeshTransformMap(Node node, Matrix4x4 parentTransform, Dictionary<int, Matrix4x4> map)
         {
             // Convert Assimp's Matrix4x4 to System.Numerics.Matrix4x4
@@ -1877,6 +1953,12 @@ namespace Freefall.Assets.Importers
                     ComposePivotChannels(scene, clip, bone, channels, scale);
             }
 
+            // A bone the take does not key stands as this file has it, not as the skeleton's bind, as Unity reads a
+            // clip file: Horse Animset Pro's riding idle keys 27 of its rider's 54 bones and leaves R_CG, the body's
+            // root, resting in the saddle 70 cm up in that file, where the rig stands it at 94.5
+            if (anim.NodeAnimationChannelCount > 0)
+                AddRestChannels(scene, clip, scale);
+
             // Only a part of the take is the clip (ClipConfig.From / To)
             var config = FindClipConfig(clip.Name);
             if (config != null && config.To > config.From)
@@ -1972,6 +2054,37 @@ namespace Freefall.Assets.Importers
             }
             Add(scene.RootNode);
             return new Skeleton { Bones = bones.ToArray(), BoneNames = names.ToArray() };
+        }
+
+        /// <summary>
+        /// A constant channel for every node of the file the clip does not move (pivot nodes folded in, as a bone's bind
+        /// is made, <see cref="CollapsedLocal"/>; the scene's root and the pivot nodes themselves left out): its resting
+        /// pose in this file. Without it such a bone stood as the skeleton playing the clip has it in its bind, which is
+        /// another file's rest. Nodes that are no bone of that skeleton find no bone and cost nothing.
+        /// </summary>
+        private static void AddRestChannels(Scene scene, AnimationClip clip, float scale)
+        {
+            var moved = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var channel in clip.Channels)
+                moved.Add(channel.Target);
+
+            void Visit(Node node, bool sceneRoot)
+            {
+                if (!sceneRoot && !IsPivotNode(node) && !string.IsNullOrEmpty(node.Name) && moved.Add(node.Name)
+                    && Matrix4x4.Decompose(CollapsedLocal(node, out _), out var s, out var r, out var t))
+                {
+                    clip.AddChannel(new AnimationChannel
+                    {
+                        Target = node.Name,
+                        Position = new VectorKeys(new List<VectorKey> { new VectorKey { Time = 0f, Value = t * scale } }),
+                        Rotation = new QuaternionKeys(new List<QuaternionKey> { new QuaternionKey { Time = 0f, Value = r } }),
+                        Scale = new VectorKeys(new List<VectorKey> { new VectorKey { Time = 0f, Value = s } }),
+                    });
+                }
+                if (node.HasChildren)
+                    foreach (Node child in node.Children) Visit(child, false);
+            }
+            Visit(scene.RootNode, true);
         }
 
         private const string PivotMarker = "_$AssimpFbx$_";
