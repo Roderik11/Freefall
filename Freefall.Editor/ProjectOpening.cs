@@ -40,9 +40,9 @@ namespace Freefall.Editor
             ("Scanning assets", 0.5),
             ("Importing changed assets", 0.2),       // + per asset to import, set once the count is known
             ("Checking for new files", 0.45),
-            ("Generating thumbnails", 0.05),         // + per thumbnail
             ("Compiling scripts and shaders", 2.3),
             ("Loading scripts", 0.25),
+            ("Generating thumbnails", 0.05),         // + per thumbnail
             ("Building the editor", 0.7),
             ("Opening the scene view", 0.05),
         };
@@ -124,15 +124,32 @@ namespace Freefall.Editor
                     await AssetDatabase.ImportAllAsync((detail, fraction) => Report(detail, 0.6f + 0.4f * fraction));
                 });
 
+                // ── Workers: Roslyn and DXC, side by side ──
+                var assetsDirectory = Engine.Project.AssetsDirectory;
+                ScriptCompiler.BuildResult scripts = null;
+                await Step(3, Runs.Worker, () =>
+                {
+                    Report("C# scripts, GPU culling shaders", 0f);
+                    var compileScripts = Task.Run(() => scripts = ScriptCompiler.BuildForInitialize(assetsDirectory));
+                    var compileCuller = Task.Run(() => CommandBuffer.PrepareCuller(Engine.Device));
+                    Task.WaitAll(compileScripts, compileCuller);
+                });
+
+                // ── Main thread: slices between frames ──
+                await Step(4, Runs.Main, () => ScriptCompiler.Initialize(assetsDirectory, scripts));
+
                 // ── Main thread: thumbnails for a few milliseconds per frame (at least one) ──
+                // After the scripts: a prefab's thumbnail reads the whole prefab, and its project components
+                // (Mount, Health, Lootable...) only resolve once the scripts are loaded. Before them, every new
+                // prefab logged "cannot resolve type" once per script component (2026-11-29).
                 AssetDatabase.ThumbnailBatch thumbnails = null;
-                await Step(3, Runs.Main, () =>
+                await Step(5, Runs.Main, () =>
                     thumbnails = AssetDatabase.BeginMissingThumbnails(() => new ThumbnailRenderer()));
                 try
                 {
                     if (thumbnails.Total > 0)
                     {
-                        SetWeight(3, Steps[3].Weight + thumbnails.Total * SecondsPerThumbnail);
+                        SetWeight(5, Steps[5].Weight + thumbnails.Total * SecondsPerThumbnail);
                         while (!thumbnails.IsFinished)
                         {
                             Report($"Thumbnail {thumbnails.Done + 1}/{thumbnails.Total}: {thumbnails.NextTypeName}",
@@ -150,20 +167,6 @@ namespace Freefall.Editor
                     if (thumbnails != null)
                         await OnMain("Thumbnail renderer", thumbnails.Dispose);
                 }
-
-                // ── Workers: Roslyn and DXC, side by side ──
-                var assetsDirectory = Engine.Project.AssetsDirectory;
-                ScriptCompiler.BuildResult scripts = null;
-                await Step(4, Runs.Worker, () =>
-                {
-                    Report("C# scripts, GPU culling shaders", 0f);
-                    var compileScripts = Task.Run(() => scripts = ScriptCompiler.BuildForInitialize(assetsDirectory));
-                    var compileCuller = Task.Run(() => CommandBuffer.PrepareCuller(Engine.Device));
-                    Task.WaitAll(compileScripts, compileCuller);
-                });
-
-                // ── Main thread: slices between frames ──
-                await Step(5, Runs.Main, () => ScriptCompiler.Initialize(assetsDirectory, scripts));
 
                 // The asset browser's type map scans every loaded assembly (0.4 s): after the scripts, off the main thread
                 await Step(6, Runs.Worker, AssetDragData.WarmTypeMap);
