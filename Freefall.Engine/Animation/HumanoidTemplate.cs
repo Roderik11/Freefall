@@ -237,13 +237,14 @@ namespace Freefall.Animation
         public static Dictionary<HumanoidBone, int> Detect(Skeleton skeleton)
         {
             var result = new Dictionary<HumanoidBone, int>();
+            string rigPrefix = RigPrefix(skeleton.BoneNames);
 
             for (int i = 0; i < skeleton.BoneNames.Length; i++)
             {
                 string name = skeleton.BoneNames[i];
                 if (string.IsNullOrEmpty(name)) continue;
 
-                var (coreName, side) = NormalizeBoneName(name);
+                var (coreName, side) = NormalizeBoneName(name, rigPrefix);
                 if (string.IsNullOrEmpty(coreName)) continue;
 
                 // Try center bones (hips, spine, etc.)
@@ -295,7 +296,7 @@ namespace Freefall.Animation
                     }
                     if (!matched)
                     {
-                        var (norm, side) = NormalizeBoneName(name);
+                        var (norm, side) = NormalizeBoneName(name, rigPrefix);
                         unmatched.Append($"\n  [{i}] \"{name}\" → \"{norm}\" ({side})");
                     }
                 }
@@ -309,9 +310,14 @@ namespace Freefall.Animation
         /// Normalize a bone name by stripping rig prefixes and detecting left/right side.
         /// Uses pattern matching instead of hardcoded prefix lists.
         /// </summary>
-        private static (string name, BoneSide side) NormalizeBoneName(string raw)
+        private static (string name, BoneSide side) NormalizeBoneName(string raw, string rigPrefix)
         {
             string name = raw;
+
+            // The rig's own prefix first (RigPrefix): on Horse Animset Pro's rider every bone starts with "R_",
+            // which the side patterns below read as the right side, so every bone was a right one and none mapped
+            if (rigPrefix != null && name.Length > rigPrefix.Length && name.StartsWith(rigPrefix, StringComparison.Ordinal))
+                name = name.Substring(rigPrefix.Length);
 
             // Strip prefixes delimited by ':' or '|' (handles mixamorig:, Armature|, etc.)
             int sepIdx = name.LastIndexOfAny(PrefixSeparators);
@@ -379,6 +385,37 @@ namespace Freefall.Animation
 
         private static readonly char[] PrefixSeparators = { ':', '|' };
 
+        /// <summary>
+        /// The prefix that names the rig rather than a bone: the longest start of a name, ending in '_' or ' ',
+        /// that at least three quarters of the skeleton's bones share ("R_" on every bone of Horse Animset Pro's
+        /// rider, "Bip01 " on a biped's, "CC_Base_" on Character Creator's). Null when there is none. A side's own
+        /// prefix ("L_", "R_", "L ") is on half the sided bones at most, never on three quarters of the skeleton,
+        /// so it is never taken for the rig's.
+        /// </summary>
+        private static string RigPrefix(string[] names)
+        {
+            const int Longest = 16;
+            var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+            int total = 0;
+            foreach (string name in names)
+            {
+                if (string.IsNullOrEmpty(name)) continue;
+                total++;
+                for (int i = 1; i < name.Length - 1 && i < Longest; i++)
+                {
+                    if (name[i] is not ('_' or ' ')) continue;
+                    string prefix = name.Substring(0, i + 1);
+                    counts[prefix] = counts.TryGetValue(prefix, out int n) ? n + 1 : 1;
+                }
+            }
+
+            string best = null;
+            foreach (var (prefix, n) in counts)
+                if (n * 4 >= total * 3 && (best == null || prefix.Length > best.Length))
+                    best = prefix;
+            return best;
+        }
+
         // ─────────────────────────────────────────────────────
         // Alias tables
         // Core names are matched case-insensitively after normalization.
@@ -420,47 +457,47 @@ namespace Freefall.Animation
             (HumanoidBone.LeftFoot, HumanoidBone.RightFoot,
                 new[] { "Foot" }),
             (HumanoidBone.LeftToes, HumanoidBone.RightToes,
-                new[] { "ToeBase", "Toe", "Toes", "ball", "toe" }),
+                new[] { "ToeBase", "Toe", "Toes", "ball", "toe", "Toe0" }),
 
             // Fingers — Thumb
             (HumanoidBone.LeftThumbProximal, HumanoidBone.RightThumbProximal,
-                new[] { "HandThumb1", "thumb_01", "thumb1", "f_thumb_01", "ThumbProximal" }),
+                new[] { "HandThumb1", "thumb_01", "thumb1", "f_thumb_01", "ThumbProximal", "Finger0" }),
             (HumanoidBone.LeftThumbIntermediate, HumanoidBone.RightThumbIntermediate,
-                new[] { "HandThumb2", "thumb_02", "thumb2", "f_thumb_02", "ThumbIntermediate" }),
+                new[] { "HandThumb2", "thumb_02", "thumb2", "f_thumb_02", "ThumbIntermediate", "Finger01" }),
             (HumanoidBone.LeftThumbDistal, HumanoidBone.RightThumbDistal,
-                new[] { "HandThumb3", "thumb_03", "thumb3", "f_thumb_03", "ThumbDistal" }),
+                new[] { "HandThumb3", "thumb_03", "thumb3", "f_thumb_03", "ThumbDistal", "Finger02" }),
 
             // Fingers — Index
             (HumanoidBone.LeftIndexProximal, HumanoidBone.RightIndexProximal,
-                new[] { "HandIndex1", "index_01", "index1", "f_index_01", "IndexProximal" }),
+                new[] { "HandIndex1", "index_01", "index1", "f_index_01", "IndexProximal", "Finger1" }),
             (HumanoidBone.LeftIndexIntermediate, HumanoidBone.RightIndexIntermediate,
-                new[] { "HandIndex2", "index_02", "index2", "f_index_02", "IndexIntermediate" }),
+                new[] { "HandIndex2", "index_02", "index2", "f_index_02", "IndexIntermediate", "Finger11" }),
             (HumanoidBone.LeftIndexDistal, HumanoidBone.RightIndexDistal,
-                new[] { "HandIndex3", "index_03", "index3", "f_index_03", "IndexDistal" }),
+                new[] { "HandIndex3", "index_03", "index3", "f_index_03", "IndexDistal", "Finger12" }),
 
             // Fingers — Middle
             (HumanoidBone.LeftMiddleProximal, HumanoidBone.RightMiddleProximal,
-                new[] { "HandMiddle1", "middle_01", "middle1", "f_middle_01", "MiddleProximal" }),
+                new[] { "HandMiddle1", "middle_01", "middle1", "f_middle_01", "MiddleProximal", "Finger2" }),
             (HumanoidBone.LeftMiddleIntermediate, HumanoidBone.RightMiddleIntermediate,
-                new[] { "HandMiddle2", "middle_02", "middle2", "f_middle_02", "MiddleIntermediate" }),
+                new[] { "HandMiddle2", "middle_02", "middle2", "f_middle_02", "MiddleIntermediate", "Finger21" }),
             (HumanoidBone.LeftMiddleDistal, HumanoidBone.RightMiddleDistal,
-                new[] { "HandMiddle3", "middle_03", "middle3", "f_middle_03", "MiddleDistal" }),
+                new[] { "HandMiddle3", "middle_03", "middle3", "f_middle_03", "MiddleDistal", "Finger22" }),
 
             // Fingers — Ring
             (HumanoidBone.LeftRingProximal, HumanoidBone.RightRingProximal,
-                new[] { "HandRing1", "ring_01", "ring1", "f_ring_01", "RingProximal" }),
+                new[] { "HandRing1", "ring_01", "ring1", "f_ring_01", "RingProximal", "Finger3" }),
             (HumanoidBone.LeftRingIntermediate, HumanoidBone.RightRingIntermediate,
-                new[] { "HandRing2", "ring_02", "ring2", "f_ring_02", "RingIntermediate" }),
+                new[] { "HandRing2", "ring_02", "ring2", "f_ring_02", "RingIntermediate", "Finger31" }),
             (HumanoidBone.LeftRingDistal, HumanoidBone.RightRingDistal,
-                new[] { "HandRing3", "ring_03", "ring3", "f_ring_03", "RingDistal" }),
+                new[] { "HandRing3", "ring_03", "ring3", "f_ring_03", "RingDistal", "Finger32" }),
 
             // Fingers — Little/Pinky
             (HumanoidBone.LeftLittleProximal, HumanoidBone.RightLittleProximal,
-                new[] { "HandPinky1", "pinky_01", "pinky1", "f_pinky_01", "LittleProximal", "PinkyProximal" }),
+                new[] { "HandPinky1", "pinky_01", "pinky1", "f_pinky_01", "LittleProximal", "PinkyProximal", "Finger4" }),
             (HumanoidBone.LeftLittleIntermediate, HumanoidBone.RightLittleIntermediate,
-                new[] { "HandPinky2", "pinky_02", "pinky2", "f_pinky_02", "LittleIntermediate", "PinkyIntermediate" }),
+                new[] { "HandPinky2", "pinky_02", "pinky2", "f_pinky_02", "LittleIntermediate", "PinkyIntermediate", "Finger41" }),
             (HumanoidBone.LeftLittleDistal, HumanoidBone.RightLittleDistal,
-                new[] { "HandPinky3", "pinky_03", "pinky3", "f_pinky_03", "LittleDistal", "PinkyDistal" }),
+                new[] { "HandPinky3", "pinky_03", "pinky3", "f_pinky_03", "LittleDistal", "PinkyDistal", "Finger42" }),
 
             // Eyes
             (HumanoidBone.LeftEye, HumanoidBone.RightEye,
