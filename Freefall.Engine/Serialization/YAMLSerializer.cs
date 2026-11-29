@@ -539,12 +539,18 @@ namespace Freefall.Serialization
                     // the global namespace have no dot ("TfRect"): a key that is no field of the type, names a type
                     // assignable to it and opens a mapping is a discriminator too, or the element's fields would be
                     // skipped (it would load as a default object).
-                    bool bareDiscriminator = key != null && !key.Contains('.') && !fields.TryGetValue(key, out _)
+                    //
+                    // A full name is one with a dot or a '+': a nested class of a script type in the global namespace
+                    // is written "MountKind+Leap", which is neither a dotted name nor any type's simple name ("Leap"):
+                    // read as an unknown field, the element came back as a default object, every value zero (a mount
+                    // kind's leap profiles, lost on every load of the asset; 2026-11-29). No field name holds a '+'.
+                    bool fullName = key != null && (key.Contains('.') || key.Contains('+'));
+                    bool bareDiscriminator = key != null && !fullName && !fields.TryGetValue(key, out _)
                         && parser.CurrentEventType == ParseEventType.MappingStart
                         && (key == type.Name || Reflector.FindTypeBySimpleName(key) is { } bare && type.IsAssignableFrom(bare));
-                    if (key != null && (key.Contains('.') || bareDiscriminator))
+                    if (key != null && (fullName || bareDiscriminator))
                     {
-                        var resolvedType = key.Contains('.') ? Reflector.GetType(key)
+                        var resolvedType = fullName ? Reflector.GetType(key)
                                          : key == type.Name ? type : Reflector.FindTypeBySimpleName(key);
                         if (resolvedType != null && type.IsAssignableFrom(resolvedType))
                         {

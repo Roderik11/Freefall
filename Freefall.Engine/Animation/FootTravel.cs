@@ -73,6 +73,42 @@ namespace Freefall.Animation
             return new StrongBox<int>(FeetOf(s.Bones, out _).Length >= 2 ? Split(s.Bones) : -1);
         }).Value;
 
+        /// <summary>
+        /// The bone a clip moves the body by: the highest bone above <paramref name="root"/> (<see cref="RootOf"/>) that
+        /// stands where the root stands in the bind pose and has position keys in the clip; else the root. Horse Animset
+        /// Pro's rig hangs its Pelvis on a CG at the same place, and its clips move the CG (Unity's root motion node for
+        /// the rig) while the Pelvis only sways under it. Taken off the Pelvis, the travel stayed on the CG and the
+        /// Pelvis's keys undid it: exact for one clip, but blended clips mix each bone's local transform on its own, so the
+        /// CG's metre of travel under one clip's turn and the Pelvis's undoing under another's no longer cancelled, and a
+        /// turn blending in slid the hooves, jumping 11 cm whenever the turn clip's cycle started over (2026-11-29).
+        /// Root motion's split (<see cref="AnimationClip"/>'s travel, turn and lift) and the importer's FromTakeStart
+        /// work on this bone.
+        /// </summary>
+        public static int TravelBone(Bone[] bones, AnimationChannel[] channels, int root)
+        {
+            if (bones == null || channels == null || (uint)root >= (uint)bones.Length) return root;
+            var at = BindModel(bones, root).Translation;
+            float near = MathF.Max(1e-3f, 0.01f * MathF.Abs(at.Y));
+            int travel = root;
+            for (int b = bones[root].Parent; b >= 0; b = bones[b].Parent)
+            {
+                if (Vector3.DistanceSquared(BindModel(bones, b).Translation, at) > near * near) break;
+                if (channels[b]?.Position is { Count: >= 2 }) travel = b;
+            }
+            return travel;
+        }
+
+        static Matrix4x4 BindModel(Bone[] bones, int bone)
+        {
+            var model = Matrix4x4.Identity;
+            for (int b = bone; b >= 0; b = bones[b].Parent)
+            {
+                var pose = bones[b].BindPose;
+                model *= Matrix4x4.CreateScale(pose.Scale) * Matrix4x4.CreateFromQuaternion(pose.Rotation) * Matrix4x4.CreateTranslation(pose.Position);
+            }
+            return model;
+        }
+
         // From the top bone with the most below it, down into the child holding at least BodyShare of what is below,
         // to the bone where that no longer holds. Parents come before their children in a skeleton.
         static int Split(Bone[] bones)

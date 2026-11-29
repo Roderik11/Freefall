@@ -72,6 +72,9 @@ namespace Freefall.Animation
         private sealed class RootBinding
         {
             public int RootBone;
+
+            /// <summary>The bone the travel, turn and lift are taken off: the root or a keyed bone above it at its place (<see cref="FootTravel.TravelBone"/>).</summary>
+            public int TravelBone;
             public RootMotionTrack Track;
             public AnimationChannel[] Channels;
 
@@ -296,7 +299,7 @@ namespace Freefall.Animation
         private static AnimationChannel[] BuildLift(Binding binding, RootBinding root, VectorKeys liftFrom, AnimationChannel liftNode)
         {
             var bones = binding.Bones;
-            int rootBone = root.RootBone;
+            int rootBone = root.TravelBone;
             var hips = root.Channels[rootBone];
             var positions = hips?.Position;
             if (positions == null || positions.Count < 1) return root.Channels;
@@ -442,12 +445,16 @@ namespace Freefall.Animation
         /// measured in model space, through whatever the bones above the hips do, and taken out
         /// of the hips' position keys in the space those are in.
         /// </summary>
-        private RootBinding BuildRoot(Binding binding, int rootBone)
+        private RootBinding BuildRoot(Binding binding, int skeletonRoot)
         {
             var bones = binding.Bones;
+            // The travel is taken off the bone the clip moves the body by: the hips, or a keyed bone above them at their
+            // place (FootTravel.TravelBone: Horse Animset Pro's CG over its Pelvis)
+            int rootBone = FootTravel.TravelBone(bones, binding.Channels, skeletonRoot);
             var result = new RootBinding
             {
-                RootBone = rootBone,
+                RootBone = skeletonRoot,
+                TravelBone = rootBone,
                 Track = RootMotionTrack.Nothing,
                 Channels = binding.Channels,
                 TurnChannels = binding.Channels,

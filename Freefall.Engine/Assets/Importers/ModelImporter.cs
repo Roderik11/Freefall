@@ -2067,6 +2067,10 @@ namespace Freefall.Assets.Importers
             int hips = FootTravel.RootOf(skeleton);
             if (hips < 0) return default;
             var channels = ChannelsByBone(clip, skeleton);
+            // Measured on and moved back on the bone root motion takes the travel off (a keyed bone above the hips at
+            // their place, HAP's CG): moved on the hips while the CG kept the take's travel, the cut clip's body stood
+            // under a CG metres away that its Pelvis undid, and any blend with it slid
+            hips = FootTravel.TravelBone(skeleton.Bones, channels, hips);
             var keys = channels[hips]?.Position;
             float start = keys != null && keys.Count > 0 ? keys[0].Time : 0f;
             var travel = ModelOf(skeleton, channels, hips, fromTicks).Translation - ModelOf(skeleton, channels, hips, start).Translation;
