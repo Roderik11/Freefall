@@ -809,6 +809,66 @@ namespace Freefall.Components
         }
 
         /// <summary>
+        /// <see cref="TryGetBonePose(HumanoidBone, out Matrix4x4)"/> for a bone by its name, on any rig (a horse's
+        /// Spine2, its rein bones): where it was when the character was last posed, in the entity's own space and without
+        /// scale. False until posed once after the first call, and for a name the skeleton does not have.
+        /// </summary>
+        public bool TryGetBonePose(string bone, out Matrix4x4 pose)
+        {
+            pose = Matrix4x4.Identity;
+            _keepBonePoses = true;
+
+            var skeleton = _bonePoseSkeleton;
+            var poses = _bonePoses;
+            if (skeleton == null || poses == null || string.IsNullOrEmpty(bone)) return false;
+
+            int index = skeleton.FindBone(bone);
+            if ((uint)index >= (uint)poses.Length) return false;
+
+            var model = poses[index];
+            if (skeleton.FlipXZ) model *= Matrix4x4.CreateScale(-1f, 1f, -1f);
+            if (!Matrix4x4.Decompose(model, out _, out var rotation, out var position)) return false;
+
+            pose = Matrix4x4.CreateFromQuaternion(rotation) * Matrix4x4.CreateTranslation(position);
+            return true;
+        }
+
+        /// <summary>
+        /// Where a bone stands in a clip's pose at a moment, as a state plays the clip in place (its travel taken off
+        /// the body's hips), in the space <see cref="TryGetBonePose(string, out Matrix4x4)"/> answers in. For a point
+        /// fixed to a bone where a pose has the bone: Horse Animset Pro hangs its rider's mount point on the horse's
+        /// Spine1 where the bone is at rest, and the point then rides the spine through every clip. False until the
+        /// character has been posed once after a call to TryGetBonePose, and for a name its skeleton does not have.
+        /// </summary>
+        public bool TryGetBonePose(AnimationClip clip, float seconds, string bone, out Matrix4x4 pose)
+        {
+            pose = Matrix4x4.Identity;
+            _keepBonePoses = true;
+
+            var skeleton = _bonePoseSkeleton;
+            if (skeleton == null || clip == null || string.IsNullOrEmpty(bone)) return false;
+            int index = skeleton.FindBone(bone);
+            var bones = skeleton.Bones;
+            if ((uint)index >= (uint)bones.Length) return false;
+            int root = ReferenceEquals(skeleton, _poseRootSkeleton) ? _poseRootBone : HipsOf(skeleton);
+
+            // Up the bone's own chain into model space
+            var model = Matrix4x4.Identity;
+            for (int i = index; i >= 0; i = bones[i].Parent)
+            {
+                var local = bones[i].BindPose;
+                if (root >= 0) clip.GetBonePoseInPlace(bones, root, i, seconds, ref local);
+                else clip.GetBonePose(bones, i, seconds, ref local);
+                model *= Matrix4x4.CreateScale(local.Scale) * Matrix4x4.CreateFromQuaternion(local.Rotation) * Matrix4x4.CreateTranslation(local.Position);
+            }
+
+            if (skeleton.FlipXZ) model *= Matrix4x4.CreateScale(-1f, 1f, -1f);
+            if (!Matrix4x4.Decompose(model, out _, out var rotation, out var position)) return false;
+            pose = Matrix4x4.CreateFromQuaternion(rotation) * Matrix4x4.CreateTranslation(position);
+            return true;
+        }
+
+        /// <summary>
         /// Where a foot was when the character was last posed, in the entity's own space: the
         /// points under its heel and the ball of the foot, as footfalls measure them, and the
         /// ankle. False until it has been posed once after the first call.

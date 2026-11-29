@@ -12,13 +12,15 @@ namespace Freefall.Animation
     [AssetPacker(".anim")]
     public class AnimationClipPacker : AssetPacker<AnimationClip>
     {
-        public override int Version => 1;
+        // 2: AnimationClip.ExactTravel after the ticks
+        public override int Version => 2;
 
         public override void Pack(BinaryWriter w, AnimationClip clip)
         {
             w.Write(clip.Name ?? string.Empty);
             w.Write(clip.Duration);
             w.Write(clip.TicksPerSecond);
+            w.Write(clip.ExactTravel);
 
             w.Write(clip.Channels.Count);
             foreach (var channel in clip.Channels)
@@ -36,6 +38,7 @@ namespace Freefall.Animation
             clip.Name = r.ReadString();
             clip.Duration = r.ReadSingle();
             clip.TicksPerSecond = r.ReadSingle();
+            if (version >= 2) clip.ExactTravel = r.ReadBoolean();
 
             int channelCount = r.ReadInt32();
             for (int i = 0; i < channelCount; i++)

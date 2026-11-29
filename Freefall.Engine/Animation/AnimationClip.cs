@@ -38,6 +38,17 @@ namespace Freefall.Animation
         public float DurationSecondsInverse => 1f / DurationSeconds;
 
         /// <summary>
+        /// Root motion follows the hips' path over the ground exactly, as Unity's does on a generic rig
+        /// (<see cref="RootMotionKind.Path"/> for every clip that travels), instead of an even pace along the line from
+        /// the first key to the last for a clip whose hips stray less than 0.2 hip heights from it. The pose then keeps
+        /// the hips over the root all the time, so clips that blend while they travel agree on where the body is: Horse
+        /// Animset Pro's walk turning right and its straight walk put their planted hooves 43 cm apart held by an even
+        /// pace and 25 cm apart by the path, and a turn blending in slid the hooves that much sideways.
+        /// From <c>ModelImporter.ExactTravel</c>.
+        /// </summary>
+        public bool ExactTravel;
+
+        /// <summary>
         /// Which channel moves each bone of one skeleton (null: none). Channels are matched to
         /// bones by name once per skeleton, so sampling a bone is an array read.
         /// </summary>
@@ -490,7 +501,7 @@ namespace Freefall.Animation
             float pathSurge = PathSurge * hipHeight, netTravel = NetTravel * hipHeight;
             var kind = RootMotionKind.None;
             if (net.X * net.X + net.Z * net.Z > netTravel * netTravel)
-                kind = surgeSquared > pathSurge * pathSurge ? RootMotionKind.Path : RootMotionKind.Steady;
+                kind = ExactTravel || surgeSquared > pathSurge * pathSurge ? RootMotionKind.Path : RootMotionKind.Steady;
 
             // How far the hips turn about the vertical from the first key to the last, summed
             // key to key so that more than half a turn is counted right

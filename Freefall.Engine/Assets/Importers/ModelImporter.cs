@@ -164,6 +164,16 @@ namespace Freefall.Assets.Importers
         /// </summary>
         public bool ConvertAxes = false;
 
+        /// <summary>
+        /// The file's clips travel as Unity's root motion moves a generic rig: the root follows the hips' path over the
+        /// ground exactly, frame by frame, and never an even pace along the line from the first key to the last
+        /// (<see cref="AnimationClip.ExactTravel"/>). For a pack made for Unity whose clips blend into each other while
+        /// they travel and turn: Horse Animset Pro's turning walks, held against the straight walk by an even pace, put
+        /// their hooves 43 cm from the walk's, and a turn blending in slid them sideways. Applied at import.
+        /// </summary>
+        [System.ComponentModel.Description("The clips travel as Unity's root motion moves them: the root follows the hips' path over the ground exactly, never an even pace from the first key to the last. For packs made for Unity whose travelling clips blend into each other (Horse Animset Pro's horse). Needs a reimport.")]
+        public bool ExactTravel = false;
+
         public bool Optimize = false;
         public bool LeftHanded = true;
         public bool FlipUVs = false;
@@ -2013,6 +2023,7 @@ namespace Freefall.Assets.Importers
                     Debug.LogWarning("ModelImporter", $"'{System.IO.Path.GetFileName(_currentFilePath)}' '{clip.Name}': RootFromFeet found no feet that slide; the clip stays in place");
             }
 
+            clip.ExactTravel = ExactTravel;
             return clip;
         }
 
