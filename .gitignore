@@ -73,3 +73,4 @@ ThirdParty/DLSS/win-x64/
 # Local secrets written by `elevenlabs onboard`
 /.env.local
 /Tools/TerrainKits
+/Tools
