@@ -669,6 +669,17 @@ namespace Freefall.Graphics
 
             var held = new HashSet<Material>(materials);
             OnDemandTextures.HoldNow(held);
+            // Never with a texture that has not arrived: its material draws the pending one in its place (grey, no
+            // alpha: wood without bark, no leaves at all), and the picture would go into the cache as it is. Asked
+            // again shortly instead (Of's tries).
+            foreach (var m in held)
+                foreach (var texture in m.Textures.Values)
+                    if (texture is { OnDemand: true, Arrived: false, DemandFailed: false })
+                    {
+                        s_nothing = $"its texture '{texture.Name}' is not on the GPU yet";
+                        foreach (var h in held) h.Release();
+                        return null;
+                    }
             Atlases atlases;
             s_drawsSkipped = 0;
             try { atlases = DrawViews(device, impostor, draws, materials); }

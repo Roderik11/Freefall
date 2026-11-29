@@ -35,8 +35,10 @@ namespace Freefall.Graphics
         /// <summary>Bump when the capture or the atlases' contents change: every cached impostor is captured again.</summary>
         // 2: named by the mesh where a prefab is one mesh; 3 held strips of each view (taken out again: measured slower);
         // 4: as 2; 5: a file says what it was captured from (CacheInputs), for a build's scan; 6: a plant's occlusion is
-        // its own in full times a part of its sky share (PlantSkyShare), where the draw took half of the product
-        private const int CacheVersion = 6;
+        // its own in full times a part of its sky share (PlantSkyShare), where the draw took half of the product; 7: all
+        // captured again after StreamingManager.Flush waited for the batch before the last (a version 6 atlas could
+        // hold a material's pending texture in place of its own: Beech_A had no leaves)
+        private const int CacheVersion = 7;
 
         private const int CacheMagic = 0x31504D49;   // "IMP1"
 
@@ -195,6 +197,47 @@ namespace Freefall.Graphics
             // Whoever draws with them asks again when its far forms are made again (a tree outside the cells when its
             // renderer registers its draws again, which the same event makes it do)
             if (stale.Count > 0) World.WorldCells.FarFormsChanged();
+        }
+
+        private static bool s_pruned;
+
+        // The cache files of other versions go, once a session, on a worker: nothing reads them (a version is in the
+        // key, so a new one never overwrites an old one's file), and two versions in one evening left 740 MB of them
+        // in TestWorld's Cache. The editor only: a game has no Cache folder of its own.
+        private static void PruneOldVersions()
+        {
+            if (!Engine.HostedByEditor) { s_pruned = true; return; }
+            string? root = AssetDatabase.Project?.CacheDirectory;
+            if (root == null || !Directory.Exists(root)) return;   // no project open yet: asked again next frame
+            s_pruned = true;
+            System.Threading.Tasks.Task.Run(() =>
+            {
+                int removed = 0; long bytes = 0;
+                try
+                {
+                    foreach (string path in Directory.EnumerateFiles(root, "*.impostor", SearchOption.AllDirectories))
+                    {
+                        try
+                        {
+                            int magic, version;
+                            using (var reader = new BinaryReader(File.OpenRead(path)))
+                            {
+                                magic = reader.ReadInt32();
+                                version = reader.ReadInt32();
+                            }
+                            if (magic != CacheMagic || version == CacheVersion) continue;
+                            long size = new FileInfo(path).Length;
+                            File.Delete(path);
+                            removed++; bytes += size;
+                        }
+                        catch (IOException) { }
+                        catch (UnauthorizedAccessException) { }
+                    }
+                }
+                catch (Exception ex) { Debug.LogWarning("Impostors", $"Cache files of older versions could not be removed: {ex.Message}"); }
+                if (removed > 0)
+                    Debug.LogAlways($"[Impostors] {removed} cache files of older versions removed ({bytes / 1048576.0:0} MB)");
+            });
         }
 
         private static string? TexconvPath()
@@ -425,6 +468,7 @@ namespace Freefall.Graphics
         /// ones. Main thread, once a frame (WorldCellSystem).</summary>
         public static void Pump()
         {
+            if (!s_pruned) PruneOldVersions();
             TrackView();
             while (s_compressed.TryDequeue(out var done))
             {

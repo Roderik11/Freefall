@@ -555,7 +555,15 @@ namespace Freefall.Graphics
                     StreamingManager.Instance?.Flush();
                 foreach (var texture in textures)
                 {
-                    if (!texture.OnDemand || texture.Arrived || texture.Native == null || !texture.GpuReady) continue;
+                    if (!texture.OnDemand || texture.Arrived) continue;
+                    if (texture.Native == null || !texture.GpuReady)
+                    {
+                        // Its holders keep their pending texture: whoever draws now draws that (said, since it was
+                        // silent and an impostor's capture kept the picture)
+                        if (!texture.DemandFailed)
+                            Debug.LogWarning("Texture", $"'{texture.Name}' (on demand) is not on the GPU after waiting for it: drawn as pending for now");
+                        continue;
+                    }
                     texture.Arrived = true;
                     texture.NotifyHolders();
                 }

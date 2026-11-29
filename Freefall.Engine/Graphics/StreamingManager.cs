@@ -312,9 +312,14 @@ namespace Freefall.Graphics
                     break;
                 }
             }
-            // Wait for the last GPU fence to complete
-            long lastSubmitted = Interlocked.Read(ref _nextFenceValue) - 1;
-            if (lastSubmitted > 0)
+            // Wait for the last GPU fence to complete. A batch signals the counter's new value (Interlocked.Increment
+            // returns it; the counter starts at 1, which nothing signals), so the last one signalled is the counter
+            // itself. Until 2026-11-29 this waited for one less: the batch before the last. A texture that went up in
+            // the last batch was then not ready yet when its reader asked (Texture.GpuReady), now and then: an impostor
+            // captured in that moment drew its materials' pending texture, grey wood and no leaves, and kept it in its
+            // cache file (TestWorld's Beech_A, one of 289).
+            long lastSubmitted = Interlocked.Read(ref _nextFenceValue);
+            if (lastSubmitted > 1)
             {
                 int timeout = 5000; // 5s safety timeout
                 while ((long)_fence.CompletedValue < lastSubmitted)
