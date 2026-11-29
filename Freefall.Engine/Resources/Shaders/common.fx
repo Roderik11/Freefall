@@ -90,6 +90,11 @@ cbuffer SceneConstants : register(b0)
 
     // ── Impostor capture (Graphics.Impostors) ──
     float CaptureNeutral;              // 1 while a prefab is drawn for its impostor: nothing that is one placement's own (TreeTint) goes into the picture; 0 in every frame
+
+    // ── Plants pushed aside by bodies (Graphics.GrassBending, set per view by DeferredRenderer) — GrassBendAt below ──
+    uint GrassBendIdx;                 // Texture2D<float2>: the bend round the camera now, world cells wrapped into it; 0 = nothing presses
+    uint GrassBendPrevIdx;             // the same as last frame had it, for the motion vectors; 0 = this frame's
+    float2 GrassBendCenter;            // world xz the field is centred on (it reaches GRASS_BEND_SPAN / 2 each way)
 }
 
 // ── Motion vectors: an effect with MotionVectors=true writes its surface's own motion into the G-buffer's SV_Target6 ──
@@ -356,6 +361,47 @@ float3 TreeSway(float3 worldPos, float3 origin)
 float3 TreeSwayedBefore(float3 rest, float3 origin, float push)
 {
     return rest + TreeSwayIn(rest, origin, push, WindBefore());
+}
+
+// ── Plants pushed aside by bodies (Graphics/GrassBending.cs, grass_bend_cs.hlsl) ──
+// A field round the camera of how far a plant there is laid over and which way: xz of the tip's lean per metre of its
+// height (length 0..GRASS_BEND_MOST), stamped by the capsules of characters and animals and springing back over
+// seconds. Its texels are world cells wrapped into the texture (cell (i, j) at (i mod N, j mod N)), so it follows the
+// camera without being moved. Read once per clump or plant, at its root.
+#define GRASS_BEND_SIZE 512
+#define GRASS_BEND_SPAN 64.0
+#define GRASS_BEND_CELL (GRASS_BEND_SPAN / GRASS_BEND_SIZE)
+
+float2 GrassBendIn(uint idx, float2 xz)
+{
+    if (idx == 0u)
+        return 0;
+    float2 off = abs(xz - GrassBendCenter);
+    float edge = GRASS_BEND_SPAN * 0.5 - 1.0;
+    if (any(off >= edge))
+        return 0;
+    Texture2D<float2> field = ResourceDescriptorHeap[NonUniformResourceIndex(idx)];
+    float2 c = xz / GRASS_BEND_CELL - 0.5;
+    float2 i = floor(c);
+    float2 f = c - i;
+    int2 a = int2(i) & (GRASS_BEND_SIZE - 1);          // two's complement: wraps negative cells too
+    int2 b = (a + 1) & (GRASS_BEND_SIZE - 1);
+    float2 v = lerp(lerp(field.Load(int3(a.x, a.y, 0)), field.Load(int3(b.x, a.y, 0)), f.x),
+                    lerp(field.Load(int3(a.x, b.y, 0)), field.Load(int3(b.x, b.y, 0)), f.x), f.y);
+    return v * saturate((edge - max(off.x, off.y)) / 4.0);   // fading out over the field's last 4 m
+}
+
+// The bend at a place now, and as last frame had it (the motion vectors)
+float2 GrassBendAt(float2 xz) { return GrassBendIn(GrassBendIdx, xz); }
+float2 GrassBendBefore(float2 xz) { return GrassBendIn(GrassBendPrevIdx != 0u ? GrassBendPrevIdx : GrassBendIdx, xz); }
+
+// A sway (GrassSway: the tip's offset per metre of height, applied × t² × height) with a bend on it: laid over that
+// way, dropping as it goes over so the part keeps about its length, and less of the wind's own lean the further it is
+// pressed down
+float3 BentSway(float3 sway, float2 bend)
+{
+    float m2 = min(dot(bend, bend), 0.95);
+    return sway * (1.0 - 0.75 * sqrt(m2)) + float3(bend.x, -(1.0 - sqrt(1.0 - m2)), bend.y);
 }
 
 // Per-vertex screen motion (last frame's UV minus this frame's) for parts too small for the motion to change across a

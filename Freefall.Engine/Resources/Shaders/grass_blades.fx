@@ -110,8 +110,9 @@ BladeSetup MakeBlade(ClumpSetup c, uint blade)
     // 0.8 – 1.6 cm (times a thinned clump's growth), never thinner than about 1.5 pixels (3440 px wide view: ~1680 px
     // per radian)
     b.Width = max(lerp(0.008, 0.016, Rand(h)) * c.WidthScale, c.Dist * 0.0009);
-    b.Sway = GrassSway(c.Push, phase);
-    b.SwayBefore = GrassSwayIn(c.Push, phase, WindBefore());
+    // Pushed aside by a body there (common.fx GrassBendAt), at its own root: a foot parts a clump
+    b.Sway = BentSway(GrassSway(c.Push, phase), GrassBendAt(b.Root.xz));
+    b.SwayBefore = BentSway(GrassSwayIn(c.Push, phase, WindBefore()), GrassBendBefore(b.Root.xz));
     b.Clump = 0;
     return b;
 }

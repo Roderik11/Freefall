@@ -238,7 +238,7 @@ void MS(
     float push = WindPush(di.Position.xz);
     float phase = di.InstanceSeed * 6.2831853;
     float reach = lp.y * lp.y * scaleH;
-    float3 sway = GrassSway(push, phase);
+    float3 sway = BentSway(GrassSway(push, phase), GrassBendAt(di.Position.xz));   // pushed aside by a body there
     float3 rest = worldPos;
     worldPos += sway * reach;
 
@@ -246,7 +246,7 @@ void MS(
     float4 wp = float4(worldPos, 1.0);
     o.WorldPos = wp;
     o.Position = mul(wp, ViewProjection);
-    o.Motion = MotionOfVertex(worldPos, rest + GrassSwayIn(push, phase, WindBefore()) * reach);
+    o.Motion = MotionOfVertex(worldPos, rest + BentSway(GrassSwayIn(push, phase, WindBefore()), GrassBendBefore(di.Position.xz)) * reach);
     o.Normal = worldNorm;
     o.TexCoord = uv;
     o.Depth = o.Position.w;
@@ -516,7 +516,8 @@ void MS_Shadow(
     }
 
     // Wind
-    worldPos += GrassWind(di.Position, lp.y, scaleH, di.InstanceSeed * 6.2831853);   // the scene wind (common.fx), per card
+    // the scene wind (common.fx), per card, and a body pushing it aside (GrassBendAt), as in the camera pass
+    worldPos += BentSway(GrassSway(WindPush(di.Position.xz), di.InstanceSeed * 6.2831853), GrassBendAt(di.Position.xz)) * (lp.y * lp.y * scaleH);
 
     ShadowMSOutput o;
     o.Position = mul(float4(worldPos, 1.0), cascadeVP);

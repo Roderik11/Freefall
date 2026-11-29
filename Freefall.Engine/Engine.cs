@@ -1176,6 +1176,14 @@ namespace Freefall
          [System.ComponentModel.Description("Ripples on the water round the camera: swimmers and waders leave rings and wakes")]
          public bool WaterRipples { get; set; } = true;
 
+         /// <summary>
+         /// Grass and plants round the camera pushed aside by the bodies that go through them (Graphics.GrassBending): a
+         /// character's or an animal's capsule lays them over the way it moves and out from its sides, and they spring
+         /// back behind it. Off, the plants take no notice of what walks through them.
+         /// </summary>
+         [System.ComponentModel.Description("Grass and plants round the camera pushed aside by characters and animals walking through them")]
+         public bool GrassBending { get; set; } = true;
+
          [ValueRange(0.5f, 4f)]
          public float GTAOPower{ get; set; } = 1.5f;                       // Visibility exponent (higher = darker)
 
