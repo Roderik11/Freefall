@@ -1823,10 +1823,29 @@ namespace Freefall.Components
                 return;
             }
 
+            // Never further away from the new state: the part of a rate that would carry the offset outward first is
+            // dropped, as Bollo's inertialization drops a velocity heading away from the target. Kept, the decay grew
+            // the offset before it shrank: a horse's leap handing over to the fall carried the body's pitch on for the
+            // 0.4 s transition, and horse and rider swung over and back, the seat tracing a loop of 0.6 m (2026-11-29).
+            turnRate = Inward(offset.Turn, turnRate);
+            positionRate = Inward(offset.Position, positionRate);
+
             offset.TurnRate = turnRate;
             offset.PositionRate = positionRate;
             offset.TurnTime = Settle(offset.Turn, turnRate, offset.TurnTime);
             offset.PositionTime = Settle(offset.Position, positionRate, offset.PositionTime);
+        }
+
+        /// <summary>
+        /// <paramref name="rate"/> without its part along <paramref name="offset"/> when that part points away from zero:
+        /// an offset may only be moving back towards the new state, or across.
+        /// </summary>
+        private static Vector3 Inward(Vector3 offset, Vector3 rate)
+        {
+            float along = Vector3.Dot(offset, rate);
+            if (along <= 0f) return rate;
+            float size = offset.LengthSquared();
+            return size > 1e-12f ? rate - offset * (along / size) : Vector3.Zero;
         }
 
         /// <summary>
