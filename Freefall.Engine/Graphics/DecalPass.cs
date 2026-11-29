@@ -278,7 +278,7 @@ namespace Freefall.Graphics
                 ClimateMap = ClimateMap.Srv,
                 // No snow on the seabed (the lakes' and rivers' beds: the cover map holds their surfaces)
                 SeaLevel = Components.OceanRenderer.SeaLevel ?? float.MinValue,
-                Rain = Weather.Rain,
+                Rain = Weather.StandingOnly ? 0f : Weather.Rain,   // the map's bake: no rings on what the rain fills
                 TilesY = (uint)_tilesY,
                 WeatherOn = weather ? 1u : 0u,
                 Time = Base.Time.TotalTime,

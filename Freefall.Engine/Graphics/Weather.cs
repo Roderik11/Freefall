@@ -136,6 +136,7 @@ namespace Freefall.Graphics
         public static float SnowCoverAt(Vector3 place)
         {
             var settings = Engine.Settings;
+            if (StandingOnly) return SnowLying(place.Y, PatchedLevelAt(place), 0f, ClimateMap.StandingAt(place));
             if (settings != null && settings.OverrideWeatherSurfaces) return Math.Clamp(settings.OverrideSnowCover, 0f, 1f);
             return SnowLying(place.Y, PatchedLevelAt(place), _snow, ClimateMap.StandingAt(place));
         }
@@ -158,6 +159,15 @@ namespace Freefall.Graphics
 
         /// <summary>The snow cover is set by hand (Settings › OverrideWeatherSurfaces): <see cref="SnowLaid"/> is it, everywhere.</summary>
         public static bool SnowUniform { get; private set; }
+
+        /// <summary>
+        /// While true the surfaces show only what the land holds: each place's standing snow by its own climate
+        /// (<see cref="SnowLying"/> with nothing laid), none of the wetness, puddles, rain or fresh snow the weather of the
+        /// moment put down, and Settings › OverrideWeatherSurfaces is ignored. For the world map's bake, which draws the
+        /// land and not the hour's weather: a snowy highland stays white on the map, a shower leaves no wet streets. Set and
+        /// cleared by whoever needs it; the next weather update takes it.
+        /// </summary>
+        public static bool StandingOnly;
 
         /// <summary>
         /// Snow may lie somewhere in the world now: the weather has laid some, or some ground is over its place's
@@ -411,15 +421,16 @@ namespace Freefall.Graphics
             float settling = (1f - MathF.Min(snow * 5f, 1f)) / SettleSeconds;
             _snow = Math.Clamp(_snow + (covering - melting - settling) * dt, 0f, 1f);
             var settings = Engine.Settings;
-            bool manual = settings != null && settings.OverrideWeatherSurfaces;
-            SurfaceWetness = manual ? Math.Clamp(settings!.OverrideWetness, 0f, 1f) : _wetness;
-            PuddleFill = manual ? Math.Clamp(settings!.OverridePuddleFill, 0f, 1f) : _puddles;
+            bool standingOnly = StandingOnly;
+            bool manual = settings != null && settings.OverrideWeatherSurfaces && !standingOnly;
+            SurfaceWetness = standingOnly ? 0f : manual ? Math.Clamp(settings!.OverrideWetness, 0f, 1f) : _wetness;
+            PuddleFill = standingOnly ? 0f : manual ? Math.Clamp(settings!.OverridePuddleFill, 0f, 1f) : _puddles;
             // The snow by place: what was laid, and the standing snow of wherever it is cold (SnowLying). The camera's
             // ground has SnowCover; the shaders make every place's own from SnowLaid (climate.hlsli)
             SnowUniform = manual;
-            SnowLaid = manual ? Math.Clamp(settings!.OverrideSnowCover, 0f, 1f) : _snow;
+            SnowLaid = standingOnly ? 0f : manual ? Math.Clamp(settings!.OverrideSnowCover, 0f, 1f) : _snow;
             SnowCover = manual ? SnowLaid
-                               : SnowLying(_ground, PatchedLevelAt(groundPlace), _snow, ClimateMap.StandingAt(groundPlace));
+                               : SnowLying(_ground, PatchedLevelAt(groundPlace), SnowLaid, ClimateMap.StandingAt(groundPlace));
             SnowAnywhere = SnowLaid > 0.001f
                            || (!manual && ClimateMap.CoolestNow - PatchLevel < HighestGround() + LingersUnder);
             // Taken while no snow lies, then held: the ice's drifts followed the gusty wind near the ground, turned about
