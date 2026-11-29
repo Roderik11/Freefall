@@ -319,11 +319,22 @@ namespace Freefall.Editor.Publishing
             // one, the world cells ask for it by what a placement is made of, so a cache file goes in when the prefab or
             // mesh it was captured from and every material it was drawn with are in the build. One captured before any
             // of that was imported again stays out: the game would show the old picture.
+            // What was reached is keyed by the artifact a GUID resolves to, and a capture keeps its inputs as they were
+            // named: a prefab whose MeshRenderer names its model file (Bush_Holly_A) was captured under the model's
+            // GUID, which resolves to the mesh inside it. Looked up as named, its bush never went in and the game
+            // captured it at its start.
+            BuildArtifact? Reached(string guid) =>
+                reached.TryGetValue(AssetDatabase.ResolveArtifact(guid)?.Guid ?? guid, out var found) ? found : null;
             var packedImpostors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var staleImpostors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var apartImpostors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);   // cached, from what the build does not hold
             foreach (var cached in Freefall.Graphics.Impostors.Cached().OrderBy(c => c.Name, StringComparer.OrdinalIgnoreCase).ThenBy(c => c.Key, StringComparer.Ordinal))
             {
-                if (!reached.TryGetValue(cached.Source, out var source) || !cached.Materials.All(reached.ContainsKey)) continue;
+                if (Reached(cached.Source) is not { } source || !cached.Materials.All(m => Reached(m) != null))
+                {
+                    apartImpostors.Add(cached.Key);
+                    continue;
+                }
                 if (!cached.Current) { staleImpostors.Add(cached.Key); continue; }
                 Reach(cached.Key, source, null, cached.Path, "Impostor");
                 if (reached.TryGetValue(cached.Key, out var packed)) packed.Name = cached.Name + " impostor";
@@ -338,8 +349,10 @@ namespace Freefall.Editor.Publishing
                 var lacking = used.Where(u => !packedImpostors.Contains(u.Key)).ToList();
                 if (lacking.Count == 0) continue;
                 int stale = lacking.Count(u => staleImpostors.Contains(u.Key));
+                int apart = lacking.Count(u => apartImpostors.Contains(u.Key));
                 scan.Warnings.Add($"Impostors: {scene.Name} drew with {used.Count} when it was last loaded; not in the build: {lacking.Count} " +
-                                  $"({stale} out of date, {lacking.Count - stale} not in the Cache, a material swap made in code among them perhaps): " +
+                                  $"({stale} out of date, {apart} in the Cache but captured from a prefab, mesh or material the build does not hold, " +
+                                  $"{lacking.Count - stale - apart} not in the Cache, a material swap made in code among them perhaps): " +
                                   string.Join(", ", lacking.Select(u => u.Name).Distinct().Take(12)) + (lacking.Count > 12 ? ", ..." : "") +
                                   $". Load {scene.Name} in the editor and wait for its atlases to be compressed; the game captures what is missing at its start, uncompressed.");
             }
