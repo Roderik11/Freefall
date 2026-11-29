@@ -159,8 +159,12 @@ namespace Freefall.Components
         private bool _trackPoseModelRot;
         private bool _sourceEvaluated;
 
-        // Parameter name → index lookup (built once when Animation is set)
+        // Parameter name → index lookup, for the graph and the parameter list it was built from: a graph set on a live
+        // Animator, or one reloaded or given a parameter in the editor, gets a new one (EnsureParamMap)
         private Dictionary<string, AnimationParameter> _paramMap;
+        private Animation.Animation _paramMapGraph;
+        private List<AnimationParameter> _paramMapList;
+        private int _paramMapCount;
 
         // Per-Skeleton bone buffers: each unique Skeleton gets its own GPU buffer.
         // Multiple SMRs sharing the same Skeleton share the same buffer (no redundant posing).
@@ -176,13 +180,28 @@ namespace Freefall.Components
         {
         }
 
+        /// <summary>
+        /// The name lookup for the graph as it is now. It was built once and kept for good: a graph set on an Animator
+        /// that had stepped with another kept the first graph's map, and every parameter only the new graph has was
+        /// dropped without a word (HAP's horse graph on Animators that had the Mount graph: "sleep", "slope" and
+        /// "fidget4" never arrived, 2026-11-29).
+        /// </summary>
         private void EnsureParamMap()
         {
-            if (_paramMap != null || Animation == null) return;
+            var graph = Animation;
+            if (graph == null) return;
+            var list = graph.Parameters;
+            if (_paramMap != null && ReferenceEquals(_paramMapGraph, graph) && ReferenceEquals(_paramMapList, list)
+                && _paramMapCount == list.Count)
+                return;
 
-            _paramMap = new Dictionary<string, AnimationParameter>(Animation.Parameters.Count);
-            foreach (var p in Animation.Parameters)
-                _paramMap[p.Name] = p;
+            var map = new Dictionary<string, AnimationParameter>(list.Count);
+            foreach (var p in list)
+                map[p.Name] = p;
+            _paramMapGraph = graph;
+            _paramMapList = list;
+            _paramMapCount = list.Count;
+            _paramMap = map;
         }
 
         // --- Parameter API ---
