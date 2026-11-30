@@ -254,6 +254,9 @@ namespace Freefall.Graphics
             text.Append("v").Append(CacheVersion).Append('|').Append(sourceGuid)
                 .Append('|').Append(imp.Frames).Append('|').Append(imp.Tile).Append('|').Append(Math.Clamp(Supersample, 1, 6))
                 .Append('|').Append(Dilate).Append('|').Append(imp.Hemi ? 'h' : 's');
+            // A plant with shade levels bakes no sky share into its occlusion (Atlases.BakeOcclusion): its own key, so only
+            // those are captured again
+            if (imp.Vegetation && imp.ShadeLevels) text.Append("|levels");
             foreach (var m in materials)
             {
                 if (string.IsNullOrEmpty(m.Guid)) return null;

@@ -118,7 +118,7 @@ namespace Freefall.Graphics
         private const int TreeBytes = 20;
         private const int KindBytes = 120;
         private const uint ImpostorHemi = 1u << 8, ImpostorVegetation = 1u << 9, ImpostorSmall = 1u << 10,   // far_forest.hlsli FAR_IMPOSTOR_*
-                           ImpostorBoxed = 1u << 12;
+                           ImpostorShadeLevels = 1u << 11, ImpostorBoxed = 1u << 12;
         private const uint NoCommand = 0xFFFFFFFFu;   // far_forest.hlsli FAR_NO_COMMAND
 
         // The runs of draw commands, each one effect's pass: a tree's cards (gbuffer_crossmesh), impostors on a quad
@@ -277,6 +277,7 @@ namespace Freefall.Graphics
                 gpu.Radius = imp.Radius + (imp.Hemi ? MathF.Sqrt(c.X * c.X + c.Z * c.Z) : c.Length());
                 gpu.Impostor = (uint)imp.Frames | (imp.Hemi ? ImpostorHemi : 0u) | (imp.Vegetation ? ImpostorVegetation : 0u)
                              | (imp.Radius < Impostors.SmallRadius ? ImpostorSmall : 0u)
+                             | (imp.Vegetation && imp.ShadeLevels ? ImpostorShadeLevels : 0u)
                              | (boxed ? ImpostorBoxed : 0u);
                 gpu.ImpostorBox = boxed ? imp.BoxHalf : Vector3.Zero;
                 gpu.ImpostorTile = imp.Tile;

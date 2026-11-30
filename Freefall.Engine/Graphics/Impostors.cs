@@ -37,6 +37,12 @@ namespace Freefall.Graphics
         /// <summary>A plant: lit as vegetation, tinted per placement (common.fx TreeTint).</summary>
         public bool Vegetation;
 
+        /// <summary>A plant whose leaf cards carry the tree generators' shade levels (Mesh.PartFlags, MeshFlags.ShadeLevels):
+        /// its snow comes from its occlusion as its leaves' does from their level (gbuffer_impostor.fx, common.fx
+        /// ImpostorSnowShade), not from the cover map, which does not hold the far forest. Its occlusion bakes no sky
+        /// share (Atlases.BakeOcclusion).</summary>
+        public bool ShadeLevels;
+
         /// <summary>The window every view was taken in, in the prefab's space: its middle, half its width and height,
         /// and how far the surface may stand off the picture plane either way.</summary>
         public Vector3 Centre;
@@ -352,7 +358,7 @@ namespace Freefall.Graphics
 
             var draws = new List<Piece>();
             var materials = new List<Material>();
-            bool vegetation = false, upright = false;
+            bool vegetation = false, upright = false, shadeLevels = false;
             IEnumerable<int> finest = mesh.LODs.Count > 0
                 ? mesh.LODs[0].MeshPartIndices.Concat(mesh.NonLodPartIndices ?? Array.Empty<int>())
                 : Enumerable.Range(0, mesh.MeshParts.Count);
@@ -368,7 +374,11 @@ namespace Freefall.Graphics
                 int slot = materials.IndexOf(material);
                 if (slot < 0) { slot = materials.Count; materials.Add(material); }
                 draws.Add(new Piece(mesh, part, material, Matrix4x4.Identity, slot));
-                if (effect.Contains("foliage", StringComparison.OrdinalIgnoreCase)) vegetation = true;
+                if (effect.Contains("foliage", StringComparison.OrdinalIgnoreCase))
+                {
+                    vegetation = true;
+                    if (SnowByLevels(mesh, part, material)) shadeLevels = true;
+                }
             }
             // A tree (a chain of it is cards): it stands upright, and its cards never show: where they would start (as
             // PrefabShapes.Renderer.CoarseTerm)
@@ -389,7 +399,7 @@ namespace Freefall.Graphics
             }
 
             Impostor? impostor;
-            try { impostor = CaptureFrom(mesh.Name ?? "", mesh.Guid, draws, materials, vegetation, upright, cardsTerm); }
+            try { impostor = CaptureFrom(mesh.Name ?? "", mesh.Guid, draws, materials, vegetation, upright, cardsTerm, shadeLevels); }
             catch (Exception ex)
             {
                 Debug.LogWarning("Impostors", $"'{mesh.Name}': capture failed: {ex}");
@@ -601,7 +611,7 @@ namespace Freefall.Graphics
             // What it draws: every enabled renderer's chain heads (its finest LOD, and the parts outside the chains)
             var draws = new List<Piece>();
             var materials = new List<Material>();
-            bool vegetation = false, upright = false;
+            bool vegetation = false, upright = false, shadeLevels = false;
             float cardsTerm = 0f;
             foreach (var rd in PrefabShapes.RenderersOf(prefab))
             {
@@ -637,7 +647,10 @@ namespace Freefall.Graphics
                     draws.Add(new Piece(rd.Mesh, part, material, rd.ToRoot, slot));
                     string effect = material.Effect?.Name ?? "";
                     if (effect.Contains("foliage", StringComparison.OrdinalIgnoreCase))
+                    {
                         vegetation = true;
+                        if (SnowByLevels(rd.Mesh, part, material)) shadeLevels = true;
+                    }
                 }
                 // A tree, in leaf or bare (a snag): it has a crossmesh, so it stands upright and only turns about up
                 foreach (var (_, chainMaterial) in rd.Chains)
@@ -657,12 +670,21 @@ namespace Freefall.Graphics
             string source = prefab.Guid;
             var all = PrefabShapes.RenderersOf(prefab);
             if (all.Length == 1 && all[0].ToRoot.IsIdentity && !string.IsNullOrEmpty(all[0].Mesh?.Guid)) source = all[0].Mesh.Guid;
-            return CaptureFrom(prefab.Name ?? "", source, draws, materials, vegetation, upright, cardsTerm);
+            return CaptureFrom(prefab.Name ?? "", source, draws, materials, vegetation, upright, cardsTerm, shadeLevels);
         }
+
+        // A foliage part whose snow its leaves' levels decide, as gbuffer_foliage.fx has it: its cards carry levels and its
+        // material has a normal map (foliage without one is lit as a fake volume and keeps the cover map's snow). A bush
+        // with levels but no normal map was flagged at first, and its impostor lost the sky share that keeps bushes from
+        // coming out pale beside their meshes (2026-11-30)
+        private static bool SnowByLevels(Mesh mesh, int part, Material material)
+            => (mesh.PartFlags(part) & MeshRegistry.MeshFlags.ShadeLevels) != 0
+               && ((material.Textures.TryGetValue("Normal", out var n) && n != null)
+                   || (material.Textures.TryGetValue("NormalTex", out n) && n != null));
 
         // The capture of what was gathered: bounds, the cache or the views, the atlases
         private static Impostor? CaptureFrom(string name, string sourceGuid, List<Piece> draws, List<Material> materials,
-            bool vegetation, bool upright, float cardsTerm)
+            bool vegetation, bool upright, float cardsTerm, bool shadeLevels)
         {
             var watch = Stopwatch.StartNew();
             var device = Engine.Device;
@@ -697,7 +719,7 @@ namespace Freefall.Graphics
 
             var impostor = new Impostor
             {
-                Name = name, Frames = frames, Tile = tile, Hemi = hemi, Vegetation = vegetation,
+                Name = name, Frames = frames, Tile = tile, Hemi = hemi, Vegetation = vegetation, ShadeLevels = shadeLevels,
                 Centre = centre, HalfWidth = halfWidth, HalfHeight = halfHeight, Depth = depth, Radius = radius,
                 CardsTerm = cardsTerm,
             };
@@ -1262,7 +1284,10 @@ namespace Freefall.Graphics
                 // far forest went dark and grey beside the real trees. Until 2026-11-28 the draw took half of the
                 // product instead, the plant's own occlusion with it: right on average for the trees, whose shade is
                 // in their leaves' colour, and a bush, whose shade is all in this channel, came out pale beside its mesh.
-                int share = plant ? (int)MathF.Round(255f * Math.Clamp(PlantSkyShare, 0f, 1f)) : 255;
+                // A plant with shade levels takes none: its levels are its depth in the crown already, and its snow is
+                // read back from this channel as its leaves' level (common.fx ImpostorSnowShade). With the sky share in
+                // it a spruce's impostor came out greener than its mesh, its face more than its fringe (2026-11-30)
+                int share = plant ? (imp.ShadeLevels ? 0 : (int)MathF.Round(255f * Math.Clamp(PlantSkyShare, 0f, 1f))) : 255;
                 for (int i = 0; i < seenShare.Length; i++)
                     if (_filled[i]) shape[i * 4 + 3] = (byte)(shape[i * 4 + 3] * (255 - (255 - seenShare[i]) * share / 255) / 255);
             }

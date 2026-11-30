@@ -14,8 +14,8 @@ namespace Freefall.Graphics
     public static class MeshRegistry
     {
         /// <summary>
-        /// Per mesh/part metadata. Must match shader MeshPartEntry exactly.
-        /// 72 bytes = 18 uints.
+        /// Per mesh/part metadata. Must match shader MeshPartEntry exactly (common.fx, cull_instances.hlsl,
+        /// grass_compute.hlsl). 72 bytes = 18 uints.
         /// </summary>
         [StructLayout(LayoutKind.Sequential)]
         public struct MeshPartEntry
@@ -42,8 +42,16 @@ namespace Freefall.Graphics
             // A skinned part's bone that carries most of its vertices, + 1 (0: none): the culler moves the part's sphere
             // with it, so that a pose far from the bind pose (a body lying where it fell) is culled where it is drawn
             public uint CullBone;
-            // MESH_* bits: how the part is to be drawn (none in use)
+            // MESH_* bits: how the part is to be drawn (MeshFlags)
             public uint Flags;
+        }
+
+        /// <summary>MeshPartEntry.Flags bits (common.fx MESH_*), from Mesh.PartFlags.</summary>
+        public static class MeshFlags
+        {
+            /// <summary>The part's leaf cards carry the tree generators' shade levels on u (common.fx MESH_SHADE_LEVELS):
+            /// gbuffer_foliage.fx gives the snow each card's own exposure from its level.</summary>
+            public const uint ShadeLevels = 1u << 0;
         }
 
         /// <summary>
@@ -187,7 +195,7 @@ namespace Freefall.Graphics
                     IndexBufferAddressHi = (uint)(mesh.IndexBufferView.BufferLocation >> 32),
                     IndexBufferBytes = mesh.IndexBufferView.SizeInBytes,
                     CullBone = mesh.CullBoneOf(partIndex),
-                    Flags = 0,
+                    Flags = mesh.PartFlags(partIndex),
                 };
                 var lodEntry = BuildLodEntry(mesh, partIndex);
 

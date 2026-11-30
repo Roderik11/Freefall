@@ -581,11 +581,12 @@ namespace Freefall.Graphics
         {
             CreateBuffers(device, data.Positions, data.Normals, data.Tangents, data.UVs, data.Indices, PushNormalsOf(data));
             MeshParts.AddRange(data.Parts);
+            _partFlags = PartFlagsOf(data);
             BoundingBox = data.BoundingBox;
             if (data.LODs != null && data.LODs.Count > 0)
                 LODs.AddRange(data.LODs);
             ComputeNonLodPartIndices();
-            
+
             //if (data.Bones != null)
             //    Bones = data.Bones;
             
@@ -603,6 +604,7 @@ namespace Freefall.Graphics
         {
             var mesh = new Mesh();
             mesh.MeshParts.AddRange(data.Parts);
+            mesh._partFlags = PartFlagsOf(data);
             mesh.BoundingBox = data.BoundingBox;
             mesh.BoneWeights = data.BoneWeights;
             if (data.LODs != null && data.LODs.Count > 0)
@@ -991,6 +993,7 @@ namespace Freefall.Graphics
             _partLodFirst = source._partLodFirst;
             _partLodLast = source._partLodLast;
             _partLodNext = source._partLodNext;
+            _partFlags = source._partFlags;
             BoundingBox = source.BoundingBox;
 
             // Stale collision data; the next Collider cooks from the new Positions (a cook under way had the old ones).
@@ -1058,6 +1061,43 @@ namespace Freefall.Graphics
         /// </summary>
         public void Draw(ID3D12GraphicsCommandList commandList) => DrawIndexed(commandList);
         
+        // Per part, MeshRegistry.MeshFlags bits, worked out from the vertex data as the mesh is made (the UVs are not kept)
+        private uint[]? _partFlags;
+
+        /// <summary>A part's MeshRegistry.MeshFlags bits (MeshPartEntry.Flags, common.fx MESH_*).</summary>
+        internal uint PartFlags(int partIndex)
+            => _partFlags != null && (uint)partIndex < (uint)_partFlags.Length ? _partFlags[partIndex] : 0u;
+
+        // MeshFlags.ShadeLevels: a part whose leaf cards carry the tree generators' shade levels, a card's level as the whole
+        // part of its u (treegen.py emit_card; gbuffer_foliage.fx CROWN_SHADE_*). A card at level 0 keeps u within 0..1, so
+        // only the part as a whole tells a crown with levels from one without: some vertex at u 1 or more (less the hair
+        // gbuffer_foliage.fx takes off before its floor, since an old mesh's last atlas column ends at u = 1 exactly)
+        private static uint[]? PartFlagsOf(MeshData data)
+        {
+            var uvs = data.UVs;
+            var indices = data.Indices;
+            var parts = data.Parts;
+            if (uvs == null || indices == null || parts.Count == 0)
+                return null;
+            uint[]? flags = null;
+            for (int p = 0; p < parts.Count; p++)
+            {
+                var part = parts[p];
+                int end = Math.Min(part.BaseIndex + part.NumIndices, indices.Length);
+                for (int i = Math.Max(part.BaseIndex, 0); i < end; i++)
+                {
+                    long v = indices[i] + (long)part.BaseVertex;
+                    if ((ulong)v < (ulong)uvs.Length && uvs[v].X - 0.0005f >= 1f)
+                    {
+                        flags ??= new uint[parts.Count];
+                        flags[p] |= MeshRegistry.MeshFlags.ShadeLevels;
+                        break;
+                    }
+                }
+            }
+            return flags;
+        }
+
         // Per part, the bone that carries most of its vertices + 1 (0: none), worked out once
         private uint[]? _cullBones;
 

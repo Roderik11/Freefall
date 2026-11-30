@@ -423,8 +423,12 @@ PSOutput Surface(VSOutput input, bool box)
     // (gbuffer_foliage.fx). Anything else: no shape normal (w 1), the plain flag.
     output.Normal = float4(NormalToWorld(place, s.Normal), plant ? kind.ImpostorSurface.y : 1.0);
     // The occlusion as the atlas holds it: what the prefab's own shaders wrote times its baked sky share, of which
-    // a plant's atlas has only a part (Impostors.PlantSkyShare)
-    output.Data = float4(kind.ImpostorSurface.x, plant ? 0.0 : kind.ImpostorSurface.y, s.Occlusion, plant ? 0.5 : 1.0);
+    // a plant's atlas has only a part (Impostors.PlantSkyShare). A plant whose leaves carry shade levels brings its snow
+    // as they do (common.fx SnowShadeFlag): with the vegetation flag's 0.5 the decal pass looked for its crown in the
+    // cover map, which does not hold the far forest, and every impostor took the fall in full (2026-11-30)
+    float flag = plant ? ((kind.Impostor & FAR_IMPOSTOR_SHADE_LEVELS) != 0u ? SnowShadeFlag(ImpostorSnowShade(s.Occlusion)) : 0.5)
+                       : 1.0;
+    output.Data = float4(kind.ImpostorSurface.x, plant ? 0.0 : kind.ImpostorSurface.y, s.Occlusion, flag);
     output.Depth = clipPos.w;
     output.SurfaceDepth = clipPos.z / clipPos.w;
     output.EntityId = plant ? (2u << 30) : 0u;      // class 2: vegetation (decals_cs.hlsl receivers)

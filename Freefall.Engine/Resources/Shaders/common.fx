@@ -200,23 +200,51 @@ float3 TreeTint(float3 origin)
     return brightness * hue * lerp(1.0.xxx, GroundVariation(origin.xz), 0.5);
 }
 
-// A far tree's cross-mesh card hands the decal pass the share of the falling snow its pixel takes (decals_cs.hlsl
-// SurfaceOpenness) in the G-buffer's vegetation flag, Data.a: the card LODs write 0.5, the cross mesh 0.32..0.48 by its
-// exposure. The lighting reads all of it as vegetation (0.3..0.7). The cover map holds no top for vertical cards, so
-// its crown depth (weather_cover.hlsli CrownExposure) cannot be had for them
-#define FAR_TREE_FLAG_BASE  0.32
-#define FAR_TREE_FLAG_RANGE 0.16
+// A leaf that knows how deep in its crown it lies hands the decal pass its snow's shade (1 in the open .. 0 shut in;
+// decals_cs.hlsl PlantSnowExposure, and its soft share of snow) in the G-buffer's vegetation flag, Data.a: other foliage
+// writes 0.5, these 0.32..0.48 by their shade. The lighting reads all of it as vegetation (0.3..0.7). Who brings it:
+// - a far tree's cross-mesh card, from its mask's baked sky visibility: the cover map holds no top for vertical cards,
+//   so its crown depth (weather_cover.hlsli CrownExposure) cannot be had for them;
+// - a leaf card with the tree generators' shade levels (MESH_SHADE_LEVELS, gbuffer_foliage.fx): its level goes with the
+//   card through the wind, where the cover map is a picture of the crown in one pose and of the LOD the tree had when
+//   it was drawn (it is drawn again only when the camera crosses a cell), so a crown swayed under its snow and changed
+//   its snow with the camera's way to its LODs (user, 2026-11-30);
+// - its impostor, from its occlusion (ImpostorSnowShade)
+#define SNOW_SHADE_FLAG_BASE  0.32
+#define SNOW_SHADE_FLAG_RANGE 0.16
 
-float FarTreeFlag(float exposure)
+float SnowShadeFlag(float shade)
 {
-    return FAR_TREE_FLAG_BASE + FAR_TREE_FLAG_RANGE * saturate(exposure);
+    return SNOW_SHADE_FLAG_BASE + SNOW_SHADE_FLAG_RANGE * saturate(shade);
 }
 
-// True for a far tree's pixel (a vegetation flag under the card LODs' 0.5), with the exposure it brought
-bool FarTreeExposure(float flag, out float exposure)
+// True for a pixel that brought its snow's shade (a vegetation flag under the other foliage's 0.5), with that shade
+bool BroughtSnowShade(float flag, out float shade)
 {
-    exposure = saturate((flag - FAR_TREE_FLAG_BASE) / FAR_TREE_FLAG_RANGE);
+    shade = saturate((flag - SNOW_SHADE_FLAG_BASE) / SNOW_SHADE_FLAG_RANGE);
     return flag > 0.3 && flag < 0.49;
+}
+
+// A leaf card's shade level, written by the tree generators as whole numbers on u (the sampler wraps; treegen.py
+// emit_card, SHADE_LEVELS): 0 = in the open, CROWN_SHADE_LEVELS = shut in by the crown above and around it. A card
+// at the top level keeps CROWN_SHADE_SUN of its sunlight and CROWN_SHADE_SKY of its sky light (gbuffer_foliage.fx): the
+// clefts between a crown's bough masses, its inside and its underside stay dark at any distance, where the shadow maps
+// no longer tell one leaf from the next. Meshes without levels (u within 0..1) are level 0 and unchanged.
+#define CROWN_SHADE_LEVELS 7.0
+#define CROWN_SHADE_SUN 0.55
+#define CROWN_SHADE_SKY 0.45
+
+// How far a leaf card's height map (its sprig's height over the card, 0..1: <Species>_Leaves_Height in the material's
+// DetailMask slot, build_tree.py) sets its linear depth nearer, metres; the decal pass's relief for plants is this
+// (decals_cs.hlsl ReliefScale), so the snow settles on the twigs first
+#define PLANT_RELIEF 0.02
+
+// A plant impostor's snow shade from its occlusion (gbuffer_impostor.fx): for a plant with shade levels its atlas holds
+// its leaves' canopy occlusion alone, lerp(CROWN_SHADE_SKY, 1, crownShade) (gbuffer_foliage.fx), with no sky share baked
+// on top (Impostors Atlases.BakeOcclusion), blended over its texels as the snow's share is
+float ImpostorSnowShade(float occlusion)
+{
+    return saturate((occlusion - CROWN_SHADE_SKY) / (1.0 - CROWN_SHADE_SKY));
 }
 
 // ── Wind (grass cards, blades, flowers, trees) ──
@@ -506,7 +534,7 @@ struct InstanceDescriptor
     uint BoneBufferIdx;   // per-Animator bone buffer SRV (0 = static mesh)
 };
 
-// Per mesh/part metadata (matches C# MeshPartEntry: 72 bytes = 18 uints)
+// Per mesh/part metadata (matches C# MeshPartEntry: 72 bytes = 18 uints; also cull_instances.hlsl, grass_compute.hlsl)
 // Single source of truth — VS looks up buffer indices from MeshRegistry using MeshPartId.
 struct MeshPartEntry
 {
@@ -526,6 +554,9 @@ struct MeshPartEntry
     uint CullBone;              // a skinned part's bone with most of its vertices + 1, 0 = none (cull_instances.hlsl)
     uint Flags;                 // MESH_* bits (MeshRegistry.MeshFlags)
 };
+
+// MeshPartEntry.Flags: the part's leaf cards carry the tree generators' shade levels on u (Mesh.PartFlagsOf)
+#define MESH_SHADE_LEVELS (1u << 0)
 
 // InstanceDescriptor.MeshPartIdx: the part's index in its mesh is the low bits (only the low 8 are read, for picking);
 // this bit marks an instance of the far tier's near side (CommandBuffer.AddPersistent farTier), which gives way to the

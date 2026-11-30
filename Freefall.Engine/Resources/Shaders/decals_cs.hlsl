@@ -263,7 +263,7 @@ struct Surface
 
 // Metres of relief that count as a surface's high spot: the terrain's layers (gputerrain.fx, up to 0.05), a mesh's
 // height map (gbuffer.fx: ~0.01 m at a tile a metre)
-float ReliefScale(uint surfaceClass) { return surfaceClass == 1u ? 0.035 : 0.008; }
+float ReliefScale(uint surfaceClass) { return surfaceClass == 1u ? 0.035 : surfaceClass == 2u ? PLANT_RELIEF : 0.008; }
 
 
 // Camera-relative place of the surface at a pixel (the hardware depth; 0 = sky)
@@ -550,6 +550,21 @@ float SnowNoise(float2 xz) { return 0.65 * SnowNoise1(xz * 0.8, 101u) + 0.35 * S
 
 #define SNOW_ALBEDO float3(0.70, 0.72, 0.76)   // packed old snow, a little blue: the dark palette's near white
 #define SNOW_ROUGHNESS 0.8
+// A leaf with a snow's shade (ApplyWeather): its share of snow is the cover that reaches it times how it faces up, times
+// this, so an open leaf facing up is white from a cover of 1 / PLANT_SNOW_SHARE
+#define PLANT_SNOW_SHARE 1.6
+// Metres a pixel spans up to which a leaf's snow lies by its relief in full (its twigs first); by twice it, the plain
+// share (ApplyWeather). Past it the height map's mips have averaged the twigs away and a cut on them misses the share:
+// at 0.03 the spruces 45 m off were nearly bare beside the frosted ones past 90 m
+#define PLANT_RELIEF_NEAR 0.01
+
+// How much of the fall reaches a leaf by its snow's shade (1 open .. 0 shut in): linear, as the shade dims its light
+// (gbuffer_foliage.fx), so that a blend of leaves takes the blend of their shares; none in the crown's most shut-in
+// levels (from 4.9 of 7)
+float PlantSnowExposure(float shade)
+{
+    return saturate((shade - 0.3) / 0.7);
+}
 
 // Value noise on a unit lattice (0..1) with its gradient, quintic fade (its slope is smooth too: lit normals show no
 // lattice): x the value, yz d/dx, d/dy
@@ -630,9 +645,12 @@ float3 SnowSurfaceNormal(WeatherSpace space, float3 world, float3 n, float footp
 // from it: a wall in the open is not covered by its own top, a floor under a roof is. Vegetation takes the terrain's
 // cover and how deep in its crown it lies (CrownExposure), not the crown's cover outright: that counted near the camera,
 // where the cover map resolves a crown over its own lower branches, and not far off, where its coarse levels do not, so
-// near trees stayed green and far ones white. A far tree's cross-mesh card brings its own exposure in the vegetation
-// flag (common.fx FarTreeExposure): the map holds no top for vertical cards, so they came out white where it had none
-// and in green stripes where a card's edge had left one (user, 2026-10-23: "the snow on crossmeshes looks bad")
+// near trees stayed green and far ones white. A leaf that knows its depth brings its snow's shade in the vegetation flag
+// (common.fx BroughtSnowShade; its share of the fall PlantSnowExposure): a far tree's cross-mesh card, since the map
+// holds no top for vertical cards (they came out white where it had none and in green stripes where a card's edge had
+// left one: user, 2026-10-23, "the snow on crossmeshes looks bad"), and a card with the generators' shade levels and its
+// impostor (gbuffer_foliage.fx, gbuffer_impostor.fx), since the map is a still picture of a swaying crown in the LOD it
+// had when the map was drawn (user, 2026-11-30)
 // space: a place on something that moves under a WeatherFrame is sheltered by its own cover map too (FrameOpenness), so a
 // ship's castles keep the fall off its decks wherever it sails; the world's map, which leaves it out under way, still
 // gives what is over it where it stands now (a bridge)
@@ -652,8 +670,8 @@ float SurfaceOpenness(DecalFrame f, float3 rel, float3 geo, uint surfaceClass, f
     float crown = 1.0;
     if (surfaceClass == 2u)
     {
-        float farTree;
-        crown = FarTreeExposure(vegetationFlag, farTree) ? farTree : CrownExposure(s, LinearClamp, rel + CamPos);
+        float shade;
+        crown = BroughtSnowShade(vegetationFlag, shade) ? PlantSnowExposure(shade) : CrownExposure(s, LinearClamp, rel + CamPos);
         [unroll]
         for (uint k = 0; k < SHELTER_LEVELS; k++)
             s.Levels[k].Size = 0.0;
@@ -713,6 +731,7 @@ void ApplyWeather(DecalFrame f, float3 rel, float3 geo, uint surfaceClass, float
     // move). A noise alone made random patches (user, 2026-10-22: "shouldnt it accumulate on the height spots first")
     float snow = 0.0;
     float cover = saturate(snowCover) * open;        // less falls where it is partly sheltered
+    bool leafSnow = false;                           // a leaf that brought its snow's shade (below)
     if (cover > 0.0 && surfaceClass != 3u)
     {
         float up = smoothstep(0.35, 0.85, lerp(N.y, geo.y, cover)) * smoothstep(0.2, 0.6, geo.y);
@@ -721,11 +740,35 @@ void ApplyWeather(DecalFrame f, float3 rel, float3 geo, uint surfaceClass, float
         // drifts vary up the crown too, in clumps about a metre across: by the ground's position alone every column of
         // a crown had one value
         bool plant = surfaceClass == 2u;
-        float lift = plant ? 1.0 : relief;
-        float drift = plant ? SnowNoise((world.xz + world.y * float2(0.7, -0.5)) * 0.8)
-                            : SnowNoise(WeatherPlace(space, world).xz * 0.35);
-        float t = 1.0 - cover;
-        snow = smoothstep(t - 0.06, t + 0.06, up * (0.1 + 0.5 * lift + 0.4 * drift + 0.2 * hollow)) * saturate(up * 3.0);
+        float shade;
+        if (plant && BroughtSnowShade(s.Data.a, shade))
+        {
+            // A leaf that brought its snow's shade (its share of the fall is in `open` already, PlantSnowExposure): a
+            // soft share, as much as falls on it and as much as it faces up, not a cut-off, and linear in both as its
+            // light is. Its coarser LODs' larger cards and its impostor's texels stand for many leaves at once: a
+            // cut-off on their blended level and normal went all white or all green (a spruce's coarse LOD white all
+            // over, its impostor white only round its fringe: user, 2026-11-30), and so did a share through curves.
+            // A linear share blended is the blend of the shares, so every form of the tree takes about as much as its
+            // leaves would, as its light does (the generators set each LOD's levels for that). No noise: the world's
+            // would slide over a crown swaying through it
+            leafSnow = true;
+            float share = saturate(cover * saturate(geo.y) * PLANT_SNOW_SHARE);
+            // Up close the share lies on the sprig's high parts first, its twigs (its relief: the leaf's height map,
+            // gbuffer_foliage.fx), a card flat white without it (user, 2026-11-30); where a pixel spans several twigs
+            // (from PLANT_RELIEF_NEAR to twice it) the share as it is, so the coarser LODs and the impostor, all far,
+            // keep taking the same
+            float w = 0.08;
+            float crisp = smoothstep(-w, w, relief - (1.0 + w - share * (1.0 + 2.0 * w)));
+            snow = lerp(crisp, share, saturate(footprint / PLANT_RELIEF_NEAR - 1.0));
+        }
+        else
+        {
+            float lift = plant ? 1.0 : relief;
+            float drift = plant ? SnowNoise((world.xz + world.y * float2(0.7, -0.5)) * 0.8)
+                                : SnowNoise(WeatherPlace(space, world).xz * 0.35);
+            float t = 1.0 - cover;
+            snow = smoothstep(t - 0.06, t + 0.06, up * (0.1 + 0.5 * lift + 0.4 * drift + 0.2 * hollow)) * saturate(up * 3.0);
+        }
     }
 
     // Footprints (Print decals, what they left in s.Print): thin snow is scraped off down to the ground, deep snow is
@@ -833,7 +876,12 @@ void ApplyWeather(DecalFrame f, float3 rel, float3 geo, uint surfaceClass, float
             AtmosphereParams A = LoadAtmosphere();
             toLight = A.SunDirection.y > 0.0 ? A.SunDirection : A.MoonDirection;
         }
-        float3 snowN = SnowSurfaceNormal(space, world, geo, footprint, toLight, -normalize(rel), glint);
+        // (not on a leaf with its snow's shade: the surface's drifts, ripples and crystals lie in the world, and a crown
+        // swaying through them slid under its snow again; the leaf keeps its own normal)
+        float3 snowN = N;
+        glint = 0.0;
+        if (!leafSnow)
+            snowN = SnowSurfaceNormal(space, world, geo, footprint, toLight, -normalize(rel), glint);
         s.Normal.xyz = normalize(lerp(N, snowN, buried));
         s.Data.r = lerp(s.Data.r, 0.15, glint * buried * (1.0 - pressed));
         s.Displacement *= 1.0 - buried;

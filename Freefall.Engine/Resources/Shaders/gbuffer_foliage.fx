@@ -36,14 +36,12 @@ cbuffer PushConstants : register(b3)
 // 1 = trees take their crown's normal from the mesh, 0 = the old dome out of the tree's base (VS, DomeNormal)
 #define FOLIAGE_MESH_NORMALS 1
 
-// A leaf card's shade level, written by the tree generators as whole numbers on u (the sampler wraps; treegen.py
-// emit_card, SHADE_LEVELS): 0 = in the open, CROWN_SHADE_LEVELS = shut in by the crown above and around it. A card
-// at the top level keeps CROWN_SHADE_SUN of its sunlight and CROWN_SHADE_SKY of its sky light: the clefts between a
-// crown's bough masses, its inside and its underside stay dark at any distance, where the shadow maps no longer
-// tell one leaf from the next. Meshes without levels (u within 0..1) are level 0 and unchanged.
-#define CROWN_SHADE_LEVELS 7.0
-#define CROWN_SHADE_SUN 0.55
-#define CROWN_SHADE_SKY 0.45
+// A leaf card's shade level (common.fx CROWN_SHADE_*): its light here, and its snow (common.fx SnowShadeFlag, read by
+// decals_cs.hlsl) where its part carries levels (MESH_SHADE_LEVELS)
+
+// 1 = paint the cards whose part carries levels by their level: red shut in .. blue in the open (a check, never left
+// on; the snow paints over it where it lies)
+#define SNOW_LEVELS_SHOW 0
 
 // Foliage GBuffer shader — based on gbuffer.fx with:
 // - Two-sided rendering (CullMode=None)
@@ -79,6 +77,7 @@ struct VSOutput
     float4 MotionNow : TEXCOORD10;                 // this frame's clip position without jitter (common.fx MotionClip)
     float4 MotionBefore : TEXCOORD11;              // last frame's: last frame's transform and wind (PrevMotionClip)
     float CrownShade : TEXCOORD12;                 // 1 = a card in the open ... 0 = shut in (CROWN_SHADE_LEVELS)
+    nointerpolation uint ShadeLevels : TEXCOORD13; // 1 = the part's cards carry levels (MESH_SHADE_LEVELS): its snow too
 };
 
 // Wind (common.fx). The crown rides its trunk's bend (TreeSway, as gbuffer_trunk.fx), and the leaves flutter about
@@ -188,6 +187,7 @@ VSOutput VS(uint primitiveVertexID : SV_VertexID, uint instanceID : SV_InstanceI
     output.CanopyAO = shell * lerp(0.55, 1.0, top);
     // (less a hair: a cell on the atlas's last column ends at u = 1 exactly, which is level 0)
     output.CrownShade = 1.0 - clamp(floor(uv.x - 0.0005), 0.0, CROWN_SHADE_LEVELS) / CROWN_SHADE_LEVELS;
+    output.ShadeLevels = (part.Flags & MESH_SHADE_LEVELS) != 0u ? 1u : 0u;
     output.TexCoord = uv;
     output.TexCoord.y = 1 - output.TexCoord.y;
     output.MaterialID = desc.MaterialId;
@@ -254,8 +254,23 @@ PSOutput PS(VSOutput input, bool isFrontFace : SV_IsFrontFace)
     float sunKept = fakeVolume ? lerp(0.6, 1.0, canopyAO) : lerp(CROWN_SHADE_SUN, 1.0, crownShade);
     output.Albedo = float4(color.rgb * sunKept, 0);
     output.Normal = float4(N, translucency); // store translucency in normal.w
-    output.Data = float4(0.7, 0.0, canopyAO, 0.5); // roughness=0.7, metal=0, ao=canopy occlusion, flag=vegetation
-    output.Depth = input.Depth;
+    // roughness=0.7, metal=0, ao=canopy occlusion, flag=vegetation: 0.5, or the snow's shade where the card knows its level
+    float flag = input.ShadeLevels != 0u && !fakeVolume ? SnowShadeFlag(crownShade) : 0.5;
+    output.Data = float4(0.7, 0.0, canopyAO, flag);
+#if SNOW_LEVELS_SHOW
+    if (input.ShadeLevels != 0u && !fakeVolume)
+        output.Albedo.rgb = lerp(float3(0.8, 0.0, 0.0), float3(0.2, 0.4, 1.0), crownShade);
+#endif
+    // The sprig's height over its card (common.fx PLANT_RELIEF): the linear depth stands that much nearer, as gbuffer.fx's
+    // height maps do, and the decal pass reads it as the leaf's relief: the snow settles on the twigs first. Without it
+    // a card took one even dose of snow and turned flat white (user, 2026-11-30)
+    float depth = input.Depth;
+    if (input.ShadeLevels != 0u && !fakeVolume && mat.DetailMaskIdx != 0)
+    {
+        Texture2D heightMap = ResourceDescriptorHeap[NonUniformResourceIndex(mat.DetailMaskIdx)];
+        depth -= heightMap.Sample(Sampler, input.TexCoord).r * PLANT_RELIEF;
+    }
+    output.Depth = depth;
     output.Displacement = float2(0,0);
     output.EntityId = (input.TransformSlot << 8u) | (input.MeshPartIdx & 0xFFu) | (2u << 30);   // class 2: vegetation (decals_cs.hlsl receivers)
     output.Motion = MotionVector(input.MotionNow, input.MotionBefore);

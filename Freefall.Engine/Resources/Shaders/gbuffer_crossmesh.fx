@@ -267,7 +267,7 @@ PSOutput PS(VSOutput input)
     // Subtle interior darkening — just enough for depth, not crushing
     float ao = lerp(1.0, aoValue, 0.5);
 
-    // How much of the falling snow this pixel takes (common.fx FarTreeFlag, read by the decal pass): the card shows the
+    // How much of the falling snow this pixel takes (common.fx SnowShadeFlag, read by the decal pass): the card shows the
     // crown from the side, its outer boughs, the shell the snow lies on, and the mask's occlusion (green, 0..1: shut in
     // .. open; the generated trees' sky visibility, build_tree.py, stored in 0..0.15 until 2026-11-14) tells them from
     // the gaps into it
@@ -279,7 +279,7 @@ PSOutput PS(VSOutput input)
     // Sweetgum's texture. Spread over the whole range (lerp(0.4, 1, g)) the Sweetgum went darker and flatter
     // (pixel-to-pixel 12.3 -> 8.6, 2026-11-14), so it stays.
     output.Normal = float4(N, saturate(0.4 + aoValue * 4)); // AO as translucency for SSS backlighting
-    output.Data = float4(0.7, 0.0, saturate(0.4 + aoValue * 4), FarTreeFlag(snowExposure)); // vegetation flag
+    output.Data = float4(0.7, 0.0, saturate(0.4 + aoValue * 4), SnowShadeFlag(snowExposure)); // vegetation flag
     // The depth of the crown facing the camera (screen-space shadows, SSDM read it): an ellipsoid as wide and high as the
     // card and as deep as wide, the same from every side; the mask's occlusion sets the gaps back into it. The card's own
     // plane gave it away, seen edge-on a wall that shadowed the other card; blended from the trunk to the plane by the

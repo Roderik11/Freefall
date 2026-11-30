@@ -68,6 +68,7 @@ struct FarKind
 #define FAR_IMPOSTOR_HEMI       (1u << 8)   // views of the upper half only: it stands upright and turns about up
 #define FAR_IMPOSTOR_VEGETATION (1u << 9)   // a plant: its own tint (TreeTint), the vegetation flag and translucency
 #define FAR_IMPOSTOR_SMALL      (1u << 10)  // a bush, a small rock: gone where its mesh would be too small to draw (SmallPixels)
+#define FAR_IMPOSTOR_SHADE_LEVELS (1u << 11) // a plant whose leaves carry shade levels: its snow from its occlusion (ImpostorSnowShade)
 #define FAR_IMPOSTOR_BOXED      (1u << 12)  // turned freely (a rock): drawn on the sides of its box that face the viewer (ImpostorBox)
 
 // Thinning (as the grass's plants, stochastic simplification): a tree whose crown is narrower on screen than ThinPixels
