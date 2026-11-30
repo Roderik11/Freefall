@@ -66,61 +66,61 @@ cbuffer Params : register(b4)
 #define DRIFT_HAZE_PER_KM 160.0 // its scattering at the ground at full drift, per km (white: as much scattered as stopped)
 #define DRIFT_HAZE_SCALE 0.5    // m: it thins by e every this far up ...
 #define DRIFT_HAZE_TOP 3.0      // ... and is gone this far up
-#define DRIFT_HAZE_STREAM 0.8   // its gusts come down the wind at this share of its speed
 #define DRIFT_HAZE_G 0.5        // its forward scattering (ice grains, as the snow flakes)
-#define DRIFT_HAZE_LOOP 3600.0  // s: the clock its gusts run on wraps
-
-float DriftHazeHash(float2 c) { return frac(sin(dot(c, float2(127.1, 311.7))) * 43758.5453); }
-
-// Smooth value noise, 0..1
-float DriftHazeNoise(float2 p)
-{
-    float2 i = floor(p), f = p - i;
-    f = f * f * (3.0 - 2.0 * f);
-    return lerp(lerp(DriftHazeHash(i), DriftHazeHash(i + float2(1, 0)), f.x),
-                lerp(DriftHazeHash(i + float2(0, 1)), DriftHazeHash(i + float2(1, 1)), f.x), f.y);
-}
+// Its gusts ride the air at half its speed: scrolled by WindOffset (how far the air has moved, wrapped every 200 m)
+// × this share, over lattices that repeat every 200 m × the share, so the offset's wrap never shows. Placed at
+// Time × WindStrength first, they leapt with every gust: a change of 1 m/s in the wind moved them by the clock's seconds
+// in metres, and a turn of the wind swung them round the world's origin (user: "way too fast"; common.fx: never Time ×
+// a wind-dependent rate)
+#define DRIFT_HAZE_SHARE 0.5
+#define DRIFT_HAZE_PERIOD 100.0 // m: 200 (Wind.OffsetPeriod) × DRIFT_HAZE_SHARE
+#define DRIFT_HAZE_FRONTS 14.0  // gusts a period across (~7 m) ...
+#define DRIFT_HAZE_EDDIES 40.0  // ... and smaller eddies in them (2.5 m)
 // The ground fog in banks drifting down the wind (CSFogScatter): the preset's fog (atmosphere_common.hlsli SampleAtmMedium,
 // an even layer thinning upward) made denser and thinner in banks, as the blown snow's haze has its gusts. Only in this
 // volume: its density times a factor whose mean is 1, fading to 1 before the volume hands over to the aerial perspective,
 // so the air past it (even, as the aerial perspective has it) goes on from the same mean
-#define FOG_BANK_LENGTH 26.0    // m: a bank's length along the wind ...
-#define FOG_BANK_WIDTH 14.0     // ... across it ...
-#define FOG_BANK_HEIGHT 6.0     // ... and up: banks lie in sheets
+// Scrolled by WindOffset as the blown snow's gusts are (DRIFT_HAZE_SHARE), over lattices that repeat in x and z every
+// 200 m × their share: the big banks at half the air's speed, the small at three quarters, so they pass through each
+// other and change shape instead of sliding by whole
+#define FOG_BANK_SHARE 0.5
+#define FOG_BANK_CELLS 4.0      // big banks a period (100 m) across: 25 m ...
+#define FOG_BANK_HEIGHT 6.0     // ... and 6 m up: banks lie in sheets
+#define FOG_BANK_SMALL_SHARE 0.75
+#define FOG_BANK_SMALL_CELLS 15.0   // small ones a period (150 m) across: 10 m, 2.4 m up
 #define FOG_BANK_SWING 0.75     // how far the density swings either way of its mean (0..1)
-#define FOG_BANK_STREAM 0.6     // the banks come down the wind at this share of its speed (the small ones a little faster)
 #define FOG_BANK_FADE_FROM 0.55 // share of the range at which the banks start giving way to the even fog ...
 #define FOG_BANK_FADE_TO 0.85   // ... and are gone (the handover to the aerial perspective starts at 0.9)
 
 float FogBankHash(float3 c) { return frac(sin(dot(c, float3(127.1, 311.7, 74.7))) * 43758.5453); }
 
-// Smooth value noise, 0..1
-float FogBankNoise(float3 p)
+// Smooth value noise, 0..1, its lattice repeating every `period` cells in x and z
+float FogBankNoise(float3 p, float period)
 {
     float3 i = floor(p), f = p - i;
     f = f * f * (3.0 - 2.0 * f);
-    float a = lerp(lerp(FogBankHash(i), FogBankHash(i + float3(1, 0, 0)), f.x),
-                   lerp(FogBankHash(i + float3(0, 1, 0)), FogBankHash(i + float3(1, 1, 0)), f.x), f.y);
-    float b = lerp(lerp(FogBankHash(i + float3(0, 0, 1)), FogBankHash(i + float3(1, 0, 1)), f.x),
-                   lerp(FogBankHash(i + float3(0, 1, 1)), FogBankHash(i + float3(1, 1, 1)), f.x), f.y);
+    float3 j = i + 1.0;
+    i.xz -= period * floor(i.xz / period);
+    j.xz -= period * floor(j.xz / period);
+    float a = lerp(lerp(FogBankHash(float3(i.x, i.y, i.z)), FogBankHash(float3(j.x, i.y, i.z)), f.x),
+                   lerp(FogBankHash(float3(i.x, j.y, i.z)), FogBankHash(float3(j.x, j.y, i.z)), f.x), f.y);
+    float b = lerp(lerp(FogBankHash(float3(i.x, i.y, j.z)), FogBankHash(float3(j.x, i.y, j.z)), f.x),
+                   lerp(FogBankHash(float3(i.x, j.y, j.z)), FogBankHash(float3(j.x, j.y, j.z)), f.x), f.y);
     return lerp(a, b, f.z);
 }
 
-// The factor on the ground fog's density at a place (world), its mean 1. Two sizes of bank going at slightly different
-// speeds, so they pass through each other and change shape instead of sliding by whole; their sum's contrast raised
+// The factor on the ground fog's density at a place (world), its mean 1: two sizes of bank, their sum's contrast raised
 // symmetrically round its middle, which keeps the mean
 float FogBanks(float3 worldPos, float viewDepth)
 {
     float fade = 1.0 - smoothstep(FOG_BANK_FADE_FROM, FOG_BANK_FADE_TO, viewDepth / FogRange);
     if (fade <= 0.0)
         return 1.0;
-    float wl = length(WindDirection.xz);
-    float2 way = wl > 0.5 ? WindDirection.xz / wl : float2(1.0, 0.0);
-    float t = fmod(Time, DRIFT_HAZE_LOOP);
-    float along = dot(worldPos.xz, way), across = dot(worldPos.xz, float2(-way.y, way.x));
-    float3 size = float3(FOG_BANK_LENGTH, FOG_BANK_HEIGHT, FOG_BANK_WIDTH);
-    float big = FogBankNoise(float3(along - t * WindStrength * FOG_BANK_STREAM, worldPos.y, across) / size);
-    float small = FogBankNoise(float3(along - t * WindStrength * FOG_BANK_STREAM * 1.3, worldPos.y, across) / (0.4 * size) + 31.7);
+    float period = 200.0 * FOG_BANK_SHARE, smallPeriod = 200.0 * FOG_BANK_SMALL_SHARE;
+    float2 q = (worldPos.xz - WindOffset * FOG_BANK_SHARE) * (FOG_BANK_CELLS / period);
+    float2 r = (worldPos.xz - WindOffset * FOG_BANK_SMALL_SHARE) * (FOG_BANK_SMALL_CELLS / smallPeriod);
+    float big = FogBankNoise(float3(q.x, worldPos.y / FOG_BANK_HEIGHT, q.y), FOG_BANK_CELLS);
+    float small = FogBankNoise(float3(r.x, worldPos.y / (0.4 * FOG_BANK_HEIGHT) + 31.7, r.y), FOG_BANK_SMALL_CELLS);
     float n = smoothstep(0.2, 0.8, 0.65 * big + 0.35 * small);
     return 1.0 + FOG_BANK_SWING * (2.0 * n - 1.0) * fade;
 }
@@ -536,18 +536,18 @@ void CSFogScatter(uint3 id : SV_DispatchThreadID, uint groupIndex : SV_GroupInde
     TerrainCover terrain = LoadTerrainCover();
 
     // Blown snow (Weather.SnowDrift): over lying snow in a wind a haze of it near the ground, most in the lowest half
-    // metre and thinning upward, in gusts that come down the wind. It is the air's, so it flows over every edge and down
-    // every slope as the ground goes (the streamers on the snow are the decal pass's, the plumes off edges particles)
+    // metre and thinning upward, in gusts carried down the wind (DRIFT_HAZE_SHARE) whose eddies change shape on WindPhase.
+    // It is the air's, so it flows over every edge and down every slope as the ground goes (the plumes off edges are
+    // particles)
     if (SnowDrift > 0.0 && terrain.Pages != 0)
     {
         float above = worldPos.y - TerrainHeightAt(terrain, AtmosphereLinearClamp, worldPos.xz);
         if (above > -0.5 && above < DRIFT_HAZE_TOP)
         {
-            float wl = length(WindDirection.xz);
-            float2 way = wl > 0.5 ? WindDirection.xz / wl : float2(1.0, 0.0);
-            float t = fmod(Time, DRIFT_HAZE_LOOP);
-            float2 q = float2(dot(worldPos.xz, way) - t * WindStrength * DRIFT_HAZE_STREAM, dot(worldPos.xz, float2(-way.y, way.x)));
-            float gust = 0.65 * DriftHazeNoise(q / float2(7.0, 3.5)) + 0.35 * DriftHazeNoise(q / float2(2.5, 1.2) + 17.3);
+            float2 q = (worldPos.xz - WindOffset * DRIFT_HAZE_SHARE) / DRIFT_HAZE_PERIOD;
+            float gust = 0.65 * PeriodicNoise(q * DRIFT_HAZE_FRONTS, DRIFT_HAZE_FRONTS)
+                       + 0.35 * PeriodicNoise(q * DRIFT_HAZE_EDDIES + float2(17.3 + WindPhase * 0.11, -WindPhase * 0.07),
+                                              DRIFT_HAZE_EDDIES);
             float sigma = DRIFT_HAZE_PER_KM * SnowDrift * exp(-max(above, 0.0) / DRIFT_HAZE_SCALE)
                         * smoothstep(0.2, 0.8, gust) * saturate((above + 0.5) * 4.0);
             float before = smoke.Scattering;
