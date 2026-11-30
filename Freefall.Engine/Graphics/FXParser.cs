@@ -36,6 +36,9 @@ namespace Freefall.Graphics
         public string? DepthFunc { get; set; }
         public string? BlendMode { get; set; }
         public string? RenderTargetFormat { get; set; }
+
+        /// <summary>SetRenderState(RasterBias=false): a shadow pass without the rasterizer's depth bias (EffectPass.RasterBias).</summary>
+        public bool? RasterBias { get; set; }
     }
 
     public static class FXParser
@@ -122,6 +125,7 @@ namespace Freefall.Graphics
                                     case "DepthFunc": pass.DepthFunc = value; break;
                                     case "Blend": pass.BlendMode = value; break;
                                     case "RenderTargetFormat": pass.RenderTargetFormat = value; break;
+                                    case "RasterBias": pass.RasterBias = bool.Parse(value); break;
                                 }
                             }
                         }

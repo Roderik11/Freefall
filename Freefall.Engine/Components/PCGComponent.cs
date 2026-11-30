@@ -224,10 +224,13 @@ namespace Freefall.Components
         }
 
         /// <summary>
-        /// The graph tests its points against other content of the scene (ExcludeObstacles, MeshProjection onto
-        /// generated geometry), so what it puts out depends on what other components put out.
+        /// What of other generators' output the graph reads, which is when it runs. 0: nothing (a rock dress, a forest).
+        /// 1: only what stage 0 put out (a node that is <see cref="IReadsFirstStage"/>: a wood that keeps off the rock).
+        /// 2: the scene at large (ExcludeObstacles, MeshProjection onto generated geometry: roadside shrubs keeping
+        /// clear of trees). Two stages were not enough: a wood that reads rock had to run after the rock and still
+        /// before everything that keeps clear of its trees (2026-11-30).
         /// </summary>
-        internal bool ReadsScene
+        public int ReadStage
         {
             get
             {
@@ -236,31 +239,40 @@ namespace Freefall.Components
                 {
                     _readsSceneGraph = Graph;
                     _readsSceneNodes = Graph?.Nodes.Count ?? 0;
-                    _readsScene = false;
+                    _readStage = 0;
                     if (Graph != null)
                         foreach (var node in Graph.Nodes)
+                        {
                             if (node is ExcludeObstacles or MeshProjection { IgnoreGenerated: false })
                             {
-                                _readsScene = true;
+                                _readStage = 2;
                                 break;
                             }
+                            if (node is IReadsFirstStage) _readStage = 1;
+                        }
                 }
-                return _readsScene;
+                return _readStage;
             }
         }
 
+        /// <summary>
+        /// The graph tests its points against other content of the scene, so what it puts out depends on what other
+        /// components put out.
+        /// </summary>
+        internal bool ReadsScene => ReadStage > 0;
+
         private PCGGraph? _readsSceneGraph;
         private int _readsSceneNodes = -1;
-        private bool _readsScene;
+        private int _readStage;
 
         /// <summary>
-        /// The one order all PCG components run in: those that do not read the scene first (a forest), then
-        /// those that do (roadside shrubs keeping clear of trees), each group by entity UID — fixed, and the
+        /// The one order all PCG components run in: by <see cref="ReadStage"/> (those that read nothing, then those
+        /// that read only these, then those that read the scene at large), each stage by entity UID — fixed, and the
         /// same in every session. Negative if <paramref name="a"/> runs before <paramref name="b"/>.
         /// </summary>
         public static int CompareOrder(PCGComponent a, PCGComponent b)
         {
-            int byKind = a.ReadsScene.CompareTo(b.ReadsScene);
+            int byKind = a.ReadStage.CompareTo(b.ReadStage);
             if (byKind != 0) return byKind;
 
             ulong ua = a.Entity?.UID ?? 0, ub = b.Entity?.UID ?? 0;
@@ -278,8 +290,11 @@ namespace Freefall.Components
             return generator == null || Sees(generator);
         }
 
-        /// <summary>Whether another generator's output (its entities or its world cells' records) counts for this one: it runs before.</summary>
-        public bool Sees(PCGComponent generator) => generator != this && CompareOrder(generator, this) < 0;
+        /// <summary>Whether another generator's output (its entities or its world cells' records) counts for this one: it
+        /// runs before, and for a component of the second stage it is of the first (a wood reads the rock, never another
+        /// wood: otherwise one wood's change would send every wood after it to regenerate).</summary>
+        public bool Sees(PCGComponent generator) => generator != this && CompareOrder(generator, this) < 0
+                                                    && (ReadStage != 1 || generator.ReadStage == 0);
 
         /// <summary>World XZ area this component works in. False if it has no spline: then it may be anywhere.</summary>
         internal bool TryGetRegion(out Vector2 min, out Vector2 max)
@@ -431,6 +446,9 @@ namespace Freefall.Components
 
                 if (node is ExcludeStamps excludeStamps)
                     excludeStamps.IgnoreEntity = Entity;
+
+                if (node is IReadsFirstStage firstStageReader)
+                    firstStageReader.Owner = this;
 
                 if (node is MeshProjection meshProjection)
                 {

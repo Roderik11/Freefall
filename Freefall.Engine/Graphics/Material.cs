@@ -1090,8 +1090,11 @@ namespace Freefall.Graphics
                         StencilEnable = false
                     };
                     var shadowRaster = new RasterizerDescription(CullMode.None, FillMode.Solid);
-                    shadowRaster.DepthBias = 100;
-                    shadowRaster.SlopeScaledDepthBias = 3.0f;
+                    if (currentPass.RasterBias)   // off: its pixel shader sets its depth and its bias (EffectPass.RasterBias)
+                    {
+                        shadowRaster.DepthBias = 100;
+                        shadowRaster.SlopeScaledDepthBias = 3.0f;
+                    }
                     shadowRaster.DepthBiasClamp = 0.0f;
                     passRasterDesc = shadowRaster;
                 }

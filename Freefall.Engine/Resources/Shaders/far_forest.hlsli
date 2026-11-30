@@ -45,7 +45,12 @@ struct FarKind
     float2 ImpostorSurface;   // the G-buffer's Data.r and Data.g of its surface
     float HandTerm;           // > 0: an impostor, shown by each tree's own distance (below); 0: cards, at their profile's ring
     float RingTerm;           // > 0: x a tree's scale = metres its mesh's instances are sure to reach (below)
+    float3 ImpostorBox;       // FAR_IMPOSTOR_BOXED: half its box about ImpostorCentre, which it is drawn on in place of the quad
+    uint Command;             // its draw command's place in the command buffers (FarForest.Sync: the kinds run after run,
+                              // each run one effect's pass); FAR_NO_COMMAND: a slot no kind has
 };
+
+#define FAR_NO_COMMAND 0xFFFFFFFFu
 
 // An impostor in place of a mesh's last LOD (a tree's, whose last LOD was its cards): it shows where that LOD would,
 // by the tree's own distance to the camera, not by a ring over the ground. The mesh's last LOD starts at
@@ -63,6 +68,7 @@ struct FarKind
 #define FAR_IMPOSTOR_HEMI       (1u << 8)   // views of the upper half only: it stands upright and turns about up
 #define FAR_IMPOSTOR_VEGETATION (1u << 9)   // a plant: its own tint (TreeTint), the vegetation flag and translucency
 #define FAR_IMPOSTOR_SMALL      (1u << 10)  // a bush, a small rock: gone where its mesh would be too small to draw (SmallPixels)
+#define FAR_IMPOSTOR_BOXED      (1u << 12)  // turned freely (a rock): drawn on the sides of its box that face the viewer (ImpostorBox)
 
 // Thinning (as the grass's plants, stochastic simplification): a tree whose crown is narrower on screen than ThinPixels
 // is kept with the share (width / ThinPixels)^2, so the trees per bit of screen stay the same however far, and a kept

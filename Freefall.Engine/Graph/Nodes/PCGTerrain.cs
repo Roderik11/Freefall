@@ -19,6 +19,20 @@ namespace Freefall.PCG
         Matrix4x4 WorldMatrix { get; set; }
     }
 
+    /// <summary>
+    /// A node whose result depends on what the generators of the first stage put out, and on nothing else of the scene:
+    /// a wood that grows no tree under the rock a rock generator laid there. Its component runs after every component
+    /// that reads nothing and before those that read the scene at large (ExcludeObstacles: shore growth keeping clear
+    /// of trees), and is sent to regenerate when a first-stage component near it changes
+    /// (<see cref="Freefall.Components.PCGComponent.ReadStage"/>). The node counts another generator's output only
+    /// where <c>Owner.Sees(generator)</c> says so.
+    /// </summary>
+    public interface IReadsFirstStage
+    {
+        /// <summary>The executing PCGComponent. Injected before execution.</summary>
+        Freefall.Components.PCGComponent Owner { get; set; }
+    }
+
     [Category("Terrain")]
     public class TerrainProjection : Node, IWorldSpaceNode, IParallelNode
     {

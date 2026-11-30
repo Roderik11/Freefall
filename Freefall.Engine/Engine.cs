@@ -888,6 +888,26 @@ namespace Freefall
          private float _impostorTexelPixels = 1.5f;
 
          /// <summary>
+         /// An impostor that is turned freely (a rock) is drawn on the sides of its own bounding box that face the
+         /// viewer, with the box's depth as the nearest its surface can be: the GPU drops the pixels behind the terrain
+         /// and nearer rock before they are shaded, and the rest are far fewer than a quad as wide as its bounding
+         /// sphere has (Graphics.FarForest, gbuffer_impostor.fx FarForestBox). Off: on that quad, every pixel of it
+         /// shaded, as before 2026-11-30; the same picture, kept for comparing the two.
+         /// </summary>
+         [System.ComponentModel.Description("Rock impostors are drawn on the viewer's side of their bounding box, so pixels behind the terrain or beside the rock are never shaded. Off draws each on one quad round its bounding sphere: the same picture at several times the GPU time on a dressed mountain.")]
+         public bool ImpostorBoxes
+         {
+             get => _impostorBoxes;
+             set
+             {
+                 if (value == _impostorBoxes) return;
+                 _impostorBoxes = value;
+                 World.WorldCells.Forest.DescribeAgain();
+             }
+         }
+         private bool _impostorBoxes = true;
+
+         /// <summary>
          /// Seconds an instance takes to crossfade from one LOD to the next (dithered, for effects that declare LodFade:
          /// InstanceBatch, lod_fade.hlsli). 0 = switch at once.
          /// </summary>

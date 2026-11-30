@@ -45,6 +45,18 @@ namespace Freefall.Graphics
         /// <summary>The farthest any of it is from <see cref="Centre"/>.</summary>
         public float Radius;
 
+        /// <summary>
+        /// One that is turned freely (a rock): half its vertices' box about <see cref="Centre"/>, a texel of a view
+        /// wider. The far forest draws it on the sides of that box that face the viewer (<see cref="Boxed"/>), not on
+        /// a quad as wide as its bounding sphere: a rock of 58 x 27 x 12 m fills 37 % of that square from the front
+        /// and 8 % from its end, and every pixel of the quad paid the whole walk through the views.
+        /// </summary>
+        public Vector3 BoxHalf;
+
+        /// <summary>Drawn in its box (<see cref="BoxHalf"/>): what is turned freely. A plant's window is as wide as
+        /// it reaches about its upright line already, and a box round it would show more of itself than that quad.</summary>
+        public bool Boxed => !Hemi && BoxHalf.X > 0f && BoxHalf.Y > 0f && BoxHalf.Z > 0f;
+
         /// <summary>What its surface gives the G-buffer where the atlases hold nothing: the roughness (Data.r), and the
         /// metal share (Data.g), for a plant its translucency (Normal.a) instead.</summary>
         public Vector2 Surface;
@@ -229,6 +241,49 @@ namespace Freefall.Graphics
             {
                 Name = "quad", BaseIndex = 0, NumIndices = 6, MaterialSlot = 0,
                 BoundingBox = data.BoundingBox, BoundingSphere = new Vector4(0, 0, 0, 1.5f),
+            });
+            mesh.ComputeNonLodPartIndices();
+            return mesh;
+        }
+
+        /// <summary>
+        /// What a boxed impostor is drawn with (<see cref="Impostor.Boxed"/>): three quads, one for each axis of its
+        /// box, corners at ±1 in X and Y and the axis in Z (0, 1, 2). The vertex shader puts each on the side of the box
+        /// across its axis that faces the viewer (gbuffer_impostor.fx BoxCorner): the three sides of a box anyone sees.
+        /// </summary>
+        public static Mesh Box => s_box ??= MakeBox();
+        private static Mesh? s_box;
+
+        private static Mesh MakeBox()
+        {
+            var positions = new Vector3[12];
+            var normals = new Vector3[12];
+            var uvs = new Vector2[12];
+            var indices = new uint[18];
+            for (int axis = 0; axis < 3; axis++)
+            {
+                int v = axis * 4;
+                positions[v] = new Vector3(-1, -1, axis); positions[v + 1] = new Vector3(1, -1, axis);
+                positions[v + 2] = new Vector3(1, 1, axis); positions[v + 3] = new Vector3(-1, 1, axis);
+                uvs[v] = new Vector2(0, 1); uvs[v + 1] = new Vector2(1, 1); uvs[v + 2] = new Vector2(1, 0); uvs[v + 3] = new Vector2(0, 0);
+                for (int i = 0; i < 4; i++) normals[v + i] = Vector3.UnitZ;
+                int n = axis * 6;
+                indices[n] = (uint)v; indices[n + 1] = (uint)v + 1; indices[n + 2] = (uint)v + 2;
+                indices[n + 3] = (uint)v; indices[n + 4] = (uint)v + 2; indices[n + 5] = (uint)v + 3;
+            }
+            var data = new MeshData
+            {
+                Positions = positions, Normals = normals, UVs = uvs, Indices = indices,
+                Tangents = null!,
+                PushNormals = Array.Empty<Vector3>(),
+                BoundingBox = new BoundingBox(new Vector3(-1, -1, 0), new Vector3(1, 1, 2)),
+            };
+            var mesh = new Mesh(Engine.Device, data) { Name = "Impostor box" };
+            mesh.Guid = Guid.NewGuid().ToString("N");
+            mesh.MeshParts.Add(new MeshPart
+            {
+                Name = "box", BaseIndex = 0, NumIndices = 18, MaterialSlot = 0,
+                BoundingBox = data.BoundingBox, BoundingSphere = new Vector4(0, 0, 1, 2f),
             });
             mesh.ComputeNonLodPartIndices();
             return mesh;
@@ -646,6 +701,8 @@ namespace Freefall.Graphics
                 Centre = centre, HalfWidth = halfWidth, HalfHeight = halfHeight, Depth = depth, Radius = radius,
                 CardsTerm = cardsTerm,
             };
+            // Its box, a texel of a view wider all round: a filtered texel at a silhouette's tip covers that much more
+            if (!hemi) impostor.BoxHalf = (max - min) * 0.5f + new Vector3(2f * halfWidth / tile);
 
             foreach (var d in draws)
             {

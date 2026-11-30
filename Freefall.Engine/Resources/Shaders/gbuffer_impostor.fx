@@ -44,6 +44,16 @@ cbuffer PushConstants : register(b3)
 //
 // Everything is worked out in the prefab's own space, unscaled: the tree's matrix (scale, turn, place) takes it there
 // and back.
+//
+// A kind that is turned freely (a rock, FAR_IMPOSTOR_BOXED) is drawn on the sides of its own box that face the viewer
+// instead (the FarForestBox passes). Rocks lie half in the ground and half over one another, and the quad is as wide as
+// the rock's bounding sphere: a dressed face was a dozen layers of quads and more, most of each beside its rock or
+// under the ground, and every pixel of every layer walked the views (TestWorld's Dwarf massif, 2026-11-30: 3.9 ms for
+// the camera and 2.8 ms for the cascades; with the pixels discarding at once 0.3 and 0.5). The box is what the rock
+// fills, and its side is the nearest the surface can be, so those passes promise a depth no nearer than the
+// triangle's (SV_DepthLessEqual, the cascades' SV_DepthGreaterEqual) and the depth test drops what lies behind the
+// terrain or a nearer rock before it is shaded. A plant keeps the quad: its window is as wide as it reaches about its
+// upright line already.
 
 inline MaterialData GetMaterial(uint id)
 {
@@ -60,8 +70,9 @@ SamplerState Sampler : register(s0);
 // upscaler takes its detail from finer texels than one a pixel, about -0.6 at Quality), and three views are mixed
 #define IMPOSTOR_LOD_BIAS -0.75
 
-// 1 paints every impostor magenta: which of the things in a picture are impostors (saved, it reloads at once). A
-// comparison of 2026-11-28 showed "impostors" that were mostly other woods' crossmeshes; this is how it was found.
+// 1 paints every impostor: magenta on its quad, cyan in its box. Which of the things in a picture are impostors, and
+// which way they are drawn (saved, it reloads at once). A comparison of 2026-11-28 showed "impostors" that were
+// mostly other woods' crossmeshes; this is how it was found.
 #define IMPOSTOR_SHOW 0
 
 // Steps a ray takes through a freely turned kind's view to find its surface (ReadImpostor)
@@ -116,6 +127,32 @@ float3 QuadCorner(FarKind kind, float2 corner, float3 toViewer, float widen)
     float3 right, up;
     ImpostorFrameAxes(toViewer, right, up);
     return kind.ImpostorCentre + (right * (corner.x * kind.ImpostorHalfSize.x) + up * (corner.y * kind.ImpostorHalfSize.y)) * widen;
+}
+
+// A corner of the box round a kind that is turned freely (FarKind.ImpostorBox, about ImpostorCentre), on the side
+// across the axis corner.z (0, 1, 2: Impostors.Box) that faces the viewer; corner.xy = ±1 along the two other axes.
+// towards: where the viewer is from the box's middle, or the way to the light; beyond: how far past that side's plane
+// the viewer is, by axis. A side whose plane the viewer is not past would show its back: seen = false, it is not drawn.
+float3 BoxCorner(FarKind kind, float3 corner, float3 towards, float3 beyond, out bool seen)
+{
+    float3 side = float3(towards.x >= 0.0 ? 1.0 : -1.0, towards.y >= 0.0 ? 1.0 : -1.0, towards.z >= 0.0 ? 1.0 : -1.0);
+    float3 p;
+    if (corner.z < 0.5)
+    {
+        p = float3(side.x, corner.x, corner.y);
+        seen = beyond.x > 0.0;
+    }
+    else if (corner.z < 1.5)
+    {
+        p = float3(corner.y, side.y, corner.x);
+        seen = beyond.y > 0.0;
+    }
+    else
+    {
+        p = float3(corner.x, corner.y, side.z);
+        seen = beyond.z > 0.0;
+    }
+    return kind.ImpostorCentre + p * kind.ImpostorBox;
 }
 
 // ── Reading the three views ──
@@ -248,8 +285,10 @@ float ImpostorLod(FarKind kind, float span)
 
 struct VSOutput
 {
-    float4 Position : SV_POSITION;
-    float3 ModelPos : TEXCOORD0;                    // the point on the quad, in the model's space
+    // Centroid: a pixel shader that promises its depth against the triangle's (PS_Box) must take its position so. With
+    // one sample a pixel it is the pixel's middle all the same.
+    linear noperspective centroid float4 Position : SV_POSITION;
+    float3 ModelPos : TEXCOORD0;                    // the point on the quad or the box's side, in the model's space
     float3 ModelRay : TEXCOORD1;                    // from the camera to it (the camera is ModelPos - ModelRay everywhere)
     nointerpolation uint Entry : TEXCOORD2;         // the list's entry: tree | growth
     nointerpolation uint LodFade : TEXCOORD3;
@@ -258,7 +297,8 @@ struct VSOutput
     float4 MotionBefore : TEXCOORD6;
 };
 
-VSOutput VS_FarForest(uint primitiveVertexID : SV_VertexID, uint instanceID : SV_InstanceID)
+// box: the kind's box in place of the quad (the FarForestBox pass: every kind of its run is boxed)
+VSOutput FarForestVertex(uint primitiveVertexID, uint instanceID, bool box)
 {
     StructuredBuffer<FarTree> trees = ResourceDescriptorHeap[DescriptorBufIdx];
     StructuredBuffer<uint> visible = ResourceDescriptorHeap[SortedIndicesIdx];
@@ -267,7 +307,7 @@ VSOutput VS_FarForest(uint primitiveVertexID : SV_VertexID, uint instanceID : SV
     MeshPartEntry part = meshRegistry[MeshPartId];
     uint vertexID = MeshVertexIndex(part, primitiveVertexID, primitiveVertexID, IndexedDraw);
     StructuredBuffer<float3> positions = ResourceDescriptorHeap[part.PosBufferIdx];
-    float2 corner = positions[vertexID].xy;
+    float3 corner = positions[vertexID];                     // xy: the corner; z: a box's axis
 
     uint entry = visible[InstanceBaseOffset + instanceID];   // tree | growth (far_forest.hlsli thinning)
     FarTree tree = trees[entry & 0xFFFFFFu];
@@ -276,9 +316,16 @@ VSOutput VS_FarForest(uint primitiveVertexID : SV_VertexID, uint instanceID : SV
 
     float3 eye = PointToModel(place, CamPos);
     float3 toEye = eye - kind.ImpostorCentre;
-    float distance = max(length(toEye), 1e-3);
-    float widen = distance / max(distance - kind.ImpostorDepth, 0.25 * distance);
-    float3 model = QuadCorner(kind, corner, toEye / distance, widen);
+    bool seen = true;
+    float3 model;
+    if (box)
+        model = BoxCorner(kind, corner, toEye, abs(toEye) - kind.ImpostorBox, seen);
+    else
+    {
+        float distance = max(length(toEye), 1e-3);
+        float widen = distance / max(distance - kind.ImpostorDepth, 0.25 * distance);
+        model = QuadCorner(kind, corner.xy, toEye / distance, widen);
+    }
     float3 world = PointToWorld(place, model);
 
     VSOutput output;
@@ -314,7 +361,19 @@ VSOutput VS_FarForest(uint primitiveVertexID : SV_VertexID, uint instanceID : SV
         output.Position = float4(0.0, 0.0, 0.0, 1.0);
     if (fade != 0u)
         output.LodFade = fade;
+    if (!seen)
+        output.Position = float4(0.0, 0.0, 0.0, 1.0);
     return output;
+}
+
+VSOutput VS_FarForest(uint primitiveVertexID : SV_VertexID, uint instanceID : SV_InstanceID)
+{
+    return FarForestVertex(primitiveVertexID, instanceID, false);
+}
+
+VSOutput VS_FarForestBox(uint primitiveVertexID : SV_VertexID, uint instanceID : SV_InstanceID)
+{
+    return FarForestVertex(primitiveVertexID, instanceID, true);
 }
 
 struct PSOutput
@@ -329,7 +388,8 @@ struct PSOutput
     float  SurfaceDepth : SV_Depth; // the captured surface's, not the quad's
 };
 
-PSOutput PS(VSOutput input)
+// box: drawn on a side of the kind's box (the FarForestBox pass)
+PSOutput Surface(VSOutput input, bool box)
 {
     PSOutput output;
     LodFadeClip(input.Position.xy, input.LodFade);
@@ -341,9 +401,13 @@ PSOutput PS(VSOutput input)
     MaterialData mat = GetMaterial(kind.MaterialId);
     ImpostorPlace place = PlaceOf(tree, kind, FarEntryGrow(kind.HandTerm, input.Entry >> 24, 255u));
 
-    float span = max(length(ddx(input.ModelPos)), length(ddy(input.ModelPos)));
+    // What a pixel spans in the model's space. The quad faces the viewer, so its own points' spacing is that; a box's
+    // side is seen at a slant, so there it is the angle between neighbouring rays at the side's distance
+    float3 ray = normalize(input.ModelRay);
+    float span = box ? length(input.ModelRay) * max(length(ddx(ray)), length(ddy(ray)))
+                     : max(length(ddx(input.ModelPos)), length(ddy(input.ModelPos)));
     float3 eye = input.ModelPos - input.ModelRay;
-    ImpostorSurface s = ReadImpostor(kind, mat, input.ModelPos, normalize(input.ModelRay),
+    ImpostorSurface s = ReadImpostor(kind, mat, input.ModelPos, ray,
                                      normalize(eye - kind.ImpostorCentre), ImpostorLod(kind, span), false);
     clip(s.Coverage - IMPOSTOR_CUT);
 
@@ -353,7 +417,7 @@ PSOutput PS(VSOutput input)
 
     output.Albedo = float4(s.Colour * mat.Tint * input.Tint, 0);
 #if IMPOSTOR_SHOW
-    output.Albedo.rgb = lerp(output.Albedo.rgb, float3(1.0, 0.0, 1.0), 0.7);
+    output.Albedo.rgb = lerp(output.Albedo.rgb, box ? float3(0.0, 1.0, 1.0) : float3(1.0, 0.0, 1.0), 0.7);
 #endif
     // A plant: its translucency beside the normal, the vegetation flag and class, as its leaves write them
     // (gbuffer_foliage.fx). Anything else: no shape normal (w 1), the plain flag.
@@ -369,11 +433,46 @@ PSOutput PS(VSOutput input)
     return output;
 }
 
+PSOutput PS(VSOutput input)
+{
+    return Surface(input, false);
+}
+
+// A box's side is the nearest its surface can be: the depth it writes is never nearer than the triangle's (reversed:
+// never greater), and with that promised the depth test runs before the shader for what the terrain or a nearer
+// rock already hides
+struct PSOutputBox
+{
+    float4 Albedo : SV_Target0;
+    float4 Normal : SV_Target1;
+    float4 Data : SV_Target2;
+    float  Depth : SV_Target3;
+    uint   EntityId : SV_Target4;
+    float2 Displacement : SV_Target5;
+    float2 Motion : SV_Target6;
+    float  SurfaceDepth : SV_DepthLessEqual;
+};
+
+PSOutputBox PS_Box(VSOutput input)
+{
+    PSOutput s = Surface(input, true);
+    PSOutputBox output;
+    output.Albedo = s.Albedo;
+    output.Normal = s.Normal;
+    output.Data = s.Data;
+    output.Depth = s.Depth;
+    output.EntityId = s.EntityId;
+    output.Displacement = s.Displacement;
+    output.Motion = s.Motion;
+    output.SurfaceDepth = s.SurfaceDepth;
+    return output;
+}
+
 // ── The sun's cascades ──
 
 struct ShadowVSOutput
 {
-    float4 Position : SV_POSITION;
+    linear noperspective centroid float4 Position : SV_POSITION;    // centroid: as VSOutput's, for PS_ShadowBox
     float3 ModelPos : TEXCOORD0;
     nointerpolation float3 ModelRay : TEXCOORD1;    // the way the light goes, in the model's space: the same all over
     nointerpolation uint Entry : TEXCOORD2;         // tree | growth | cascade
@@ -389,7 +488,7 @@ float3 CascadeForward(row_major float4x4 vp)
 
 // An entry of its kind's shadow list is (cascade, growth, tree; far_forest.hlsli), written by far_forest_cull.hlsl for
 // the trees that cast. The quad faces the light and shows the views nearest the light's direction.
-ShadowVSOutput VS_FarForestShadow(uint primitiveVertexID : SV_VertexID, uint instanceID : SV_InstanceID)
+ShadowVSOutput FarForestShadowVertex(uint primitiveVertexID, uint instanceID, bool box)
 {
     StructuredBuffer<FarTree> trees = ResourceDescriptorHeap[DescriptorBufIdx];
     StructuredBuffer<uint> entries = ResourceDescriptorHeap[SortedIndicesIdx];
@@ -399,7 +498,7 @@ ShadowVSOutput VS_FarForestShadow(uint primitiveVertexID : SV_VertexID, uint ins
     MeshPartEntry part = meshRegistry[MeshPartId];
     uint vertexID = MeshVertexIndex(part, primitiveVertexID, primitiveVertexID, IndexedDraw);
     StructuredBuffer<float3> positions = ResourceDescriptorHeap[part.PosBufferIdx];
-    float2 corner = positions[vertexID].xy;
+    float3 corner = positions[vertexID];                     // xy: the corner; z: a box's axis
 
     uint entry = entries[InstanceBaseOffset + instanceID];   // tree | growth | cascade (far_forest.hlsli thinning)
     FarTree tree = trees[entry & 0x3FFFFFu];
@@ -408,7 +507,12 @@ ShadowVSOutput VS_FarForestShadow(uint primitiveVertexID : SV_VertexID, uint ins
     uint view = entry >> 29;
 
     float3 toLight = normalize(DirToModel(place, -CascadeForward(cascades[view].VP)));
-    float3 model = QuadCorner(kind, corner, toLight, 1.0);
+    bool seen = true;
+    float3 model;
+    if (box)
+        model = BoxCorner(kind, corner, toLight, abs(toLight) - 1e-4, seen);   // the light is far off: past every side it is not along
+    else
+        model = QuadCorner(kind, corner.xy, toLight, 1.0);
     float3 world = PointToWorld(place, model);
     if ((kind.Impostor & FAR_IMPOSTOR_VEGETATION) != 0u)
         world += TreeSway(world, tree.Position);
@@ -418,10 +522,22 @@ ShadowVSOutput VS_FarForestShadow(uint primitiveVertexID : SV_VertexID, uint ins
     output.ModelRay = -toLight;
     output.Entry = entry;
     output.Position = ShadowClipPosition(float4(world, 1.0), view, false, CascadeBufferSRVIdx, output.RTIndex, output.ClipDistance);
+    if (!seen)
+        output.Position = float4(0.0, 0.0, 0.0, 1.0);
     return output;
 }
 
-float PS_Shadow(ShadowVSOutput input) : SV_Depth
+ShadowVSOutput VS_FarForestShadow(uint primitiveVertexID : SV_VertexID, uint instanceID : SV_InstanceID)
+{
+    return FarForestShadowVertex(primitiveVertexID, instanceID, false);
+}
+
+ShadowVSOutput VS_FarForestShadowBox(uint primitiveVertexID : SV_VertexID, uint instanceID : SV_InstanceID)
+{
+    return FarForestShadowVertex(primitiveVertexID, instanceID, true);
+}
+
+float ShadowDepth(ShadowVSOutput input, bool box)
 {
     StructuredBuffer<FarTree> trees = ResourceDescriptorHeap[DescriptorBufIdx];
     StructuredBuffer<FarKind> kinds = ResourceDescriptorHeap[GlobalTransformBufferIdx];
@@ -432,14 +548,34 @@ float PS_Shadow(ShadowVSOutput input) : SV_Depth
     ImpostorPlace place = PlaceOf(tree, kind, FarGrowOf((input.Entry >> 22) & 0x7Fu, 127u));
     row_major float4x4 vp = cascades[input.Entry >> 29].VP;
 
-    float span = max(length(ddx(input.ModelPos)), length(ddy(input.ModelPos)));
     float3 dir = normalize(input.ModelRay);
+    float3 acrossX = ddx(input.ModelPos), acrossY = ddy(input.ModelPos);
+    if (box)    // a box's side lies at a slant to the light: its points' spacing across the light's way
+    {
+        acrossX -= dir * dot(acrossX, dir);
+        acrossY -= dir * dot(acrossY, dir);
+    }
+    float span = max(length(acrossX), length(acrossY));
     ImpostorSurface s = ReadImpostor(kind, mat, input.ModelPos, dir, -dir, ImpostorLod(kind, span), true);
     clip(s.Coverage - IMPOSTOR_CUT);
 
     float3 world = PointToWorld(place, s.Point) + CascadeForward(vp) * IMPOSTOR_SHADOW_BIAS;
     float4 clipPos = mul(float4(world, 1.0), vp);
     return clipPos.z / clipPos.w;
+}
+
+float PS_Shadow(ShadowVSOutput input) : SV_Depth
+{
+    return ShadowDepth(input, false);
+}
+
+// The side of the box towards the light is the nearest to it the surface can be (a cascade's depth grows away from
+// the light), so what the terrain's shadow or a rock nearer the light already covers is not shaded. The pass takes
+// no rasterizer bias (RasterBias=false): the early test goes by the triangle's depth, and the surface's own is set
+// back above
+float PS_ShadowBox(ShadowVSOutput input) : SV_DepthGreaterEqual
+{
+    return ShadowDepth(input, true);
 }
 
 technique11 GBuffer
@@ -455,5 +591,19 @@ technique11 GBuffer
     {
         SetVertexShader(CompileShader(vs_6_6, VS_FarForestShadow()));
         SetPixelShader(CompileShader(ps_6_6, PS_Shadow()));
+    }
+
+    // The kinds that are turned freely, each on the sides of its box (FarForest's third run of draw commands)
+    pass FarForestBox
+    {
+        SetVertexShader(CompileShader(vs_6_6, VS_FarForestBox()));
+        SetPixelShader(CompileShader(ps_6_6, PS_Box()));
+    }
+
+    pass Shadow_FarForestBox
+    {
+        SetVertexShader(CompileShader(vs_6_6, VS_FarForestShadowBox()));
+        SetPixelShader(CompileShader(ps_6_6, PS_ShadowBox()));
+        SetRenderState(RasterBias=false)
     }
 }

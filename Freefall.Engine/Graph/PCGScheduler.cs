@@ -316,6 +316,8 @@ namespace Freefall.PCG
                 // A component that has not run yet depends on nothing; it runs when it is asked to
                 if (other == source || other.IsDestroyed || !other.HasOutput || !other.ReadsScene) continue;
                 if (PCGComponent.CompareOrder(source, other) >= 0) continue;
+                // A component of the second stage reads the first stage only (PCGComponent.Sees)
+                if (other.ReadStage == 1 && source.ReadStage != 0) continue;
 
                 if (bounded && other.TryGetRegion(out var otherMin, out var otherMax)
                     && (otherMax.X < min.X || otherMin.X > max.X || otherMax.Y < min.Y || otherMin.Y > max.Y))

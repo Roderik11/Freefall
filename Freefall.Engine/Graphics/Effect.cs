@@ -20,10 +20,19 @@ namespace Freefall.Graphics
         public ShaderRenderState? RenderState { get; private set; }
         public bool IsMeshShaderPass => MeshShader != null;
 
+        /// <summary>
+        /// A shadow pass takes the rasterizer's depth bias (constant and by slope). False (SetRenderState(RasterBias=false)):
+        /// none, for a pass whose pixel shader writes its own depth with its own bias and promises it no nearer than
+        /// the triangle's (SV_DepthGreaterEqual): the early depth test goes by the triangle's depth, and a bias by
+        /// slope on a side seen edge-on would set that tens of metres past the surface.
+        /// </summary>
+        public bool RasterBias { get; private set; } = true;
+
         public EffectPass(string name, EffectPassDescription desc, string source)
         {
             Name = name;
             RasterizerStateName = desc.RasterizerState;
+            RasterBias = desc.RasterBias ?? true;
 
             // Build per-pass render state override if any fields were specified
             if (desc.RenderTargetCount.HasValue || desc.DepthTest.HasValue || desc.DepthWrite.HasValue || desc.DepthFunc != null

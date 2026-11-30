@@ -1,6 +1,7 @@
 // The far forest's cull (Graphics/FarForest.cs), as the grass's spawn picks its plants each frame: by cell first, then
 // the trees of the cells left. One far forest holds every owner's trees, so this runs once per view for all of them.
-//   CSResetCamera      a thread per kind: its camera draw command with no instances yet; thread 0: no cells yet
+//   CSResetCamera      a thread per kind: its camera draw command with no instances yet (at FarKind.Command: the
+//                      commands stand run after run, FarForest.Sync); thread 0: no cells yet
 //   CSCullCells        a thread per cell: on the far side of its nearest hand-over (FarCell.Profile, one share for the
 //                      whole cell), its box in view and not behind last frame's depth (Hi-Z, as grass_compute.hlsl
 //                      IsCellOccluded): onto the cell list, which is the indirect dispatch of CSCullTrees (a group per cell)
@@ -9,11 +10,12 @@
 //                      instance count is the list's length
 //   CSResetShadow      as CSResetCamera, for the shadow commands and the shadow cell list
 //   CSCullShadowCells  a thread per cell that casts (the far side past half way, common.fx FarTierCasts): the cascades
-//                      its box touches as a mask, onto the shadow cell list
+//                      its box touches and can darken something the camera sees through (ShadesReceivers) as a
+//                      mask, onto the shadow cell list
 //   CSCullShadowTrees  a group per listed cell: for a tree past half way through its own kind's band, an entry
-//                      (far_forest.hlsli) for every cascade of the mask the tree touches; past the first cascade only
-//                      trees covering ShadowMinCasterTexels texels (as InstanceBatch's shadow culling,
-//                      CoversShadowTexels). The camera's thinning applies.
+//                      (far_forest.hlsli) for every cascade of the mask the tree touches and shades a receiver in;
+//                      past the first cascade only trees covering ShadowMinCasterTexels texels (as InstanceBatch's
+//                      shadow culling, CoversShadowTexels). The camera's thinning applies.
 //   CSClampShadow      a thread per kind: a list that ran over its room draws only what it holds
 // A draw command is far_forest.hlsli's FAR_COMMAND_UINTS (an indexed draw of the kind's part); a dispatch is 3 uints.
 
@@ -47,6 +49,8 @@ cbuffer PushConstants : register(b3)
     float MinPixels;            // a tree's radius on screen below this is not drawn
     float ThinPixels;           // a crown narrower on screen than this is thinned (far_forest.hlsli); 0 = never
     float MaxGrow;              // how far a kept tree may grow
+    uint ReceiversUAVIdx;       // RWStructuredBuffer<uint>: the sun's receiver tiles (shadow_receivers.hlsli,
+                                // DirectionalLight.CurrentShadowReceiversUav); 0 = no test. The cascades' kernels only
 };
 
 // The view's (a compute shader's constant buffer is one per frame: anything that differs per dispatch is a push constant)
@@ -67,6 +71,7 @@ cbuffer FarForestView : register(b4)
 };
 
 #include "far_forest.hlsli"
+#include "shadow_receivers.hlsli"
 
 // As common.fx CascadeData (240 bytes)
 struct CascadeData
@@ -142,9 +147,10 @@ bool Occluded(float3 centre, float radius)
     return clipCenter.w - radius > farthest;
 }
 
-void WriteCommand(RWByteAddressBuffer args, uint kind, FarKind k, uint baseOffset)
+void WriteCommand(RWByteAddressBuffer args, FarKind k, uint baseOffset)
 {
-    uint at = kind * FAR_COMMAND_UINTS * 4u;
+    if (k.Command == FAR_NO_COMMAND) return;    // a slot no kind has
+    uint at = k.Command * FAR_COMMAND_UINTS * 4u;
     args.Store(at + 0u, k.MeshPartId);
     args.Store(at + 4u, baseOffset);
     args.Store(at + 8u, k.IndexAddressLo);
@@ -202,7 +208,7 @@ void CSResetCamera(uint3 id : SV_DispatchThreadID)
     StructuredBuffer<FarKind> kinds = ResourceDescriptorHeap[KindsIdx];
     RWByteAddressBuffer args = ResourceDescriptorHeap[ArgsUAVIdx];
     FarKind k = kinds[id.x];
-    WriteCommand(args, id.x, k, k.VisibleBase);
+    WriteCommand(args, k, k.VisibleBase);
 }
 
 [numthreads(64, 1, 1)]
@@ -278,7 +284,7 @@ void CSCullTrees(uint3 group : SV_GroupID, uint gi : SV_GroupIndex)
         if (radius * PixelsPerMetre / distance < MinPixels) continue;
 
         uint slot;
-        args.InterlockedAdd(kind * FAR_COMMAND_UINTS * 4u + FAR_COMMAND_INSTANCES, 1u, slot);
+        args.InterlockedAdd(k.Command * FAR_COMMAND_UINTS * 4u + FAR_COMMAND_INSTANCES, 1u, slot);
         visible[k.VisibleBase + slot] = index | (bits << 24);
     }
 }
@@ -300,7 +306,7 @@ void CSResetShadow(uint3 id : SV_DispatchThreadID)
     StructuredBuffer<FarKind> kinds = ResourceDescriptorHeap[KindsIdx];
     RWByteAddressBuffer args = ResourceDescriptorHeap[ShadowArgsUAVIdx];
     FarKind k = kinds[id.x];
-    WriteCommand(args, id.x, k, k.ShadowBase);
+    WriteCommand(args, k, k.ShadowBase);
 }
 
 // A sphere against a cascade's square (orthographic: its reach in clip units is the same everywhere)
@@ -310,6 +316,38 @@ bool InCascade(row_major float4x4 vp, float3 centre, float radius, out float rea
     reachX = radius * length(float3(vp._11, vp._21, vp._31));
     float reachY = radius * length(float3(vp._12, vp._22, vp._32));
     return abs(clip.x) <= 1.0 + reachX && abs(clip.y) <= 1.0 + reachY;
+}
+
+// Whether a caster can darken anything the camera sees through a cascade (EngineSettings.ShadowReceiverCulling, the
+// receiver mask of shadow_receivers.hlsli, read as cull_instances.hlsl ShadesReceivers reads it): under its footprint,
+// widened by the shadow filter's reach, some receiver lies farther from the sun than its nearest point. A cascade's
+// square bounds a sphere round its slice of the view, several times what the camera sees through it: with the Dwarf
+// massif all round the camera (TestWorld, 2026-11-30) most of the rock drawn into the cascades stood beside or
+// behind the view and shaded nothing in it.
+bool ShadesReceivers(row_major float4x4 vp, uint cascade, float3 centre, float radius)
+{
+    if (ReceiversUAVIdx == 0u || cascade >= RECEIVER_MAX_CASCADES) return true;
+    RWStructuredBuffer<uint> receivers = ResourceDescriptorHeap[ReceiversUAVIdx];
+    if (receivers[RECEIVER_MODE] != RECEIVER_MODE_CULL) return true;
+    float marginUV = asfloat(receivers[RECEIVER_MARGIN]);
+
+    float4 clip = mul(float4(centre, 1.0), vp);    // orthographic: w = 1
+    float casterNear = clip.z - radius * length(float3(vp._13, vp._23, vp._33));
+    float2 uv = clip.xy * float2(0.5, -0.5) + 0.5;
+    float radiusUV = 0.5 * radius * length(float3(vp._11, vp._21, vp._31)) + marginUV;
+    float2 lo = saturate(uv - radiusUV) * RECEIVER_TILES;
+    float2 hi = saturate(uv + radiusUV) * RECEIVER_TILES;
+
+    // The pyramid level whose cells are at least as wide as the footprint: it touches at most 2 x 2 of them
+    float extent = max(hi.x - lo.x, hi.y - lo.y);
+    uint level = min((uint)ceil(log2(max(extent, 1.0))), RECEIVER_LEVELS - 1u);
+    uint size = RECEIVER_TILES >> level;
+    uint2 a = min((uint2)lo >> level, size - 1u);
+    uint2 b = min((uint2)hi >> level, size - 1u);
+    uint base = ReceiverLevelBase(cascade, level);
+    uint deepest = max(max(receivers[base + a.y * size + a.x], receivers[base + a.y * size + b.x]),
+                       max(receivers[base + b.y * size + a.x], receivers[base + b.y * size + b.x]));
+    return deepest != 0u && casterNear <= asfloat(deepest);
 }
 
 [numthreads(64, 1, 1)]
@@ -329,7 +367,7 @@ void CSCullShadowCells(uint3 id : SV_DispatchThreadID)
     for (uint s = 0; s < CascadeCount; s++)
     {
         float reach;
-        if (InCascade(cascades[s].VP, centre, radius, reach))
+        if (InCascade(cascades[s].VP, centre, radius, reach) && ShadesReceivers(cascades[s].VP, s, centre, radius))
             mask |= 1u << s;
     }
     if (mask == 0u) return;
@@ -397,8 +435,9 @@ void CSCullShadowTrees(uint3 group : SV_GroupID, uint gi : SV_GroupIndex)
             float reach;
             if (!InCascade(cascades[s].VP, centre, radius, reach)) continue;
             if (s > 0u && 2.0 * reach < MinCasterClip) continue;   // a texel or two: screen-space shadows carry it
+            if (!ShadesReceivers(cascades[s].VP, s, centre, radius)) continue;   // nothing the camera sees lies in its shadow
             uint slot;
-            args.InterlockedAdd(kind * FAR_COMMAND_UINTS * 4u + FAR_COMMAND_INSTANCES, 1u, slot);
+            args.InterlockedAdd(k.Command * FAR_COMMAND_UINTS * 4u + FAR_COMMAND_INSTANCES, 1u, slot);
             if (slot < k.ShadowCapacity)
                 entries[k.ShadowBase + slot] = (s << 29) | growBits | index;
         }
@@ -411,6 +450,8 @@ void CSClampShadow(uint3 id : SV_DispatchThreadID)
     if (id.x >= KindCount) return;
     StructuredBuffer<FarKind> kinds = ResourceDescriptorHeap[KindsIdx];
     RWByteAddressBuffer args = ResourceDescriptorHeap[ShadowArgsUAVIdx];
-    uint at = id.x * FAR_COMMAND_UINTS * 4u + FAR_COMMAND_INSTANCES;
-    args.Store(at, min(args.Load(at), kinds[id.x].ShadowCapacity));
+    FarKind k = kinds[id.x];
+    if (k.Command == FAR_NO_COMMAND) return;
+    uint at = k.Command * FAR_COMMAND_UINTS * 4u + FAR_COMMAND_INSTANCES;
+    args.Store(at, min(args.Load(at), k.ShadowCapacity));
 }
