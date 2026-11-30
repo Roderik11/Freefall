@@ -160,6 +160,9 @@ namespace Freefall.Graphics
             _cs.SetParam("TileUV", new Vector2((float)TileSize / _width, (float)TileSize / _height));
             // Blowing snow: a haze of it near the ground over lying snow in a wind (volumetric_fog_cs.hlsl)
             _cs.SetParam("SnowDrift", Weather.SnowDrift);
+            // Dust: streaming over the ground and billowing over it where the wind lifts a dusty land (Weather.DustLift)
+            _cs.SetParam("DustLift", Weather.DustLift);
+            _cs.SetParam("DustColor", Weather.DustColor);
 
             uint gx = (uint)(_gridW + 7) / 8, gy = (uint)(_gridH + 7) / 8;
 

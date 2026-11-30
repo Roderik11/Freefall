@@ -155,7 +155,8 @@ namespace Freefall.Graphics
             float ozone = Math.Clamp(heightKm < 25f ? heightKm / 15f - 2f / 3f : -heightKm / 15f + 8f / 3f, 0f, 1f);
             float fogKm = s.FogDensity * 1000f;
             return RayleighEarth * s.RayleighScale * MathF.Exp(-heightKm / RayleighHeightKm)
-                 + new Vector3(((MieScatteringEarth + MieAbsorptionEarth) * s.MieScale + Weather.HazeKm) * MathF.Exp(-heightKm / MieHeightKm))
+                 + new Vector3(((MieScatteringEarth + MieAbsorptionEarth) * s.MieScale + Weather.HazeKm + Weather.DustHazeKm)
+                               * MathF.Exp(-heightKm / MieHeightKm))
                  + new Vector3(fogKm * MathF.Exp(-heightKm / MathF.Max(s.FogHeight * 0.001f, 0.001f)))
                  + OzoneEarth * s.OzoneScale * ozone;
         }
@@ -391,15 +392,17 @@ namespace Freefall.Graphics
             var s = Settings;
             uint airWithout = AirWithout(s, _cpuSunTransmittance[slot]);
             float fogKm = s.FogDensity * 1000f;
-            // The aerosols, and the haze of the rain and snow falling at the camera (Weather.HazeKm: scattering, white)
+            // The aerosols, the haze of the rain and snow falling at the camera (Weather.HazeKm: scattering, white) and the
+            // dust storm (Weather.DustHazeKm: it scatters its colour, Weather.DustColor, and takes the rest)
             float mieScattering = MieScatteringEarth * s.MieScale + Weather.HazeKm;
+            float dustKm = Weather.DustHazeKm;
             _frame = new GpuParams
             {
                 RayleighScattering = RayleighEarth * s.RayleighScale,
                 BottomRadius = BottomRadiusKm,
-                MieScattering = new Vector3(mieScattering),
+                MieScattering = new Vector3(mieScattering) + Weather.DustColor * dustKm,
                 TopRadius = TopRadiusKm,
-                MieExtinction = new Vector3(mieScattering + MieAbsorptionEarth * s.MieScale),
+                MieExtinction = new Vector3(mieScattering + MieAbsorptionEarth * s.MieScale + dustKm),
                 MieG = Math.Clamp(s.MieAnisotropy, -0.95f, 0.95f),
                 OzoneAbsorption = OzoneEarth * s.OzoneScale,
                 RayleighExpScale = -1f / RayleighHeightKm,

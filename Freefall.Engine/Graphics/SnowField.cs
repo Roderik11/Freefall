@@ -36,6 +36,17 @@ namespace Freefall.Graphics
         /// <summary>The flakes fall at speeds between these (m/s): aggregates of dendrites, faster for rimed ones.</summary>
         public const float SpeedMin = 0.6f, SpeedMax = 1.5f;
 
+        /// <summary>
+        /// Where no snow falls the field flies the dust the wind lifts (<see cref="Weather.DustLift"/>): grit settling at
+        /// these speeds (m/s; carried by the whole wind, so a storm drives it level), thinning by e every
+        /// <see cref="DustScale"/> metres over the surface under it, tan specks of <see cref="Weather.DustColor"/>
+        /// (snow_field.fx). Snow and dust never fly together: lying snow and anything falling hold the dust.
+        /// </summary>
+        public const float DustSpeedMin = 0.15f, DustSpeedMax = 0.5f, DustScale = 2.5f;
+
+        /// <summary>The field flies dust this frame rather than snow.</summary>
+        public static bool Dust => Weather.Snow <= 0.002f;
+
         private const int MaxCascades = 4;
         private const int FrameCount = 3;
         private const int FlakeStride = 32;     // snow_field.hlsli SnowFlake
@@ -58,12 +69,13 @@ namespace Freefall.Graphics
         private static int _preparedTick = -1;
         private static bool _prepared;
         private static bool _ready;
+        private static bool _drawDust;          // what this view's list holds (Compute), for the draw
 
         /// <summary>The field makes the snow (else the emitter and the far layers do).</summary>
         public static bool Enabled => Engine.Settings.SnowField;
 
-        /// <summary>It snows at the camera, and the field draws it.</summary>
-        public static bool Active => Enabled && Weather.Snow > 0.002f && !Underwater.CameraUnder;
+        /// <summary>It snows at the camera, or the wind lifts dust there, and the field draws it.</summary>
+        public static bool Active => Enabled && (Weather.Snow > 0.002f || Weather.DustLift > 0.01f) && !Underwater.CameraUnder;
 
         /// <summary>Once a tick, before the views enqueue: the clock and the wind's carry move on. False = nothing to draw.</summary>
         internal static bool PrepareFrame()
@@ -146,6 +158,8 @@ namespace Freefall.Graphics
             var shelter = SkyCapture.Shelter;
             var terrain = Atmosphere.TerrainCover;
             var frame = _frames[Engine.FrameIndex % FrameCount]!;
+            bool dust = Dust;
+            _drawDust = dust;
             *frame.WritePtr<RainField.Frame>() = new RainField.Frame
             {
                 ShelterVP = shelter.VP,
@@ -164,10 +178,12 @@ namespace Freefall.Graphics
                 DropsPerCascade = (uint)_flakesPerCascade,
                 Drift = new Vector2((float)_driftX, (float)_driftZ),
                 Loop = (float)(_clock / RainField.LoopSeconds),
-                Share = Math.Clamp(Weather.Snow, 0f, 1f),
+                Share = Math.Clamp(dust ? Weather.DustLift : Weather.Snow, 0f, 1f),
                 Wind = new Vector2(_wind.X, _wind.Z),
-                SpeedMin = SpeedMin,
-                SpeedMax = SpeedMax,
+                SpeedMin = dust ? DustSpeedMin : SpeedMin,
+                SpeedMax = dust ? DustSpeedMax : SpeedMax,
+                Kind = dust ? 1u : 0u,
+                DustScale = DustScale,
                 Eye = eye,
                 DeltaTime = Time.Delta,
                 StreakRadius = 0.3f,
@@ -242,6 +258,12 @@ namespace Freefall.Graphics
             _material.Apply(cmd, device);
             _material.SetPass(RenderPass.Transparent);
             cmd.SetGraphicsRoot32BitConstant(0, _flakes!.SrvIndex, 0);        // FlakesIdx
+            // Dust: the specks' colour (DWORDs 1-3) and the kind (4)
+            var colour = Weather.DustColor;
+            cmd.SetGraphicsRoot32BitConstant(0, BitConverter.SingleToUInt32Bits(colour.X), 1);
+            cmd.SetGraphicsRoot32BitConstant(0, BitConverter.SingleToUInt32Bits(colour.Y), 2);
+            cmd.SetGraphicsRoot32BitConstant(0, BitConverter.SingleToUInt32Bits(colour.Z), 3);
+            cmd.SetGraphicsRoot32BitConstant(0, _drawDust ? 1u : 0u, 4);
             cmd.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
             cmd.ExecuteIndirect(device.DrawInstancedSignature, 1, _args!.Native, 0, null, 0);
         }

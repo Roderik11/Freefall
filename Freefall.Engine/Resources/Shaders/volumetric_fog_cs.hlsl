@@ -52,6 +52,8 @@ cbuffer Params : register(b4)
     float ExposureRatio;                        // this frame's exposure / last frame's: the history is pre-exposed
     float2 TileUV;                              // a froxel's width and height as a share of the screen
     float SnowDrift;                            // Weather.SnowDrift: blowing snow, a haze of it near the ground, 0..1
+    float DustLift;                             // Weather.DustLift: dust the wind lifts off the land here, 0..1
+    float3 DustColor;                           // Weather.DustColor: the share of the light the dust scatters
     float _fogPad;
 };
 
@@ -80,6 +82,18 @@ cbuffer Params : register(b4)
 // an even layer thinning upward) made denser and thinner in banks, as the blown snow's haze has its gusts. Only in this
 // volume: its density times a factor whose mean is 1, fading to 1 before the volume hands over to the aerial perspective,
 // so the air past it (even, as the aerial perspective has it) goes on from the same mean
+// Dust lifted by the wind (Params.DustLift, CSFogScatter): sand streaming over the ground, most in its lowest metre, and
+// the dust it throws up billowing a few tens of metres, both riding the air by WindOffset at half its speed as the blown
+// snow's haze does (lattices repeating every 100 m). In the aerosols' share of the medium, coloured as the storm's whole
+// air is (Weather.DustHazeKm, already in the medium): DustColor of it scattered with the aerosols' phase, the rest taken
+#define DUST_GROUND_PER_KM 250.0    // the streaming sand's extinction at the ground at full lift, per km ...
+#define DUST_GROUND_SCALE 0.6       // m: thinning by e every this far up
+#define DUST_AIR_PER_KM 30.0        // the billows' at the ground in a full storm (× DustLift², as the storm's air) ...
+#define DUST_AIR_SCALE 12.0         // m: thinning by e every this far up ...
+#define DUST_TOP 60.0               // ... and gone this far up
+#define DUST_SHARE 0.5
+#define DUST_PERIOD 100.0           // m: 200 (Wind.OffsetPeriod) × DUST_SHARE
+
 // Scrolled by WindOffset as the blown snow's gusts are (DRIFT_HAZE_SHARE), over lattices that repeat in x and z every
 // 200 m × their share: the big banks at half the air's speed, the small at three quarters, so they pass through each
 // other and change shape instead of sliding by whole
@@ -554,6 +568,28 @@ void CSFogScatter(uint3 id : SV_DispatchThreadID, uint groupIndex : SV_GroupInde
             smoke.Scattering += sigma;
             smoke.G = (smoke.G * before + DRIFT_HAZE_G * sigma) / max(smoke.Scattering, 1e-6);
             medium.scattering += sigma;
+            medium.extinction += sigma;
+        }
+    }
+
+    // Dust (Weather.DustLift): sand streaming over the ground in gusts, and the dust thrown up billowing over it, the
+    // billows rising and churning on WindPhase (DUST_*)
+    if (DustLift > 0.0 && terrain.Pages != 0)
+    {
+        float above = worldPos.y - TerrainHeightAt(terrain, AtmosphereLinearClamp, worldPos.xz);
+        if (above > -0.5 && above < DUST_TOP)
+        {
+            float2 q = (worldPos.xz - WindOffset * DUST_SHARE) / DUST_PERIOD;
+            float streaks = 0.6 * PeriodicNoise(q * 10.0, 10.0)
+                          + 0.4 * PeriodicNoise(q * 33.0 + float2(5.1 + WindPhase * 0.13, WindPhase * 0.09), 33.0);
+            float billows = 0.65 * FogBankNoise(float3(q.x * 5.0, worldPos.y / 8.0 - WindPhase * 0.02, q.y * 5.0), 5.0)
+                          + 0.35 * FogBankNoise(float3(q.x * 16.0, worldPos.y / 3.0 - WindPhase * 0.05 + 7.7, q.y * 16.0), 16.0);
+            float ground = saturate((above + 0.5) * 4.0);
+            float sigma = DustLift * DUST_GROUND_PER_KM * exp(-max(above, 0.0) / DUST_GROUND_SCALE) * smoothstep(0.25, 0.75, streaks)
+                        + DustLift * DustLift * DUST_AIR_PER_KM * exp(-max(above, 0.0) / DUST_AIR_SCALE) * 2.0 * smoothstep(0.2, 0.8, billows);
+            sigma *= ground;
+            medium.scatteringMie += sigma * DustColor;
+            medium.scattering += sigma * DustColor;
             medium.extinction += sigma;
         }
     }

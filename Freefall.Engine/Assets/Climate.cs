@@ -1,5 +1,6 @@
 using System;
 using System.Numerics;
+using Vortice.Mathematics;
 using Category = System.ComponentModel.CategoryAttribute;
 using Description = System.ComponentModel.DescriptionAttribute;
 
@@ -128,6 +129,17 @@ namespace Freefall.Assets
                      "to several times this, stronger as a front passes and in a deep low, by day than by night")]
         [ValueRange(0f, 20f)]
         public float Windiness = 4.5f;
+
+        [Description("How readily the wind lifts the ground into dust, 0..1: 0 a land held by grass, trees or damp soil, " +
+                     "0.3 dry steppe or a bare plain, 1 sand and loose desert. It rises as the wind near the ground passes " +
+                     "8 m/s and blows a severe storm by 22 (Weather.DustLift), on dry ground only: rain, wet ground and " +
+                     "snow hold it. How often that is follows from Windiness: at 4.5 a storm about 3 % of the time")]
+        [ValueRange(0f, 1f)]
+        public float Dust = 0f;
+
+        [Description("The dust's colour: the share of the light it scatters, per channel; the rest it takes, so a thick " +
+                     "storm darkens and turns the light its colour")]
+        public Color3 DustColor = new(0.92f, 0.84f, 0.72f);
 
         [Category("Sea")]
         [Description("Game hours a wind takes to raise its sea (most of the way: a time constant)")]

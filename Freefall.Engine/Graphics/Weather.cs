@@ -187,6 +187,36 @@ namespace Freefall.Graphics
 
         private const float RainHazeKm = 3f, SnowHazeKm = 10f, HailHazeKm = 1f;
 
+        /// <summary>The wind near the ground (m/s) at which it starts to lift dust off a dusty land, and at which it blows a
+        /// full storm (sand starts to move at ~8 m/s; a severe sandstorm is a gale). From 6 to 18 the Arid Climate's own
+        /// wind (6 m/s then) kept the badlands in a sandstorm 18 % of a game year ("we cant leave the biome like this all
+        /// the time", user); with these and its wind at 4.5, 3 %, sand moving 14 % (weather.md §6d).</summary>
+        public const float DustFrom = 8f, DustFull = 22f;
+
+        /// <summary>
+        /// Dust: how much the wind lifts off the land under the camera, 0..1: the land's dust (Climate.Dust by the climates'
+        /// shares there, <see cref="ClimateMap.DustAt"/>) × the wind near the ground (<see cref="Wind.Local"/>, gusts and
+        /// all) from <see cref="DustFrom"/> to <see cref="DustFull"/> m/s, smoothly, on dry ground: wet ground, lying snow
+        /// and anything falling hold it. The fog volume draws it streaming over the ground and billowing up to a few tens
+        /// of metres (volumetric_fog_cs.hlsl); its storm in the whole air is <see cref="DustHazeKm"/>.
+        /// </summary>
+        public static float DustLift { get; private set; }
+
+        /// <summary>The dust's colour at the camera (Climate.DustColor: the share of the light it scatters, per channel).</summary>
+        public static Vector3 DustColor { get; private set; } = new(0.92f, 0.84f, 0.72f);
+
+        /// <summary>
+        /// The dust storm in the whole air: extinction per km at the ground, which Atmosphere adds to the aerosols as
+        /// <see cref="HazeKm"/> is, but scattering only <see cref="DustColor"/> of it: the sky, the sun and the distance
+        /// darken and turn ochre. <see cref="DustLift"/> eased over <see cref="DustEaseSeconds"/> (a storm comes up and
+        /// dies down; the gusts are the near dust's) and squared, so a fresh wind leaves the air clear and a storm thick:
+        /// 15 /km at full, ~260 m of visibility. In 0.02 steps, as HazeKm.
+        /// </summary>
+        public static float DustHazeKm { get; private set; }
+
+        private const float DustStormKm = 15f, DustEaseSeconds = 20f;
+        private static float _dustAir;
+
         /// <summary>
         /// What the near rain and snow emitters make of a heavy fall (rate 1): drops per m³ (EmitRate over the emitter's
         /// box area × its fall speed) and the fall speed (m/s, gravity over drag). EnvironmentController sets them from its
@@ -475,6 +505,20 @@ namespace Freefall.Graphics
                 var laid = new Vector2(current.X, current.Z);
                 SnowLaidAlong = laid.LengthSquared() > 1e-6f ? Vector2.Normalize(laid) : new Vector2(1f, 0f);
             }
+
+            // Dust: the land's, lifted by the wind near the ground where it is dry (nothing in the map's bake, which shows
+            // the land at rest). The colour in 1/64 steps, so crossing a land's edge remakes the atmosphere's tables a few
+            // times, not every frame
+            float land = ClimateMap.DustAt(groundPlace, out var dustColour);
+            DustColor = new Vector3(MathF.Round(dustColour.X * 64f), MathF.Round(dustColour.Y * 64f),
+                                    MathF.Round(dustColour.Z * 64f)) / 64f;
+            var nearGround = Wind.Local;
+            float lift = SmoothStep(DustFrom, DustFull, MathF.Sqrt(nearGround.X * nearGround.X + nearGround.Z * nearGround.Z));
+            float dry = (1f - SurfaceWetness) * (1f - Math.Clamp(SnowCover, 0f, 1f)) * (1f - MathF.Min(Precipitation * 4f, 1f));
+            DustLift = standingOnly ? 0f : land * lift * dry;
+            _dustAir += (DustLift - _dustAir) * (1f - MathF.Exp(-dt / DustEaseSeconds));
+            if (_dustAir < 1e-4f) _dustAir = 0f;
+            DustHazeKm = MathF.Round(DustStormKm * _dustAir * _dustAir * 50f) / 50f;
 
             // The wind: a storm's outflow, and gusts on the steady wind that grow with the rain (gust factor ~1.2 in fair
             // weather, ~1.6 in a downpour); a little sideways too, so a gust does not only push along one line

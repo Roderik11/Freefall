@@ -55,6 +55,8 @@ namespace Freefall.Graphics
             public float[] Winter = [], Summer = [], Spells = [];   // the shares' blend of the climates' numbers
             public float[] Standing = [];               // ... and of how much snow stands (Climate.StandingSnow)
             public float[] Ice = [];                    // ... and of how frozen the waters stand (Climate.StandingIce)
+            public float[] Dust = [];                   // ... and of how readily the wind lifts dust (Climate.Dust)
+            public Vector3[] DustColor = [];            // the dust's colour, its lands' by their share of the dust
             public float MinWinter, MinSummer, MaxSpells;
         }
 
@@ -146,6 +148,24 @@ namespace Freefall.Graphics
             if (f == null) return _world != null ? _world.StandingIce : 1f;
             Texel(f, place, out int i00, out int i10, out int i01, out int i11, out float fx, out float fz);
             return Bilinear(f.Ice[i00], f.Ice[i10], f.Ice[i01], f.Ice[i11], fx, fz);
+        }
+
+        /// <summary>
+        /// How readily the wind lifts the ground into dust at a place (0..1: Climate.Dust by the climates' shares) and the
+        /// dust's colour there; without a map the world's climate's, and none when nothing drives the sky. Any thread.
+        /// </summary>
+        public static float DustAt(Vector3 place, out Vector3 colour)
+        {
+            var f = _field;
+            if (f == null)
+            {
+                colour = _world != null ? _world.DustColor.ToVector3() : new Vector3(0.92f, 0.84f, 0.72f);
+                return _world != null ? _world.Dust : 0f;
+            }
+            Texel(f, place, out int i00, out int i10, out int i01, out int i11, out float fx, out float fz);
+            colour = Vector3.Lerp(Vector3.Lerp(f.DustColor[i00], f.DustColor[i10], fx),
+                                  Vector3.Lerp(f.DustColor[i01], f.DustColor[i11], fx), fz);
+            return Bilinear(f.Dust[i00], f.Dust[i10], f.Dust[i01], f.Dust[i11], fx, fz);
         }
 
         /// <summary>
@@ -469,12 +489,13 @@ namespace Freefall.Graphics
             {
                 Origin = origin, Size = size, Climates = climates, Shares = shares,
                 Winter = new float[count], Summer = new float[count], Spells = new float[count], Standing = new float[count],
-                Ice = new float[count],
+                Ice = new float[count], Dust = new float[count], DustColor = new Vector3[count],
                 MinWinter = float.MaxValue, MinSummer = float.MaxValue,
             };
             for (int i = 0; i < count; i++)
             {
-                float winter = 0f, summer = 0f, spells = 0f, standing = 0f, ice = 0f;
+                float winter = 0f, summer = 0f, spells = 0f, standing = 0f, ice = 0f, dust = 0f;
+                var dustColour = Vector3.Zero;
                 for (int k = 0; k < climates.Length; k++)
                 {
                     float share = shares[k][i];
@@ -484,9 +505,14 @@ namespace Freefall.Graphics
                     spells += share * climates[k].Spells;
                     standing += share * climates[k].StandingSnow;
                     ice += share * climates[k].StandingIce;
+                    dust += share * climates[k].Dust;
+                    dustColour += share * climates[k].Dust * climates[k].DustColor.ToVector3();
                 }
                 field.Standing[i] = standing;
                 field.Ice[i] = ice;
+                field.Dust[i] = dust;
+                // The colour of the dust that is there: a land that lifts none does not grey its neighbour's
+                field.DustColor[i] = dust > 1e-4f ? dustColour / dust : new Vector3(0.92f, 0.84f, 0.72f);
                 field.Winter[i] = winter;
                 field.Summer[i] = summer;
                 field.Spells[i] = spells;
@@ -629,6 +655,7 @@ namespace Freefall.Graphics
                 freezingLevel = FreezingLevelAt(place),
                 standingSnow = StandingAt(place),   // the cover the snow stands at there, where it is cold enough
                 standingIce = StandingIceAt(place), // and how frozen a water stands there
+                dust = DustAt(place, out _),        // and how readily the wind lifts dust there
                 coolest = CoolestNow,           // the lowest freezing level anywhere now (a bound)
                 season = _season, spell = _spell, shift = _shift,
                 bakeMs = _bakeMs, bakes = _bakes,
