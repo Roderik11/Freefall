@@ -188,7 +188,7 @@ namespace Freefall.Components
         // No step of the ice taken yet: the first finds it as the cold has left it (Weather.StepIce), once the sky's driver
         // has given this scene's climate its time (ClimateMap.Settled), or after a few weather updates without one
         private bool _iceFresh = true, _icePlaced;
-        private int _iceWaits;
+        private int _iceWaits, _iceMap = -1;
 
         // How far each place of the water lies from its shore, for where the ice forms first (Weather.IceThickness): a
         // grid over the surface's bounds in world xz (ShoreCellsMax cells a side at most, none finer than a metre), each
@@ -366,7 +366,11 @@ namespace Freefall.Components
                 }
                 else
                 {
-                    _ice = Weather.StepIce(_ice, _icePlace, _iceFresh);
+                    // In the editor the ice is taken anew when the climate map was made again (a climate's numbers, a
+                    // biome's outline): what is turned shows at once, not after the minutes ice takes to grow or go
+                    bool anew = _iceFresh || (Engine.IsEditor && _iceMap != ClimateMap.Generation);
+                    _iceMap = ClimateMap.Generation;
+                    _ice = Weather.StepIce(_ice, _icePlace, anew);
                     _iceFresh = false;
                 }
             }

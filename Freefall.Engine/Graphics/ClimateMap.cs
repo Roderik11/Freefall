@@ -54,6 +54,7 @@ namespace Freefall.Graphics
             public float[][] Shares = [];               // per climate, Texels² (they sum to 1 in every texel)
             public float[] Winter = [], Summer = [], Spells = [];   // the shares' blend of the climates' numbers
             public float[] Standing = [];               // ... and of how much snow stands (Climate.StandingSnow)
+            public float[] Ice = [];                    // ... and of how frozen the waters stand (Climate.StandingIce)
             public float MinWinter, MinSummer, MaxSpells;
         }
 
@@ -134,6 +135,24 @@ namespace Freefall.Graphics
             Texel(f, place, out int i00, out int i10, out int i01, out int i11, out float fx, out float fz);
             return Bilinear(f.Standing[i00], f.Standing[i10], f.Standing[i01], f.Standing[i11], fx, fz);
         }
+
+        /// <summary>
+        /// How frozen a water stands at a place where it freezes (0..1): its climates' StandingIce by their shares; without
+        /// a map the world's climate's, and 1 when nothing drives the sky. Any thread.
+        /// </summary>
+        public static float StandingIceAt(Vector3 place)
+        {
+            var f = _field;
+            if (f == null) return _world != null ? _world.StandingIce : 1f;
+            Texel(f, place, out int i00, out int i10, out int i01, out int i11, out float fx, out float fz);
+            return Bilinear(f.Ice[i00], f.Ice[i10], f.Ice[i01], f.Ice[i11], fx, fz);
+        }
+
+        /// <summary>
+        /// Counts the times the map was made (or found not needed): what holds a state the map decides can tell that it
+        /// changed. In the editor a water takes its ice anew then, so a climate's numbers show as they are turned.
+        /// </summary>
+        public static int Generation => _bakes;
 
         /// <summary>
         /// With a map: the season as a share (0 the depth of winter … 1 the height of summer), the spell (−1 … +1) and
@@ -315,6 +334,7 @@ namespace Freefall.Graphics
                     Engine.Device?.DeferDispose(_texture);
                     _texture = null;
                 }
+                _bakes++;
                 return;
             }
             stamps.Sort(TerrainStamp.CompareBakeOrder);
@@ -449,11 +469,12 @@ namespace Freefall.Graphics
             {
                 Origin = origin, Size = size, Climates = climates, Shares = shares,
                 Winter = new float[count], Summer = new float[count], Spells = new float[count], Standing = new float[count],
+                Ice = new float[count],
                 MinWinter = float.MaxValue, MinSummer = float.MaxValue,
             };
             for (int i = 0; i < count; i++)
             {
-                float winter = 0f, summer = 0f, spells = 0f, standing = 0f;
+                float winter = 0f, summer = 0f, spells = 0f, standing = 0f, ice = 0f;
                 for (int k = 0; k < climates.Length; k++)
                 {
                     float share = shares[k][i];
@@ -462,8 +483,10 @@ namespace Freefall.Graphics
                     summer += share * climates[k].FreezingLevel.Y;
                     spells += share * climates[k].Spells;
                     standing += share * climates[k].StandingSnow;
+                    ice += share * climates[k].StandingIce;
                 }
                 field.Standing[i] = standing;
+                field.Ice[i] = ice;
                 field.Winter[i] = winter;
                 field.Summer[i] = summer;
                 field.Spells[i] = spells;
@@ -605,6 +628,7 @@ namespace Freefall.Graphics
                 here,
                 freezingLevel = FreezingLevelAt(place),
                 standingSnow = StandingAt(place),   // the cover the snow stands at there, where it is cold enough
+                standingIce = StandingIceAt(place), // and how frozen a water stands there
                 coolest = CoolestNow,           // the lowest freezing level anywhere now (a bound)
                 season = _season, spell = _spell, shift = _shift,
                 bakeMs = _bakeMs, bakes = _bakes,

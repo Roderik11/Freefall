@@ -92,6 +92,13 @@ namespace Freefall.Assets
         [ValueRange(0f, 1f)]
         public float StandingSnow = 0.7f;
 
+        [Description("How frozen lakes and rivers stand where it freezes, whatever fell lately, 0..1: 0.35 is a rim of " +
+                     "ice along the shores with open water in the middle and in a river's current, 0.75 a lake frozen " +
+                     "over, 1 everything shut. A snowfall freezes the rest and it opens again as the fresh snow " +
+                     "settles, so a value under 1 leaves the weather something to change")]
+        [ValueRange(0f, 1f)]
+        public float StandingIce = 1f;
+
         [Category("Sky")]
         [Description("The share of the time under a deck of cloud (the lows) rather than in fair weather (the highs)")]
         [ValueRange(0f, 1f)]

@@ -277,13 +277,25 @@ namespace Freefall.Graphics
         public static float StepIce(float ice, Vector3 place, bool first = false)
         {
             // By the climate of its own place (ClimateMap): a lake in a cold land freezes while the camera stands in a
-            // warm one. A water's first step finds it as the cold has left it: frozen where it freezes, since a land that
-            // is always cold did not start to freeze when the scene loaded
+            // warm one. Where it freezes the ice stands at its climate's StandingIce (1 by default: frozen over, as a
+            // winter always froze it), and what the weather has laid of fresh snow freezes the rest, as it lies on top
+            // of the standing snow (SnowLying). With every cold land's waters at 1 they were shut for good ("now all the
+            // lakes in dwarf biome are frozen by default", user, 2026-11-29): a climate with less keeps its lakes open
+            // in the middle and its rivers in their current until a snowfall, and they open again as that settles.
+            // A water's first step finds it as the cold has left it, since a land that is always cold did not start to
+            // freeze when the scene loaded
             float share = SnowShareAt(place.Y, FreezingLevelAt(place));
-            if (first) return share > 0.5f ? 1f : 0f;
-            float freezing = share > 0.5f ? 1f / FreezeSeconds : 0f;
-            float thawing = share < 0.5f ? (1f + 3f * Precipitation * (1f - share) + 2f * _sun) / ThawSeconds : 0f;
-            return Math.Clamp(ice + (freezing - thawing) * _dt, 0f, 1f);
+            float target = 0f;
+            if (share > 0.5f)
+            {
+                float standing = ClimateMap.StandingIceAt(place);
+                target = standing + (1f - standing) * _snow;
+            }
+            if (first) return target;
+            if (ice < target) return MathF.Min(ice + _dt / FreezeSeconds, target);
+            // Down: a thaw where it is warm, faster in sun and rain; where it freezes only back to what stands
+            float thawing = share < 0.5f ? (1f + 3f * Precipitation * (1f - share) + 2f * _sun) / ThawSeconds : 1f / ThawSeconds;
+            return MathF.Max(ice - thawing * _dt, target);
         }
 
         /// <summary>The ice a water shows: its own, or Settings › OverrideIce while OverrideWeatherSurfaces is on.</summary>
