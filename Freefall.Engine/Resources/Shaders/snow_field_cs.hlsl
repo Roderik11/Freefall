@@ -175,13 +175,6 @@ void CSField(uint3 id : SV_DispatchThreadID)
     // A sheet is drawn while any of it stands over the surface: its lower part ends on the ground or the water by depth
     if (known && f.position.y + halfLength <= height - SURFACE_BIAS)
         return;
-    // Dust (Kind 1) hugs the ground: thinning by e every DustScale metres over the surface under it
-    if (F.Kind == 1u)
-    {
-        f.fade *= known ? exp(-max(f.position.y - height, 0.0) / F.DustScale) : 0.0;
-        if (f.fade < 0.01)
-            return;
-    }
 
     SnowFlake flake;
     flake.Position = f.position;

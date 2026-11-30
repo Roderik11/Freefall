@@ -34,9 +34,9 @@ struct RainFrame
     float SplashSize;               // m: as high as a splash's jet throws its bead, on average
     float SplashShare;              // the share of those drops that do throw one up
     uint NowMs;                     // RainImpacts.NowMs: the clock the strikes are stamped on
-    uint Kind;                      // the snow field: what flies, 0 snow, 1 dust (SnowField); the rain's 0
+    uint Pad0;
     float StreakRadius;             // m: the sphere round a drop that holds its streak (culling)
-    float DustScale;                // the snow field's dust: m over the surface in which it thins by e
+    float Pad1;
     row_major float4x4 ViewProjection;  // world -> clip as the depth G-buffer was drawn: what the screen shows is a
                                         // surface for the rain too (rain_field_cs.hlsl ScreenContact)
 };

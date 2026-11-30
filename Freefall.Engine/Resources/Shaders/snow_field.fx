@@ -25,14 +25,7 @@
 cbuffer PushConstants : register(b3)
 {
     uint FlakesIdx;         // DWORD 0   StructuredBuffer<SnowFlake>: this view's flakes
-    float3 DustColor;       // DWORD 1-3 Weather.DustColor
-    uint Dust;              // DWORD 4   1: the field flies dust, not snow (SnowField.Dust)
 };
-
-// Dust (Dust = 1): grit, smaller than a flake, its colour the dust's, lit as a speck from every side only (the ground
-// under it is no white snow that lights it from below)
-#define DUST_SIZE 0.006         // m: a speck across, on average
-#define DUST_COVER 0.7          // how much of what is behind a speck it hides
 
 #define FLAKE_SIZE 0.014        // m: a flake across, on average (each 55-160 % of it)
 #define FLAKE_SHUTTER 0.009     // s the eye's shutter is open: a flake at 1.5 m/s draws 1.4 cm more (round), in a 20 m/s gale 18 cm
@@ -106,11 +99,10 @@ VSOutput DrawVS(uint vertexID, uint instanceID, bool lit)
         // above goes through, and the ground under falling snow is white, not the dark ground the sky probe's lower half
         // knows of. Lit as a speck from every side (the up and down average) the flakes were grey dashes against the
         // white haze of the storm, darker than the snow they fell on
-        float3 fromAbove = Dust != 0u ? 0.0 : (SkyAmbient(float3(0, 1, 0)) - SkyAmbient(float3(0, -1, 0))) * 0.5;
         light = (ParticleLight(SamplerLinearWrap, relPos, toEye, FLAKE_FORWARD, FLAKE_EVEN, ParticleBodyShadows(relPos, SnowShadowSampler))
-                 + fromAbove) * output.SkyVisible
+                 + (SkyAmbient(float3(0, 1, 0)) - SkyAmbient(float3(0, -1, 0))) * 0.5) * output.SkyVisible
               + ParticlePointLight(relPos, toEye, FLAKE_FORWARD, FLAKE_EVEN, sheet ? 0.5 : 0.5 * FLAKE_SIZE, SnowShadowSampler);
-        light *= Dust != 0u ? DustColor : FLAKE_ALBEDO;
+        light *= FLAKE_ALBEDO;
     }
 
     float speed = length(d.Velocity);
@@ -135,9 +127,8 @@ VSOutput DrawVS(uint vertexID, uint instanceID, bool lit)
     else
     {
         // Close to the eye a flake is out of focus: wider and as much fainter; right at the lens nothing
-        float4 color = float4(light, 1.0) * ((Dust != 0u ? DUST_COVER : FLAKE_COVER) * lerp(0.6, 1.0, random) * fade
-                                             * smoothstep(0.15, 0.5, viewDepth));
-        float width = (Dust != 0u ? DUST_SIZE : FLAKE_SIZE) * lerp(0.55, 1.6, frac(random * 7.31));
+        float4 color = float4(light, 1.0) * (FLAKE_COVER * lerp(0.6, 1.0, random) * fade * smoothstep(0.15, 0.5, viewDepth));
+        float width = FLAKE_SIZE * lerp(0.55, 1.6, frac(random * 7.31));
         float near = saturate(1.0 - (viewDepth - 0.3) / FLAKE_FOCUS);
         float widen = 1.0 + FLAKE_WIDEN * near;
         color /= (1.0 + FLAKE_DEFOCUS * near) * widen;
@@ -199,12 +190,12 @@ float SheetFlakes(float2 at, float4 look, float pixel)
     float swing = SHEET_SWAY * sin(Time * lerp(1.5, 3.5, SheetHash(float2(c, 5.0), look.y)) + 6.283 * SheetHash(id, look.y + 4.0));
     float x = at.x / column - c - lerp(0.25, 0.75, SheetHash(id, look.y + 1.0)) - swing;
     // A flake: a flake's width or a pixel and a half, whichever is more; as long again as it travels with the shutter open
-    float halfWidth = max(0.5 * (Dust != 0u ? DUST_SIZE : FLAKE_SIZE) * lerp(0.6, 1.5, SheetHash(id, look.y + 2.0)), 0.5 * PIXEL_FLOOR * pixel);
+    float halfWidth = max(0.5 * FLAKE_SIZE * lerp(0.6, 1.5, SheetHash(id, look.y + 2.0)), 0.5 * PIXEL_FLOOR * pixel);
     float halfLength = halfWidth + 0.5 * look.w;
     float2 d = float2(x * column / halfWidth, (y - r - 0.5) * cell / halfLength);
     float cover = Capsule(d, halfLength / halfWidth);
     // As faint as it is smaller than the pixel it is drawn over
-    float shown = saturate((Dust != 0u ? DUST_SIZE : FLAKE_SIZE) / max(PIXEL_FLOOR * pixel, 1e-5));
+    float shown = saturate(FLAKE_SIZE / max(PIXEL_FLOOR * pixel, 1e-5));
     return cover * lerp(0.5, 1.0, SheetHash(id, look.y + 3.0)) * lerp(0.35, 1.0, shown);
 }
 

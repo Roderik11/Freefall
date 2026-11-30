@@ -63,7 +63,7 @@ namespace Freefall.Graphics
             public Vector2 Wind; public float SpeedMin; public float SpeedMax;
             public Vector3 Eye; public float DeltaTime;
             public uint SplashStride; public float SplashLife; public float SplashSize; public float SplashShare;
-            public uint NowMs; public uint Kind; public float StreakRadius; public float DustScale;   // Kind, DustScale: the snow field's
+            public uint NowMs; public uint Pad0; public float StreakRadius; public float Pad1;
             public Matrix4x4 ViewProjection;    // the one the depth G-buffer was drawn with
         }
 
