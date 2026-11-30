@@ -58,6 +58,73 @@ namespace Freefall.Graphics
             public float SeaShare;          // of the terrain's cells, incl. the beaches
             public double Milliseconds;     // the flood
             public uint[]? Reach;           // where the sea's quadtree finds sea, coarse (OceanQuadtree.BuildReach); built with it
+            public float[]? Open;           // how much open sea lies round each place, OpenTexels² (MeasureOpen); built with it
+        }
+
+        /// <summary>Texels a side of the open sea round a place (<see cref="Result.Open"/>): 125 m at 16 km.</summary>
+        public const int OpenTexels = 128;
+
+        /// <summary>
+        /// How far round a place the open sea is taken in (m): the wind gets up over the water within about a kilometre
+        /// of a shore, so the wind at a place turns from the land's to the sea's (Climate.SeaWindiness) as a ship stands
+        /// out: half way at the waterline of a straight coast, all of it some 750 m out.
+        /// </summary>
+        public const float OpenRadius = 750f;
+
+        /// <summary>
+        /// Measure how much of the ground round each place is open sea, 0..1 (<see cref="Result.Open"/>): each texel's
+        /// share of sea cells, averaged over a box <see cref="OpenRadius"/> each way; past the terrain all sea. The
+        /// worker that built the mask, before it is handed out.
+        /// </summary>
+        public static void MeasureOpen(Result mask, float terrainMetres)
+        {
+            int size = mask.Size, n = OpenTexels;
+            if (size < 2 || mask.Cells.Length < size * size || terrainMetres <= 0f) return;
+
+            // Each texel's share of the mask's cells that are sea
+            var sea = new int[n * n];
+            var all = new int[n * n];
+            for (int j = 0; j < size; j++)
+            {
+                int row = j * size, texelRow = Math.Min(n - 1, j * n / (size - 1)) * n;
+                for (int i = 0; i < size; i++)
+                {
+                    int g = texelRow + Math.Min(n - 1, i * n / (size - 1));
+                    all[g]++;
+                    if (mask.Cells[row + i] >= 128) sea[g]++;
+                }
+            }
+            var share = new float[n * n];
+            for (int g = 0; g < share.Length; g++) share[g] = all[g] > 0 ? (float)sea[g] / all[g] : 1f;
+
+            // Averaged over the box round it, along x then along z
+            int r = Math.Max(1, (int)MathF.Round(OpenRadius * n / terrainMetres));
+            float k = 1f / (2 * r + 1);
+            var along = new float[n * n];
+            var open = new float[n * n];
+            for (int z = 0; z < n; z++)
+            for (int x = 0; x < n; x++)
+            {
+                float sum = 0f;
+                for (int d = -r; d <= r; d++)
+                {
+                    int xi = x + d;
+                    sum += xi < 0 || xi >= n ? 1f : share[z * n + xi];
+                }
+                along[z * n + x] = sum * k;
+            }
+            for (int z = 0; z < n; z++)
+            for (int x = 0; x < n; x++)
+            {
+                float sum = 0f;
+                for (int d = -r; d <= r; d++)
+                {
+                    int zi = z + d;
+                    sum += zi < 0 || zi >= n ? 1f : along[zi * n + x];
+                }
+                open[z * n + x] = sum * k;
+            }
+            mask.Open = open;
         }
 
         private ID3D12Resource? _texture;

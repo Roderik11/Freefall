@@ -340,6 +340,7 @@ namespace Freefall.Components
         {
             private readonly byte[] _cells;
             private readonly int _size;
+            private readonly float[]? _open;
             private readonly float _originX, _originZ, _sizeX, _sizeZ;
             private readonly bool _onTerrain;
 
@@ -347,6 +348,7 @@ namespace Freefall.Components
             {
                 _cells = mask.Cells;
                 _size = mask.Size;
+                _open = mask.Open;
                 _onTerrain = terrain?.Terrain != null && _size > 1 && _cells.Length >= _size * _size;
                 if (!_onTerrain) return;
                 var origin = terrain!.Transform.WorldPosition;
@@ -366,6 +368,25 @@ namespace Freefall.Components
                 int i = (int)MathF.Round(u * (_size - 1)), j = (int)MathF.Round(v * (_size - 1));
                 return _cells[j * _size + i] >= 128;
             }
+
+            // How much open sea lies round a place (SeaMask.MeasureOpen), bilinear between the texels' centres; past the
+            // terrain it goes over to all sea within OpenRadius
+            public float OpenAround(float x, float z)
+            {
+                if (!_onTerrain) return 1f;
+                if (_open == null) return 0f;
+                int n = SeaMask.OpenTexels;
+                float u = (x - _originX) / _sizeX, v = (z - _originZ) / _sizeZ;
+                float outside = MathF.Max(MathF.Max(-u, u - 1f) * _sizeX, MathF.Max(-v, v - 1f) * _sizeZ);
+                float fx = Math.Clamp(u * n - 0.5f, 0f, n - 1f), fz = Math.Clamp(v * n - 0.5f, 0f, n - 1f);
+                int x0 = Math.Min((int)fx, n - 2), z0 = Math.Min((int)fz, n - 2);
+                float tx = fx - x0, tz = fz - z0;
+                int at = z0 * n + x0;
+                float a = _open[at] + (_open[at + 1] - _open[at]) * tx;
+                float b = _open[at + n] + (_open[at + n + 1] - _open[at + n]) * tx;
+                float open = a + (b - a) * tz;
+                return outside > 0f ? open + (1f - open) * MathF.Min(outside / SeaMask.OpenRadius, 1f) : open;
+            }
         }
 
         /// <summary>
@@ -374,6 +395,26 @@ namespace Freefall.Components
         /// </summary>
         public bool IsSea(float x, float z)
             => Engine.Settings.DisableSeaMask || SeaCells is not { } places || places.IsSea(x, z);
+
+        /// <summary>
+        /// How much of the ground round a place is open sea, 0 inland … 1 out at sea: over a box of
+        /// <see cref="SeaMask.OpenRadius"/> each way (half at the waterline of a straight coast), from the sea mask; past
+        /// the terrain all sea. What turns the wind at a place from the land's to the sea's (Climate.SeaWindiness,
+        /// Graphics.Wind.At) and keeps the dust to the land (Weather.DustLift). The most any enabled ocean says; 0 without
+        /// one or before its first mask. Any thread.
+        /// </summary>
+        public static float OpenSeaAround(float x, float z)
+        {
+            float most = 0f;
+            var oceans = ComponentCache<OceanRenderer>.All;
+            for (int i = 0; i < oceans.Count; i++)
+            {
+                var ocean = oceans[i];
+                if (ocean == null || !ocean.Enabled || ocean.SeaCells is not { } places) continue;
+                most = MathF.Max(most, places.OpenAround(x, z));
+            }
+            return most;
+        }
         internal uint DisplacementSrv => _oceanFFT?.DisplacementSRV ?? 0;
         internal int BandCount => _oceanFFT?.NumBands ?? 0;
         internal Effect SurfaceEffect => _material.Effect;
@@ -637,6 +678,7 @@ namespace Freefall.Components
                 };
             var terrainOrigin = _terrain.Transform?.WorldPosition ?? Vector3.Zero;
             var origin = new Vector2(terrainOrigin.X, terrainOrigin.Z);
+            float terrainMetres = terrain.TerrainSize.X;
             Task.Run(() =>
             {
                 try
@@ -644,6 +686,7 @@ namespace Freefall.Components
                     var mask = SeaMask.Build(heights, seaLevel01, spacing, seaLevel, terrain.MaxHeight, rivers, origin);
                     if (Volatile.Read(ref _seaMaskRequest) != request) return;
                     mask.Reach = OceanQuadtree.BuildReach(mask);
+                    SeaMask.MeasureOpen(mask, terrainMetres);
                     Volatile.Write(ref _builtSeaMask, mask);
                     BakeShoreWarp(warp, heights, mask);
                 }

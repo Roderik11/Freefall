@@ -515,7 +515,9 @@ namespace Freefall.Graphics
             var nearGround = Wind.Local;
             float lift = SmoothStep(DustFrom, DustFull, MathF.Sqrt(nearGround.X * nearGround.X + nearGround.Z * nearGround.Z));
             float dry = (1f - SurfaceWetness) * (1f - Math.Clamp(SnowCover, 0f, 1f)) * (1f - MathF.Min(Precipitation * 4f, 1f));
-            DustLift = standingOnly ? 0f : land * lift * dry;
+            // Only land gives dust up: none over the open sea, whatever the wind there (Climate.SeaWindiness)
+            float ashore = 1f - Components.OceanRenderer.OpenSeaAround(groundPlace.X, groundPlace.Z);
+            DustLift = standingOnly ? 0f : land * lift * dry * ashore;
             _dustAir += (DustLift - _dustAir) * (1f - MathF.Exp(-dt / DustEaseSeconds));
             if (_dustAir < 1e-4f) _dustAir = 0f;
             DustHazeKm = MathF.Round(DustStormKm * _dustAir * _dustAir * 50f) / 50f;

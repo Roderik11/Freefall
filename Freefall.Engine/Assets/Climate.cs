@@ -20,7 +20,8 @@ namespace Freefall.Assets
         public float Thunder;        // 0 … 1 towers grown into thunderstorms
         public float Mist;           // 0 … 1 mist left by a still, clear night
         public float FreezingLevel;  // m above sea level
-        public float Wind;           // m/s near the ground
+        public float Wind;           // m/s near the ground over land
+        public float WindOverSea;    // m/s over the open sea at the same time (Climate.SeaWindiness)
         public float Turn;           // radians the weather systems turn the wind's heading (Graphics.Wind.Turn)
         public float SeaWind;        // m/s: the wind as the sea has taken it up
         public double SeaHeading;    // radians the wind sea runs along (0 = +x)
@@ -40,7 +41,8 @@ namespace Freefall.Assets
     ///   • mist on still, clear nights, lying until mid-morning (<see cref="Mistiness"/>).
     ///   • the wind, a noise of its own: calm to several times <see cref="Windiness"/>, stronger as a front passes and in a
     ///     deep low, by day than by night. So a clear day can blow hard and an overcast one be still. The weather systems
-    ///     turn its heading too (<see cref="ClimateState.Turn"/>): it backs as a low comes and veers as it goes.
+    ///     turn its heading too (<see cref="ClimateState.Turn"/>): it backs as a low comes and veers as it goes. Over the
+    ///     open sea the same around <see cref="SeaWindiness"/> (Graphics.Wind.At: the wind by place, what ships sail by).
     ///   • the sea: the wind as the waves have taken it up, built over <see cref="SeaRises"/> and run down over
     ///     <see cref="SeaFalls"/> game hours, its heading trailing the wind's (worked out by playing the wind of the last
     ///     day and a half through those rates, so it is a function of the time like the rest); the swell from far-off
@@ -125,10 +127,18 @@ namespace Freefall.Assets
         public float Mistiness = 0.4f;
 
         [Category("Wind")]
-        [Description("The usual wind near the ground (m/s). It rises and drops by itself, apart from the sky: from a calm " +
-                     "to several times this, stronger as a front passes and in a deep low, by day than by night")]
+        [Description("The usual wind near the ground over the land (m/s). It rises and drops by itself, apart from the sky: " +
+                     "from a calm to several times this, stronger as a front passes and in a deep low, by day than by night. " +
+                     "Snow falls at about 1 m/s, so the wind is its slant: over 6 m/s it flies level")]
         [ValueRange(0f, 20f)]
         public float Windiness = 4.5f;
+
+        [Description("The usual wind over the open sea (m/s), rising and dropping with the land's; 0 = the same as Windiness. " +
+                     "Nothing on the water slows it, so a land may lie calm with good sailing off its coasts. The wind turns " +
+                     "to it as the open sea comes round a place (Graphics.Wind.At, OceanRenderer.OpenSeaAround), and the " +
+                     "world's climate raises its waves by it")]
+        [ValueRange(0f, 20f)]
+        public float SeaWindiness = 0f;
 
         [Description("How readily the wind lifts the ground into dust, 0..1: 0 a land held by grass, trees or damp soil, " +
                      "0.3 dry steppe or a bare plain, 1 sand and loose desert. It rises as the wind near the ground passes " +
@@ -165,9 +175,11 @@ namespace Freefall.Assets
 
         /// <summary>
         /// Fill <paramref name="dest"/> with the weather at a game time, and keep its causes in <see cref="State"/>.
-        /// <paramref name="world"/>: the world's climate when this one is a biome's (see the class).
+        /// <paramref name="world"/>: the world's climate when this one is a biome's (see the class). <paramref name="sea"/>:
+        /// how much of the place is open sea round it (0 land … 1 out at sea: OceanRenderer.OpenSeaAround), which turns
+        /// the wind from the land's to the sea's.
         /// </summary>
-        public void Sample(double hours, EnvironmentPreset dest, Climate world = null)
+        public void Sample(double hours, EnvironmentPreset dest, Climate world = null, float sea = 0f)
         {
             world ??= this;
             if (!_sampled || hours != _state.Hours || world != _sampledUnder)
@@ -176,7 +188,7 @@ namespace Freefall.Assets
                 _sampled = true;
                 _sampledUnder = world;
             }
-            Fill(_state, dest);
+            Fill(_state, dest, sea);
         }
 
         /// <summary>The season at a game time: −1 the depth of winter … +1 the height of summer.</summary>
@@ -221,8 +233,8 @@ namespace Freefall.Assets
             s.Cumulus = heat * SmoothStep(0.2f, 0.7f, unstable) * (0.4f + 0.6f * warmth) * (1f - s.Overcast);
             s.Thunder = Math.Clamp((heat + 0.6f * s.Deep) * warmth * storms, 0f, 1f);
 
-            // The wind, and the turn the systems give its heading
-            s.Wind = WindAt(h, out s.Turn, world);
+            // The wind over the land and over the sea, and the turn the systems give its heading
+            WindsAt(h, world, out s.Wind, out s.WindOverSea, out s.Turn);
 
             // Mist: a still, clear night's, from late evening until it burns off by mid-morning
             float sinceEvening = (hour - 21f + 24f) % 24f;
@@ -261,25 +273,47 @@ namespace Freefall.Assets
 
         private static float Night(float hour) => MathF.Max(SmoothStep(19f, 22f, hour), 1f - SmoothStep(6f, 9f, hour));
 
+        /// <summary>The usual wind over the open sea (m/s): <see cref="SeaWindiness"/>, or the land's without one.</summary>
+        public float WindinessOverSea => SeaWindiness > 0f ? SeaWindiness : Windiness;
+
         /// <summary>
-        /// The wind near the ground at a game time (m/s), and the turn the weather systems give its heading (radians): a
-        /// noise of its own around <see cref="Windiness"/>, spread over a calm to several times it, raised as a front
-        /// passes (the pressure changing fast) and in a deep low, by the day's mixing, lowered at night.
+        /// The wind near the ground over the land at a game time (m/s), and the turn the weather systems give its heading
+        /// (radians): a noise of its own around <see cref="Windiness"/>, spread over a calm to several times it, raised as
+        /// a front passes (the pressure changing fast) and in a deep low, by the day's mixing, lowered at night.
         /// <paramref name="world"/>: the world's climate when this one is a biome's: its systems and its own noise.
         /// </summary>
         public float WindAt(double h, out float turn, Climate world = null)
         {
-            world ??= this;
+            float shape = WindShape(h, world ?? this, out turn);
+            return Math.Clamp(Windiness * shape, 0.2f, 28f);
+        }
+
+        /// <summary>
+        /// The wind over the land and over the open sea at a game time (m/s): the same rises and drops, around
+        /// <see cref="Windiness"/> and <see cref="WindinessOverSea"/>; and the turn of its heading (radians).
+        /// </summary>
+        public void WindsAt(double h, Climate world, out float land, out float sea, out float turn)
+        {
+            float shape = WindShape(h, world ?? this, out turn);
+            land = Math.Clamp(Windiness * shape, 0.2f, 28f);
+            sea = Math.Clamp(WindinessOverSea * shape, 0.2f, 28f);
+        }
+
+        // What the usual wind is multiplied by at a time: the wind's own noise, a front, a deep low, the day and the night
+        private float WindShape(double h, Climate world, out float turn)
+        {
             float hour = (float)(h - 24.0 * Math.Floor(h / 24.0));
             float p = world.Pressure(h);
             float change = MathF.Abs(world.Pressure(h + 0.5) - world.Pressure(h - 0.5)) * world.SystemHours;
             float front = SmoothStep(0.5f, 1.6f, change);
             float own = (float)(world.Noise(h / 9.0, 6) + 0.35 * world.Noise(h / 2.7, 7));
-            float wind = Windiness * MathF.Exp(own) * (1f + 0.6f * front + 0.5f * Deep(p))
-                         * (1f + 0.3f * Heat(hour) - 0.3f * Night(hour));
             turn = 0.6f * p;
-            return Math.Clamp(wind, 0.2f, 28f);
+            return MathF.Exp(own) * (1f + 0.6f * front + 0.5f * Deep(p)) * (1f + 0.3f * Heat(hour) - 0.3f * Night(hour));
         }
+
+        // The wind over the sea at a time: what the world's waves are raised by
+        private float SeaWindAt(double h, out float turn) =>
+            Math.Clamp(WindinessOverSea * WindShape(h, this, out turn), 0.2f, 28f);
 
         // The sea's wind: the wind of the last 6 × the longer rate played through the rise and fall rates on a fixed grid of
         // quarter hours (so it is the same whenever it is asked for), its heading as the wind's velocity trailed at the
@@ -299,7 +333,7 @@ namespace Freefall.Assets
                 // From a whole number of steps back (so the start, and the result, follow from the grid point alone)
                 long steps = (long)Math.Ceiling(6.0 * Math.Max(SeaRises, SeaFalls) / SeaStep);
                 double t = (grid - steps) * SeaStep;
-                float u = WindAt(t, out float turn);
+                float u = SeaWindAt(t, out float turn);
                 float s = u;
                 var trail = Along(t, turn) * u;
                 for (long k = grid - steps + 1; k <= grid; k++)
@@ -319,7 +353,7 @@ namespace Freefall.Assets
         // One step of the sea toward the wind at time t, over dt game hours
         private void SeaStepTo(double t, double dt, ref float speed, ref Vector2 trail)
         {
-            float u = WindAt(t, out float turn);
+            float u = SeaWindAt(t, out float turn);
             float rise = 1f - MathF.Exp(-(float)dt / MathF.Max(SeaRises, 0.01f));
             float fall = 1f - MathF.Exp(-(float)dt / MathF.Max(SeaFalls, 0.01f));
             speed += (u - speed) * (u > speed ? rise : fall);
@@ -338,7 +372,7 @@ namespace Freefall.Assets
         // EV a full storm (Thunder × Overcast 1) takes from the sun's and moons' light (EnvironmentPreset.LightDimming)
         private const float StormGloom = 8f;
 
-        private void Fill(in ClimateState s, EnvironmentPreset dest)
+        private void Fill(in ClimateState s, EnvironmentPreset dest, float sea)
         {
             dest.CopyFrom(Look ?? Defaults);
 
@@ -371,7 +405,7 @@ namespace Freefall.Assets
             dest.LightDimming -= StormGloom * s.Thunder * s.Overcast;
 
             dest.FreezingLevel = s.FreezingLevel;
-            dest.WindStrength = s.Wind;
+            dest.WindStrength = Lerp(s.Wind, s.WindOverSea, Math.Clamp(sea, 0f, 1f));   // the land's, the sea's out on it
             dest.SeaWind = s.SeaWind;
             dest.Swell = s.Swell;
         }

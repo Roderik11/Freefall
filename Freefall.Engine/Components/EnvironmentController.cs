@@ -220,9 +220,13 @@ namespace Freefall.Components
             Graphics.ClimateMap.Update(Climate);
             if (_climateSampled)
             {
-                Climate.Sample(GameClock.Hours, _climate);
-                BlendPlaces(place, first);
+                // Out on the sea the climates' sea wind (Climate.SeaWindiness), by the open sea round the camera
+                float sea = OceanRenderer.OpenSeaAround(place.X, place.Z);
+                Climate.Sample(GameClock.Hours, _climate, null, sea);
+                BlendPlaces(place, first, sea);
+                PlaceWinds(place);
             }
+            else Graphics.Wind.ClearPlaces();
             _world.CopyFrom(Preset ?? _climate);
 
             _zones.Clear();
@@ -241,7 +245,7 @@ namespace Freefall.Components
         // _climate by their shares there. Each is worked out under the world's climate, so the same systems pass over all
         // of them; the sea stays the world's. The shares are eased over PlaceSeconds (not on a scene's first frame, nor
         // when the map was made again: an edit shows at once)
-        private void BlendPlaces(Vector3 place, bool snap)
+        private void BlendPlaces(Vector3 place, bool snap, float sea)
         {
             var climates = Graphics.ClimateMap.Climates;
             int count = climates.Count;
@@ -281,12 +285,33 @@ namespace Freefall.Components
             {
                 float share = _placeShares[k];
                 if (share <= 0.001f || climates[k] == null) continue;
-                climates[k].Sample(GameClock.Hours, _placeWeather, Climate);
+                climates[k].Sample(GameClock.Hours, _placeWeather, Climate, sea);
                 taken += share;
                 EnvironmentPreset.Lerp(_climate, _placeWeather, share / taken, _climate);
             }
             _climate.SeaWind = world.SeaWind;
             _climate.Swell = world.Swell;
+        }
+
+        // Every climate's wind this game hour over the land and over the sea, for the wind by place (Graphics.Wind.At:
+        // what each ship sails by), in the climate map's order with the world's first
+        private float[] _landWinds = new float[1], _seaWinds = new float[1];
+
+        private void PlaceWinds(Vector3 place)
+        {
+            var climates = Graphics.ClimateMap.Climates;
+            int count = Math.Max(climates.Count, 1);
+            if (_landWinds.Length < count)
+            {
+                _landWinds = new float[count];
+                _seaWinds = new float[count];
+            }
+            for (int k = 0; k < count; k++)
+            {
+                var climate = k == 0 || climates[k] == null ? Climate : climates[k];
+                climate.WindsAt(GameClock.Hours, Climate, out _landWinds[k], out _seaWinds[k], out _);
+            }
+            Graphics.Wind.SetPlaces(_landWinds.AsSpan(0, count), _seaWinds.AsSpan(0, count), place);
         }
 
         /// <summary>For engine_stats: what the weather is made of now.</summary>
@@ -301,16 +326,19 @@ namespace Freefall.Components
                 climate = Climate?.Name,
                 held = Preset?.Name,
                 // The climate's causes (Climate.Evaluate): season −1 winter … 1 summer, pressure −1 a deep low … 1 a high,
-                // what they make of the sky (0..1), the freezing level (m), the wind (m/s) and its turn (°), the sea's wind
-                // (m/s) and heading (°), the swell as a share of the authored one and its turn (°)
+                // what they make of the sky (0..1), the freezing level (m), the wind over the land and over the open sea
+                // (m/s) and its turn (°), the wind the sea has taken up (m/s) and its heading (°), the swell as a share of
+                // the authored one and its turn (°)
                 causes = _climateSampled ? new
                 {
                     s.Season, s.Pressure, s.Overcast, s.Deep, s.Fair, s.Cumulus, s.Thunder, s.Mist, s.FreezingLevel,
-                    s.Wind, turn = s.Turn * (180f / MathF.PI), s.SeaWind, seaHeading = s.SeaHeading * (180.0 / Math.PI),
-                    s.Swell, swellTurn = s.SwellTurn * (180f / MathF.PI),
+                    s.Wind, s.WindOverSea, turn = s.Turn * (180f / MathF.PI), s.SeaWind,
+                    seaHeading = s.SeaHeading * (180.0 / Math.PI), s.Swell, swellTurn = s.SwellTurn * (180f / MathF.PI),
                 } : null,
-                // What is shown: the wind, the sea's wind and swell after held presets and zones
+                // What is shown: the wind, the sea's wind and swell after held presets and zones; how much open sea lies
+                // round the camera (0 inland … 1 out at sea), which turns the wind from the land's to the sea's
                 wind = _current.WindStrength,
+                openSea = OceanRenderer.OpenSeaAround(Camera.Main?.Position.X ?? 0f, Camera.Main?.Position.Z ?? 0f),
                 seaWind = _current.SeaWind,
                 swell = _current.Swell,
                 sea = Graphics.SeaState.Describe(),
@@ -457,6 +485,7 @@ namespace Freefall.Components
             Graphics.ParticleSystem.WeatherWind = Vector3.Zero;
             Graphics.Wind.Speed = Graphics.Wind.DefaultSpeed;
             Graphics.Wind.Turn = 0f;
+            Graphics.Wind.ClearPlaces();
             Graphics.SeaState.Release();
             Graphics.ClimateMap.Release();
             if (_lastRain != null) ReleaseEmitter(_lastRain);
@@ -479,6 +508,7 @@ namespace Freefall.Components
             if (_driving)
             {
                 Graphics.Wind.Turn = 0f;
+                Graphics.Wind.ClearPlaces();
                 Graphics.SeaState.Release();
                 Graphics.ClimateMap.Release();
             }

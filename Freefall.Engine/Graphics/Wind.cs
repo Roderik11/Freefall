@@ -93,6 +93,118 @@ namespace Freefall.Graphics
             }
         }
 
+        // ── The wind by place ──
+        //
+        // Everything above is the wind at the camera. Until 2026-11-30 it was the wind everywhere: every ship, the player's
+        // and the NPC captains', sailed in the wind of the camera's land (a ship off the Storm Isle in the fens' wind while
+        // the player stood in the fens), and a land's wind could not be calmed without becalming its sea. A place's wind is
+        // the camera's, as much windier or calmer as the climates there and the open sea round it make it: the same
+        // heading everywhere (the world's weather systems turn it), so at the camera it is the camera's to the last digit
+        // whatever a held preset, a zone or a running change makes of it there.
+
+        // The climates' winds this frame over the land and over the sea (m/s), in ClimateMap.Climates' order ([0] the
+        // world's), and what they make at the camera; none while no climate drives the weather
+        private static float[] _landWinds = new float[1], _seaWinds = new float[1];
+        private static int _places;
+        private static float _cameraPlaceWind = 1f;
+        private static Vector3 _camera;
+        // The camera's gusts and a storm's outflow are known only round it: all of them within GustNear (m), none past
+        // GustFar, where a place has its steady wind
+        private const float GustNear = 400f, GustFar = 1500f;
+        // The most a place's wind may be (m/s): a climate's own cap
+        private const float MostAtPlace = 28f;
+
+        /// <summary>
+        /// The climates' winds at this game time over the land and over the open sea (m/s), in
+        /// <see cref="ClimateMap.Climates"/>' order ([0] the world's; one entry without a map), and where the camera is.
+        /// EnvironmentController, every frame it drives the weather from a climate.
+        /// </summary>
+        public static void SetPlaces(ReadOnlySpan<float> land, ReadOnlySpan<float> sea, Vector3 camera)
+        {
+            int count = Math.Min(land.Length, sea.Length);
+            if (count == 0)
+            {
+                ClearPlaces();
+                return;
+            }
+            if (_landWinds.Length < count)
+            {
+                _landWinds = new float[count];
+                _seaWinds = new float[count];
+            }
+            land[..count].CopyTo(_landWinds);
+            sea[..count].CopyTo(_seaWinds);
+            _camera = camera;
+            _places = count;
+            _cameraPlaceWind = PlaceWind(camera);
+        }
+
+        /// <summary>No climate drives the weather: every place has the camera's wind.</summary>
+        public static void ClearPlaces() => _places = 0;
+
+        /// <summary>
+        /// The steady wind at a place (xz, m/s): <see cref="Current"/>, as much windier or calmer as the climates there
+        /// (<see cref="ClimateMap"/>) and the open sea round it (Components.OceanRenderer.OpenSeaAround: each climate's
+        /// <see cref="Assets.Climate.SeaWindiness"/> out on the water) make it than the camera's place. What a ship sails
+        /// by. The camera's own wherever no climate drives the weather or Settings › Wind overrides it.
+        /// </summary>
+        public static Vector3 At(Vector3 place) => Current * Ratio(place);
+
+        /// <summary>
+        /// <see cref="At"/> with the gusts and a storm's outflow (<see cref="Gust"/>, as much stronger as the place's wind),
+        /// which are known only round the camera: all of them within 400 m of it, none past 1.5 km. What a ship's sails
+        /// fill with; <see cref="Local"/> at the camera.
+        /// </summary>
+        public static Vector3 LocalAt(Vector3 place)
+        {
+            var settings = Engine.Settings;
+            if (settings != null && settings.OverrideWind) return Current;
+            float ratio = Ratio(place);
+            var v = Current * ratio;
+            float dx = place.X - _camera.X, dz = place.Z - _camera.Z;
+            float near = _places == 0 ? 1f
+                : 1f - SmoothStep(GustNear * GustNear, GustFar * GustFar, dx * dx + dz * dz);
+            float gust = ratio * near;
+            return new Vector3(v.X + Gust.X * gust, 0f, v.Z + Gust.Y * gust);
+        }
+
+        // How much windier a place is than the camera's: the climates' winds there over the camera's, kept under the cap
+        private static float Ratio(Vector3 place)
+        {
+            if (_places == 0) return 1f;
+            var settings = Engine.Settings;
+            if (settings != null && settings.OverrideWind) return 1f;
+            float ratio = PlaceWind(place) / MathF.Max(_cameraPlaceWind, 0.2f);
+            float speed = Speed;
+            return speed * ratio > MostAtPlace ? MostAtPlace / MathF.Max(speed, 1e-3f) : ratio;
+        }
+
+        // The climates' wind at a place: each one's, from its land's to its sea's by the open sea round it, by their shares
+        private static float PlaceWind(Vector3 place)
+        {
+            int count = _places;
+            float sea = Components.OceanRenderer.OpenSeaAround(place.X, place.Z);
+            float wind = _landWinds[0] + (_seaWinds[0] - _landWinds[0]) * sea;
+            if (count <= 1) return wind;
+            Span<float> shares = stackalloc float[count];
+            if (ClimateMap.SharesAt(place, shares) != count) return wind;
+            float sum = 0f, blend = 0f;
+            for (int k = 0; k < count; k++)
+            {
+                float share = shares[k];
+                if (share <= 0f) continue;
+                sum += share;
+                blend += share * (_landWinds[k] + (_seaWinds[k] - _landWinds[k]) * sea);
+            }
+            return sum > 1e-4f ? blend / sum : wind;
+        }
+
+        private static float SmoothStep(float a, float b, float x)
+        {
+            float t = Math.Clamp((x - a) / (b - a), 0f, 1f);
+            return t * t * (3f - 2f * t);
+        }
+
         /// <summary>
         /// The wind's heading (radians, 0 = +x, π/2 = +z) at a game time: two smooth noises of the time, one turning it
         /// round over days, one swinging it by tens of degrees over a few hours. At hour 0 it starts near today's old
