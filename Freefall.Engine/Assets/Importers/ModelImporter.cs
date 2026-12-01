@@ -194,6 +194,17 @@ namespace Freefall.Assets.Importers
         [Description("A mesh collider on every prefab this file makes, so the piece is solid wherever it is placed. A prefab saved with edits of its own keeps its own components. Applied at import.")]
         public bool GenerateCollider = false;
 
+        /// <summary>
+        /// One material (a GUID) for every slot of every mesh this file makes, in place of the materials the file names
+        /// (found by name, else DefaultMaterial). For a bought pack whose files name a material per LOD while the pack
+        /// itself bound them all to one in its engine's own meta: Highpoly Forehead's rocks name
+        /// <c>M_BIG_Desert_Rock_03_UE4_LOD5</c> … <c>_UE5</c> in one file. The prefabs come out with it, a reimport keeps
+        /// it, and so does a saved prefab (its slot materials are the file's). Empty = by the file's names. Applied at
+        /// import: a change needs a reimport.
+        /// </summary>
+        [Description("One material (a GUID) for every slot of every mesh this file makes, in place of the materials the file names. For a bought pack whose files name a material per LOD. Empty = by the file's names. Applied at import.")]
+        public string SlotMaterial = string.Empty;
+
 
         [ValueRange(0, 180)]
         public float SmoothingAngle = 66f;
@@ -487,6 +498,9 @@ namespace Freefall.Assets.Importers
                     materialLookup[sub.Name] = sub.Guid;
             }
 
+            // One material for every slot (SlotMaterial), when the file's own names are not to be followed
+            string slotMaterial = string.IsNullOrWhiteSpace(SlotMaterial) ? null : SlotMaterial.Trim();
+
             foreach (var sub in subAssets)
             {
                 if (sub.Type != nameof(MeshData)) continue;
@@ -516,11 +530,11 @@ namespace Freefall.Assets.Importers
                     for (int i = 0; i < matNames.Length; i++)
                     {
                         var matName = matNames[i];
-                        if (string.IsNullOrEmpty(matName)) continue;
+                        if (string.IsNullOrEmpty(matName) && slotMaterial == null) continue;
 
-                        string matGuid = null;
+                        string matGuid = slotMaterial;
                         // Check sub-assets first, then AssetDatabase
-                        if (!materialLookup.TryGetValue(matName, out matGuid))
+                        if (matGuid == null && !materialLookup.TryGetValue(matName, out matGuid))
                         {
                             // Resolve by name among materials first: an untyped lookup returns whatever asset
                             // carries the name, and a mesh or model file of the same name ("Castle Wall 1A1.fbx"
@@ -541,7 +555,14 @@ namespace Freefall.Assets.Importers
                         });
                     }
                 }
-
+                else if (slotMaterial != null)
+                {
+                    renderer.Materials.Add(new MaterialOverride
+                    {
+                        MaterialSlot = 0,
+                        Material = new Graphics.Material { Guid = slotMaterial }
+                    });
+                }
 
                 entity.AddComponent(renderer);
                 if (GenerateCollider) entity.AddComponent(new MeshCollider());
