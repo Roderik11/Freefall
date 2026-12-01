@@ -82,34 +82,58 @@ namespace Freefall.PCG
         [Output]
         public SamplePointSet Output;
 
+        /// <summary>
+        /// What this run's Process would work out, worked out already: the area samplers of the generators about to
+        /// run are sampled side by side on the workers before their graphs run (<see cref="PCGAhead"/>). Set by
+        /// PCGComponent for one run and taken by Process; null: Process samples.
+        /// </summary>
+        [Browsable(false)] [Freefall.Reflection.DontSerialize]
+        internal SamplePointSet? Ahead;
+
+        /// <summary>The modes that take time and read nothing but the outline: an area's points, its rows.</summary>
+        internal bool WorksAhead => Mode == SamplingMode.Area || Mode == SamplingMode.Rows;
+
         public override void Process()
         {
+            var ahead = Ahead;
+            Ahead = null;
             if (Spline == null || Spline.Points.Count < 2)
             {
                 SetOutput("Output", SamplePointSet.Empty());
                 return;
             }
 
+            var result = ahead ?? Sample(Spline, Seed);
+            SetOutput("Output", result);
+            Debug.Log($"[SplineSampler] Produced {result.Count} samples (mode={Mode}, spacing={Spacing}m)");
+        }
+
+        /// <summary>
+        /// What Process puts out for a spline and a seed. It reads the node's settings and writes nothing of the node,
+        /// so several threads may call it on one node at once: generators that share a graph share its nodes
+        /// (<see cref="PCGAhead"/>).
+        /// </summary>
+        internal SamplePointSet Sample(Spline spline, int seed)
+        {
             var result = Mode switch
             {
-                SamplingMode.EvenSpacing => SampleEvenSpacing(Spline),
-                SamplingMode.PerEdge => SamplePerEdge(Spline),
-                SamplingMode.Area => SampleArea(Spline),
-                SamplingMode.Rows => SampleRows(Spline),
-                SamplingMode.Outline => SampleOutline(Spline),
+                SamplingMode.EvenSpacing => SampleEvenSpacing(spline),
+                SamplingMode.PerEdge => SamplePerEdge(spline),
+                SamplingMode.Area => SampleArea(spline, seed),
+                SamplingMode.Rows => SampleRows(spline),
+                SamplingMode.Outline => SampleOutline(spline),
                 _ => SamplePointSet.Empty()
             };
 
-            if ((EdgeInset != 0f || OrientOutward) && (Mode == SamplingMode.EvenSpacing || Mode == SamplingMode.PerEdge) && Spline.Closed)
-                ApplyEdgeFrame(result, Spline);
+            if ((EdgeInset != 0f || OrientOutward) && (Mode == SamplingMode.EvenSpacing || Mode == SamplingMode.PerEdge) && spline.Closed)
+                ApplyEdgeFrame(result, spline);
 
             // Area and Rows keep EdgeInset clear of the outline (until 2026-11-17 they ignored it: a yard's bushes
             // set 2.8 m in grew over its curb)
-            if (EdgeInset > 0f && (Mode == SamplingMode.Area || Mode == SamplingMode.Rows) && Spline.Closed)
-                result = KeepClearOfOutline(result, Spline.Points, EdgeInset);
+            if (EdgeInset > 0f && (Mode == SamplingMode.Area || Mode == SamplingMode.Rows) && spline.Closed)
+                result = KeepClearOfOutline(result, spline.Points, EdgeInset);
 
-            SetOutput("Output", result);
-            Debug.Log($"[SplineSampler] Produced {result.Count} samples (mode={Mode}, spacing={Spacing}m)");
+            return result;
         }
 
 
@@ -173,7 +197,7 @@ namespace Freefall.PCG
         /// </summary>
         /// <param name="spline"></param>
         /// <returns></returns>
-        private SamplePointSet SampleArea(Spline spline)
+        private SamplePointSet SampleArea(Spline spline, int seed)
         {
             if (!spline.Closed)
             {
@@ -204,7 +228,7 @@ namespace Freefall.PCG
             int[] grid = new int[gridW * gridH];
             Array.Fill(grid, -1);
 
-            var rng = CreateRandom();
+            var rng = new Random(seed);   // the node's seed (CreateRandom), handed in: the node may be sampling for several generators at once
             // The accepted points' X and Z (their Y is 0), in arrays: the neighbour test reads them for every candidate
             var ax = new float[64];
             var az = new float[64];

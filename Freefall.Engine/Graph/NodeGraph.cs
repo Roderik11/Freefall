@@ -149,7 +149,7 @@ namespace Freefall.Graph
 
             // 2. Assign deterministic per-node seeds
             foreach (var node in Nodes)
-                node.Seed = HashCombine(seedOffset == 0 ? Seed : HashCombine(Seed, seedOffset), node.ID);
+                node.Seed = SeedFor(node, seedOffset);
 
             // 3. Sort and execute
             var sorted = TopologicalSort();
@@ -227,6 +227,10 @@ namespace Freefall.Graph
             }
             while (RunWave()) { }
         }
+
+        /// <summary>The seed <see cref="Execute"/> gives a node for a seed offset (a PCG component's Seed).</summary>
+        internal int SeedFor(Node node, int seedOffset)
+            => HashCombine(seedOffset == 0 ? Seed : HashCombine(Seed, seedOffset), node.ID);
 
         private static readonly ProfilerMarker _parallelMarker = ProfilerMarker.Get("Graph nodes on workers");
 

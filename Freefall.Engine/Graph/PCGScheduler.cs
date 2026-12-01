@@ -195,14 +195,35 @@ namespace Freefall.PCG
                     _ranThisFlush.Add(next);
                     _dirty.Remove(next);
                     if (!next.IsDestroyed)
+                    {
+                        if (!PCGAhead.Covers(next)) PCGAhead.Prepare(Upcoming(next, _ranThisFlush));
                         next.Execute();
+                    }
                 }
             }
             finally
             {
                 ObstacleCache.EndBatch();
+                PCGAhead.Clear();
             }
             _ranThisFlush.Clear();
+        }
+
+        private static readonly List<PCGComponent> _upcoming = new();
+
+        // The generators about to run: `first`, whose turn it is, and those queued behind it in the order, a PCGAhead
+        // chunk in all. Their area samplers are worked out side by side before the first of them runs.
+        private static List<PCGComponent> Upcoming(PCGComponent first, HashSet<PCGComponent> ran)
+        {
+            _upcoming.Clear();
+            foreach (var component in _dirty)
+                if (!component.IsDestroyed && !ran.Contains(component))
+                    _upcoming.Add(component);
+            _upcoming.Sort(PCGComponent.CompareOrder);
+            int most = PCGAhead.Chunk - 1;
+            if (_upcoming.Count > most) _upcoming.RemoveRange(most, _upcoming.Count - most);
+            _upcoming.Insert(0, first);
+            return _upcoming;
         }
 
         /// <summary>
@@ -241,6 +262,9 @@ namespace Freefall.PCG
                     LastRun = next;
                     if (!next.IsDestroyed)
                     {
+                        // What is sampled ahead waits over the slices of a load: each result is checked against its
+                        // outline when it is taken
+                        if (!PCGAhead.Covers(next)) PCGAhead.Prepare(Upcoming(next, ran));
                         long start = System.Diagnostics.Stopwatch.GetTimestamp();
                         next.Execute();
                         executed?.Invoke(next, System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds);
@@ -252,6 +276,7 @@ namespace Freefall.PCG
             {
                 _loadRunning = false;
             }
+            if (_dirty.Count == 0) PCGAhead.Clear();
             return _dirty.Count == 0;
         }
 
@@ -290,8 +315,15 @@ namespace Freefall.PCG
             ObstacleCache.BeginBatch();
             try
             {
-                foreach (var component in components)
+                for (int i = 0; i < components.Count; i++)
                 {
+                    var component = components[i];
+                    if (!PCGAhead.Covers(component))
+                    {
+                        _upcoming.Clear();
+                        for (int j = i; j < components.Count && j < i + PCGAhead.Chunk; j++) _upcoming.Add(components[j]);
+                        PCGAhead.Prepare(_upcoming);
+                    }
                     double start = sw.Elapsed.TotalMilliseconds;
                     component.Execute();
                     executed?.Invoke(component, sw.Elapsed.TotalMilliseconds - start);
@@ -300,6 +332,7 @@ namespace Freefall.PCG
             finally
             {
                 ObstacleCache.EndBatch();
+                PCGAhead.Clear();
             }
         }
 

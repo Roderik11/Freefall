@@ -429,7 +429,11 @@ namespace Freefall.Components
             foreach (var node in Graph.Nodes)
             {
                 if (node is SplineSampler sampler && spline != null)
+                {
                     sampler.Spline = spline;
+                    // Its points, if they were sampled ahead with the generators about to run (PCGAhead)
+                    sampler.Ahead = sampler.WorksAhead ? Freefall.PCG.PCGAhead.Take(this, sampler, spline, Graph.SeedFor(node, Seed)) : null;
+                }
 
                 if (node is SpawnPrefab spawner)
                 {

@@ -908,6 +908,14 @@ namespace Freefall
          private bool _impostorBoxes = true;
 
          /// <summary>
+         /// The area samplers of the PCG generators about to run are worked out side by side on the workers before
+         /// their graphs run (PCG.PCGAhead), 64 generators at a time. Off: each graph samples in its own run, one
+         /// generator after another, as before 2026-12-01; the same scene, kept for comparing the two.
+         /// </summary>
+         [System.ComponentModel.Description("PCG area samplers of the next 64 generators are worked out together on all cores before their graphs run. Off samples them one generator at a time, as before; the scene is the same either way.")]
+         public bool PcgSamplersAhead { get; set; } = true;
+
+         /// <summary>
          /// Seconds an instance takes to crossfade from one LOD to the next (dithered, for effects that declare LodFade:
          /// InstanceBatch, lod_fade.hlsli). 0 = switch at once.
          /// </summary>
