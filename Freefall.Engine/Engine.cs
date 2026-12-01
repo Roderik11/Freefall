@@ -761,754 +761,915 @@ namespace Freefall
                 if (property.CanRead && property.CanWrite) property.SetValue(this, property.GetValue(from));
         }
 
-         [Category("Display")]
-         public bool VSync { get; set; } = true;                            // F1 - VSync
-         public bool Wireframe { get; set; } = false;                       // F2 - Global wireframe
-         public bool EnableSMAA { get; set; } = false;                      // Anti-aliasing
-
-         /// <summary>
-         /// The share of the view's width and height the scene is drawn at (UPSCALING_PLAN.md): the G-buffer, the
-         /// lights, the composition and the forward passes run at that size, and the picture is scaled up to the view
-         /// before the bloom and the tonemapper. 1 = the view's own size, as before. A change remakes every view's
-         /// targets at the next resize point (RenderView.ResizePipelines).
-         /// </summary>
-         [ValueRange(0.25f, 1.0f)]
-         [System.ComponentModel.Description("Share of the view's width and height the scene is drawn at before it is scaled up to the view (1 = full size; 0.5 = a quarter of the pixels).")]
-         public float RenderScale
-         {
-             get => _renderScale;
-             set
-             {
-                 float scale = float.IsFinite(value) ? Math.Clamp(value, 0.25f, 1f) : 1f;
-                 if (scale == _renderScale) return;
-                 _renderScale = scale;
-                 Graphics.RenderView.ResizePipelines();
-             }
-         }
-         private float _renderScale = 1f;
-
-         /// <summary>
-         /// The camera moved by a sub-pixel amount each frame (DeferredRenderer.JitterPixels) without a temporal upscaler,
-         /// for checking that the motion vectors leave it out (DebugVizMode.Motion stays grey with a still camera): on its
-         /// own the picture shakes. The temporal upscaler (<see cref="Upscaler"/>) jitters whatever this says.
-         /// </summary>
-         [System.ComponentModel.Description("Moves the camera by under a pixel each frame without an upscaler, for testing the motion vectors (the picture shakes). The temporal upscaler (Upscaler) jitters by itself.")]
-         public bool CameraJitter { get; set; } = false;
-
-         /// <summary>
-         /// The temporal upscaler (UPSCALING_PLAN.md): Off = RenderScale and the plain upscale, SMAA as set; FSR = AMD's
-         /// FSR (FSR 4 on Radeon RX 9000, FSR 3.1 on any other GPU); DLSS = NVIDIA's (GeForce RTX); Auto = DLSS where it
-         /// runs, else FSR. Each draws at <see cref="UpscaleMode"/>'s size with the camera jittered, its own
-         /// anti-aliasing in SMAA's place. One whose DLLs or GPU are missing falls back to the other (DLSS to FSR), or Off.
-         /// </summary>
-         [System.ComponentModel.Description("Temporal upscaler: Off uses Render Scale and a plain upscale; FSR (AMD, any GPU) and DLSS (NVIDIA RTX) draw at the Upscale Mode's size and rebuild the picture over frames, anti-aliasing included; Auto takes DLSS where it runs, else FSR.")]
-         public UpscalerKind Upscaler
-         {
-             get => _upscaler;
-             set
-             {
-                 if (value == _upscaler) return;
-                 _upscaler = value;
-                 Graphics.RenderView.ResizePipelines();
-             }
-         }
-         private UpscalerKind _upscaler = UpscalerKind.Off;
-
-         /// <summary>
-         /// The temporal upscaler's render size: Native AA draws at the view's size (anti-aliasing only), Quality at
-         /// 1/1.5 of it each way, Balanced 1/1.7, Performance 1/2, Ultra Performance 1/3.
-         /// </summary>
-         [System.ComponentModel.Description("Size the temporal upscaler draws at: Native AA = the view's size (anti-aliasing only), Quality 67 %, Balanced 59 %, Performance 50 %, Ultra Performance 33 % each way.")]
-         public UpscaleQuality UpscaleMode
-         {
-             get => _upscaleMode;
-             set
-             {
-                 if (value == _upscaleMode) return;
-                 _upscaleMode = value;
-                 Graphics.RenderView.ResizePipelines();
-             }
-         }
-         private UpscaleQuality _upscaleMode = UpscaleQuality.Quality;
-
-         /// <summary>FSR's own sharpening of its picture, 0 none to 1 the most. DLSS has none (NVIDIA took it out in 2.5.1).</summary>
-         [ValueRange(0f, 1f)]
-         [System.ComponentModel.Description("Sharpening FSR adds to its picture: 0 = none, 1 = the most. DLSS has no sharpening.")]
-         public float UpscaleSharpness { get; set; } = 0f;
-
-         /// <summary>
-         /// Gives the temporal upscaler the reactive mask the OIT pass writes (OrderIndependentTransparency.ReactiveMask):
-         /// FSR's reactive mask, DLSS's bias-current-colour mask. Off only to compare.
-         /// </summary>
-         [System.ComponentModel.Description("Tells FSR and DLSS where particles, trails and vfx are, so they trust this frame there instead of smearing them from the last. Needs Transparency Moments or Weighted Blended. Off only to compare.")]
-         public bool UpscaleReactiveMask { get; set; } = true;
-
-         public bool ShowGrid { get; set; } = true;                      // Show editor grid in scene view
-         public bool ShowSystemGizmos { get; set; } = true;              // Markers systems draw in the scene view whatever is selected (Systems.Gizmos)
-
-        [Category("Culling")]
-         public bool FreezeFrustum { get; set; } = false;                   // F3 - Freeze culling frustum
-         public bool DisableHiZ { get; set; } = false;                      // F6 - Disable Hi-Z occlusion
-         public bool DisableDepthSort { get; set; } = true;                 // GPU doesn't order instances within a draw call — sort has no visual effect
-
-         /// <summary>
-         /// Batches whose effect has DepthPrepass and Shade passes (gbuffer_foliage) write their depth before every
-         /// opaque batch, alpha test only, and then shade with an Equal depth test: one G-buffer shader run per pixel
-         /// instead of one per leaf layer.
-         /// </summary>
-         public bool DepthPrepass { get; set; } = true;
-
-         /// <summary>
-         /// Global LOD distance scale. Default 1.0. Linear: 2.0 doubles every LOD and cull distance.
-         /// Higher = LODs stay high-detail longer (quality). Lower = transition sooner (performance).
-         /// Multiplied with per-mesh Mesh.LODBias.
-         /// </summary>
-         [ValueRange(0.1f, 20.0f)]
-         public float LODScale { get; set; } = 1.0f;
-
-         /// <summary>
-         /// Where an impostor takes its mesh's place (Graphics.Impostors, Impostor.SharpTerm): from the distance at which
-         /// a texel of its picture covers this many pixels of the view. The mesh's LODs that would start further out are
-         /// never drawn. Lower = the mesh stays longer (more of its LODs in use, more triangles); higher = the impostor
-         /// takes over nearer and shows softer there. A change makes every world cell owner's rings and far forms again.
-         /// </summary>
-         [ValueRange(0.25f, 6.0f)]
-         [System.ComponentModel.Description("Pixels a texel of an impostor's picture may cover: from the distance where it does, the impostor is drawn in place of the mesh and the mesh's coarser LODs are never used. Lower keeps the mesh longer; higher hands over nearer and softer.")]
-         public float ImpostorTexelPixels
-         {
-             get => _impostorTexelPixels;
-             set
-             {
-                 float pixels = float.IsFinite(value) ? Math.Clamp(value, 0.25f, 6f) : 1.5f;
-                 if (pixels == _impostorTexelPixels) return;
-                 _impostorTexelPixels = pixels;
-                 Graphics.Impostors.TermsChanged(rings: true);
-             }
-         }
-         private float _impostorTexelPixels = 1.5f;
-
-         /// <summary>
-         /// An impostor that is turned freely (a rock) is drawn on the sides of its own bounding box that face the
-         /// viewer, with the box's depth as the nearest its surface can be: the GPU drops the pixels behind the terrain
-         /// and nearer rock before they are shaded, and the rest are far fewer than a quad as wide as its bounding
-         /// sphere has (Graphics.FarForest, gbuffer_impostor.fx FarForestBox). Off: on that quad, every pixel of it
-         /// shaded, as before 2026-11-30; the same picture, kept for comparing the two.
-         /// </summary>
-         [System.ComponentModel.Description("Rock impostors are drawn on the viewer's side of their bounding box, so pixels behind the terrain or beside the rock are never shaded. Off draws each on one quad round its bounding sphere: the same picture at several times the GPU time on a dressed mountain.")]
-         public bool ImpostorBoxes
-         {
-             get => _impostorBoxes;
-             set
-             {
-                 if (value == _impostorBoxes) return;
-                 _impostorBoxes = value;
-                 World.WorldCells.Forest.DescribeAgain();
-             }
-         }
-         private bool _impostorBoxes = true;
-
-         /// <summary>
-         /// The area samplers of the PCG generators about to run are worked out side by side on the workers before
-         /// their graphs run (PCG.PCGAhead), 64 generators at a time. Off: each graph samples in its own run, one
-         /// generator after another, as before 2026-12-01; the same scene, kept for comparing the two.
-         /// </summary>
-         [System.ComponentModel.Description("PCG area samplers of the next 64 generators are worked out together on all cores before their graphs run. Off samples them one generator at a time, as before; the scene is the same either way.")]
-         public bool PcgSamplersAhead { get; set; } = true;
-
-         /// <summary>
-         /// Seconds an instance takes to crossfade from one LOD to the next (dithered, for effects that declare LodFade:
-         /// InstanceBatch, lod_fade.hlsli). 0 = switch at once.
-         /// </summary>
-         [ValueRange(0f, 2f)]
-         public float LodFadeTime { get; set; } = 0.4f;
-
-         /// <summary>
-         /// Mesh batches of effects whose vertex shaders read IndexedDraw (Effect.DrawsIndexed) draw through the input
-         /// assembler with the mesh's index buffer (GraphicsDevice.IndexedCommandSignature): a vertex shared by several
-         /// triangles is shaded once instead of once per corner. Camera, sun cascades, point light faces, sky captures and
-         /// the cover map; in the camera's draws a part with a mirrored instance in view stays pulled. Off = every draw
-         /// pulls its indices in the vertex shader (the bindless DrawInstanced path). Since 2026-10-23.
-         /// </summary>
-         public bool IndexedDraws { get; set; } = true;
-
-         /// <summary>
-         /// Metres round the camera in which a terrain's heights are at full detail (level 0 pages); twice and four times
-         /// that the next two levels, coarser beyond (TerrainHeightResidency, TERRAIN_PAGES_PLAN.md 5a). 0 = every level 0
-         /// page stays in the height pool. 4096 by default since 5c (2026-11-08), when the paint, the decoration control and
-         /// the decorations' normals came to pages or the heights round the camera: until then they were baked whole-map
-         /// from the pool and would have read coarse heights away from the camera.
-         /// </summary>
-         [Category("Terrain")]
-         [ValueRange(0f, 16384f)]
-         [System.ComponentModel.Description("Metres round the camera where the terrain's heights are at full detail; twice and four times that the next two levels, coarser beyond. 0 = every height page stays loaded.")]
-         public float TerrainDetailRadius { get; set; } = 4096f;
-
-         /// <summary>Height pages uploaded into the pool in a frame while a terrain streams (TerrainDetailRadius above 0).</summary>
-         [ValueRange(1, 256)]
-         [System.ComponentModel.Description("Height pages uploaded to the GPU per frame while the heights stream round the camera (TerrainDetailRadius above 0).")]
-         public int TerrainPageUploadsPerFrame { get; set; } = 16;
-
-         /// <summary>
-         /// Paint pages (the layers' blend weights, 256 texels a side) a side of the window round the camera at every level,
-         /// each level's pages twice the last's size (TerrainMapResidency, TERRAIN_PAGES_PLAN.md 5b): the paint is baked
-         /// from the stamps as pages arrive. 0 = every level 0 page in the pool, the whole map at full paint as before 5b.
-         /// 3 by default since 2026-11-08 (5 before): full paint at least a page past the camera every way (256 m at 1 texel
-         /// a metre), which the user found looks the same as 5 on TestWorld (193 → ~105 MB there). Odd numbers: an even one
-         /// reaches as far as the odd one below it with more slots, and 1 is only the camera's own page.
-         /// </summary>
-         [ValueRange(0, 32)]
-         [System.ComponentModel.Description("Paint pages (the layers' blend weights, 256 texels each) a side round the camera at every level, coarser further out; use an odd number (3: full detail at least a page past the camera every way). 0 = every page of the whole map at full detail.")]
-         public int TerrainPaintPages { get; set; } = 3;
-
-         /// <summary>Paint baked in a frame as pages arrive or change away from the camera's own window, in level 0 pages'
-         /// worth: a coarser page samples each texel 16 times, so it costs 16 and is baked over several frames, shown once
-         /// whole (TerrainMapResidency). The level 0 pages an edit touches near the camera bake at once. Whole pages a frame
-         /// (until 2026-11-08) stalled a flight over TestWorld: four coarse pages were 16-25 ms of GPU in one frame.</summary>
-         [ValueRange(1, 64)]
-         [System.ComponentModel.Description("Paint baked per frame as pages come into range or after an edit away from the camera, in full-detail pages' worth: a coarser page costs 16 and is spread over several frames. Near pages an edit touches bake at once.")]
-         public int TerrainPaintBakesPerFrame { get; set; } = 4;
-
-         /// <summary>
-         /// Decoration control pages (the top 8 decorators per metre, 256 a side) a side of the window round the camera at every
-         /// level (TerrainMapResidency, TERRAIN_PAGES_PLAN.md 5c): full detail where plants are spawned, coarser beyond for the
-         /// sward's colour on the far ground. 0 = every level 0 page, the whole map as before 5c. 3 by default since
-         /// 2026-11-09 (5 before): full detail at least a page past the camera every way (256 m), past the 120-140 m the
-         /// plants are drawn to; the far sward and the fields from 500 m looked the same as at 5 (TestWorld 213 -> ~110 MiB).
-         /// Odd numbers, as <see cref="TerrainPaintPages"/>.
-         /// </summary>
-         [ValueRange(0, 32)]
-         [System.ComponentModel.Description("Decoration pages (which plants grow where, one texel a metre, 256 each) a side round the camera at every level, coarser further out; use an odd number (3: full detail at least a page past the camera every way, beyond where plants are drawn). 0 = every page of the whole map at full detail.")]
-         public int TerrainDecoPages { get; set; } = 3;
-
-         /// <summary>Decoration control baked in a frame as pages arrive or change away from the camera's own window, in level
-         /// 0 pages' worth, as <see cref="TerrainPaintBakesPerFrame"/>: a coarser page costs 16 and is spread over frames.</summary>
-         [ValueRange(1, 64)]
-         [System.ComponentModel.Description("Decoration pages baked per frame as they come into range or after an edit away from the camera, in full-detail pages' worth: a coarser page costs 16 and is spread over several frames.")]
-         public int TerrainDecoBakesPerFrame { get; set; } = 4;
-
-         /// <summary>
-         /// Metres round each viewer (Vicinity.Viewers, else the main camera) within which the terrain has collision: a height
-         /// field per page, cooked on workers as pages come in range, dropped a quarter further out (TERRAIN_PAGES_PLAN.md 5c).
-         /// 0 = every page, as before 5c.
-         /// </summary>
-         [ValueRange(0f, 16384f)]
-         [System.ComponentModel.Description("Metres round each viewer (the player, else the camera) within which the terrain has collision; pages are cooked as they come in range and dropped a quarter further out. 0 = collision everywhere.")]
-         public float TerrainCollisionRadius { get; set; } = 1024f;
-
-         /// <summary>
-         /// World cells (<see cref="Freefall.World.WorldCells"/>): a generator's cells are entities within this many
-         /// metres of a viewer, the "A" of WORLD_CELLS_PLAN.md.
-         /// </summary>
-         [Category("World Cells")]
-         [ValueRange(16f, 2048f)]
-         [System.ComponentModel.Description("Metres from a viewer (the player, else the camera) within which the cells of a generator with Cells on are entities, with their colliders and scripts; they go again 15 % further out. Past it they are drawn as instances, without entities.")]
-         public float WorldCellsNear { get; set; } = 200f;
-
-         /// <summary>Time a frame for making and dropping cells' entities and instances (at least one a frame).</summary>
-         [ValueRange(0.1f, 50f)]
-         [System.ComponentModel.Description("Milliseconds a frame for making and dropping the world cells' entities and instances; at least one cell is done each frame whatever it takes.")]
-         public float WorldCellsBudgetMs { get; set; } = 2f;
-
-         /// <summary>
-         /// Near cells' copies kept for reuse when their cell goes (WorldCells, "Parked copies"): a cell coming near takes
-         /// them instead of making new ones, so moving about makes no garbage. ~1 KB each while parked.
-         /// </summary>
-         [ValueRange(0f, 1000000f)]
-         [System.ComponentModel.Description("How many of the world cells' copies are kept, hidden and not drawn, for the next cells that come near, instead of being made again (about 1 KB each). Past it they are destroyed when their cell goes. 0 = none kept.")]
-         public int WorldCellsParkedMax { get; set; } = 100000;
-
-         /// <summary>
-         /// Characters are posed less often the smaller they are on screen and when out of view, and not at all
-         /// once too small to be drawn (AnimatorSystem). Off = every character every frame.
-         /// </summary>
-         [Category("Animation")]
-         public bool PoseBySize { get; set; } = true;
-
-         [Category("Shadows")]
-         public bool EnableShadows { get; set; } = true;
-
-         /// <summary>
-         /// Cascades after the first leave out casters whose bounding sphere spans fewer of that cascade's
-         /// shadow-map texels than this (diameter): far out a small thing darkens a texel or two, which
-         /// screen-space shadows already give it. 0 = every caster in every cascade.
-         /// </summary>
-         [ValueRange(0f, 16f)]
-         public float ShadowMinCasterTexels { get; set; } = 4f;
-
-         /// <summary>
-         /// Receiver-mask caster culling (ShadowReceivers): a cascade entry whose caster lies deeper than every
-         /// visible receiver under its footprint darkens nothing on screen. On = such entries are left out of the
-         /// cascades; Count = the receiver pass only counts them (engine_stats: sunShadowReceivers).
-         /// </summary>
-         public ShadowReceiverCulling ShadowReceiverCulling { get; set; } = ShadowReceiverCulling.On;
-
-         /// <summary>
-         /// Per batch, how many sun cascades each caster is drawn into and the triangles per cascade (engine_stats:
-         /// sunShadowReceivers.casters). Needs ShadowReceiverCulling Count or On; counting costs a little, so off by default.
-         /// </summary>
-         public bool ShadowCasterStats { get; set; } = false;
-
-         /// <summary>
-         /// Each sun cascade draws a caster at the detail the camera would draw it at from the distance where one screen
-         /// pixel spans one of the cascade's texels, never finer than the camera's LOD and never culled
-         /// (cull_instances.hlsl CascadeLodSteps). Off = every cascade draws the camera's LOD. Since 2026-10-23.
-         /// </summary>
-         public bool ShadowLodPerCascade { get; set; } = false;
-         public bool UseAdaptiveSplits { get; set; } = true;                // F4 - SDSM adaptive cascade splits
-
-         /// <summary>
-         /// The sun's cascades (at most DirectionalLight.MaxCascades, the slices of the shadow array). Six since
-         /// 2026-10-18: with SDSM reaching the farthest shadowed receiver, four left the trees 100-500 m out in a
-         /// cascade with 1.5 m texels; the receiver culling keeps the extra cascades cheap.
-         /// </summary>
-         [ValueRange(1, 6)]
-         public int ShadowCascadeCount { get; set; } = 6;
-
-         /// <summary>
-         /// The farthest the sun's cascades ever reach. SDSM analyses the depth only up to the farthest receiver a
-         /// visible caster can shade (its shadow's length at this sun height), at least 128 m; this only caps that
-         /// (and with it what the last cascade draws). It was a 300 m cut until 2026-10-18, because pixels past the
-         /// shadows pushed the percentile splits out.
-         /// </summary>
-         [ValueRange(100f, 4000f)]
-         public float MaxShadowDistance { get; set; } = 2000f;
-
-         /// <summary>
-         /// Point lights that get a shadow each frame, at night: every point light in view whose sphere is at least
-         /// 32 px in radius on screen competes, ranked on the GPU by brightness times the screen share of its sphere,
-         /// lower when its centre is hidden (LocalShadows). Fewer when the atlas is full. 0 = none.
-         /// </summary>
-         [Category("Point Light Shadows")]
-         [ValueRange(0, 32)]
-         public int MaxShadowedPointLights { get; set; } = 12;
-
-         [Category("Screen-Space Shadows")]                                 // Bend Studio technique
-         public bool EnableScreenSpaceShadows { get; set; } = true;
-
-         [ValueRange(0.001f, 0.2f)]
-         public float SSSSurfaceThickness { get; set; } = 0.005f;
-
-         [ValueRange(0.005f, 0.1f)]
-         public float SSSBilinearThreshold { get; set; } = 0.02f;
-
-         [ValueRange(1f, 8f)]
-         public float SSSShadowContrast { get; set; } = 2.0f;
-
-         /// <summary>
-         /// Point lights that also get screen-space shadows: the highest ranked of the shadowed ones, each traced
-         /// within its sphere's rectangle on screen. They carry what the atlas cannot resolve, grass blades and
-         /// flowers. 0 = only the sun has them.
-         /// </summary>
-         [ValueRange(0, 4)]
-         public int ScreenShadowedPointLights { get; set; } = 4;
-
-         [Category("Ambient Occlusion")]                                    // GTAO (spatial-only, no TAA)
-         public bool EnableGTAO { get; set; } = true;
-
-         [ValueRange(0.1f, 4f)]
-         public float GTAORadius { get; set; } = 1.0f;                      // World-space radius (meters)
-
-         [ValueRange(0f, 1f)]
-         public float GTAOIntensity { get; set; } = 1.0f;
-
-         [ValueRange(0f, 1f)]
-         public float GTAODirectStrength { get; set; } = 0.5f;              // AO applied to direct light (0 = ambient only, physically correct)
-
-         /// <summary>
-         /// The sky's light reflected by opaque surfaces (composition_cs.hlsl): the sky probe in the mirror direction at the
-         /// surface's roughness, the environment BRDF, the sky visibility and AO. Wet stone and puddles show the sky with it.
-         /// </summary>
-         public bool AmbientSpecular { get; set; } = true;
-
-         /// <summary>
-         /// Screen-space reflections on surfaces smoother than roughness 0.45 (ssr_cs.hlsl, half resolution): puddles and
-         /// soaked flat ground mirror the houses and the lanterns; where a ray finds nothing the sky probe stays. Needs
-         /// AmbientSpecular. Lakes and rivers too (water.fx, through WaterReflections' depth pyramid): the banks, the
-         /// mountains and the clouds in the water, broken by its ripples.
-         /// </summary>
-         public bool ScreenSpaceReflections { get; set; } = true;
-
-         /// <summary>
-         /// The falling rain and snow past the near particles (precipitation_layers_cs.hlsl): layers of streaks and flakes
-         /// from 10 to 70 m, cut by the scene's depth and kept off covered places, so the fall has depth, not specks round
-         /// the camera alone.
-         /// </summary>
-         public bool PrecipitationLayers { get; set; } = true;
-
-         /// <summary>
-         /// The rain as a field (Graphics.RainField): a lattice of drops fixed in the world that the camera moves through,
-         /// in boxes round it, with the splashes and the rings on the water where those drops strike. Off: the rain
-         /// emitters an EnvironmentController drives and the far layers' rain, as before 2026-11-28.
-         /// </summary>
-         [System.ComponentModel.Description("Rain as a field of drops fixed in the world round the camera, with splashes and rings where they strike. Off: the scene's rain emitters and the far layers")]
-         public bool RainField { get; set; } = true;
-
-         /// <summary>The rain field's boxes round the camera, each three times the one inside it (1-4).</summary>
-         [System.ComponentModel.Description("Rain field: boxes of drops round the camera, each three times the size of the one inside it and holding as many drops (1-4)")]
-         public int RainFieldCascades { get; set; } = 3;
-
-         /// <summary>Drops in each of the rain field's boxes in the heaviest rain.</summary>
-         [System.ComponentModel.Description("Rain field: drops in each box in the heaviest rain")]
-         public int RainFieldDrops { get; set; } = 49152;
-
-         /// <summary>Half the width of the rain field's first box, metres.</summary>
-         [System.ComponentModel.Description("Rain field: half the width of the box nearest the camera, in metres")]
-         public float RainFieldExtent { get; set; } = 10f;
-
-         /// <summary>The height of the rain field's first box, metres.</summary>
-         [System.ComponentModel.Description("Rain field: the height of the box nearest the camera, in metres")]
-         public float RainFieldHeight { get; set; } = 16f;
-
-         /// <summary>Every this-many-th drop of the rain field throws up a splash where it strikes (0 = no splashes).</summary>
-         [System.ComponentModel.Description("Rain field: every this-many-th drop throws up a splash where it strikes (0 = none)")]
-         public int RainSplashEvery { get; set; } = 3;
-
-         /// <summary>How high a rain splash's jet throws its bead, metres (each splash 65-120 % of it).</summary>
-         [System.ComponentModel.Description("Rain field: how high a splash's jet throws its bead, in metres")]
-         public float RainSplashSize { get; set; } = 0.07f;
-
-         /// <summary>Seconds a rain splash on water lasts (on hard ground half).</summary>
-         [System.ComponentModel.Description("Rain field: seconds a splash on water lasts (half as long on hard ground)")]
-         public float RainSplashLife { get; set; } = 0.34f;
-
-         /// <summary>
-         /// The snow as a field (Graphics.SnowField): a lattice of flakes fixed in the world that the camera moves through,
-         /// in boxes round it, swaying and carried by the whole wind, ending on what they fall onto. Off: the snow emitter an
-         /// EnvironmentController drives and the far layers' snow, as before 2026-11-29.
-         /// </summary>
-         [System.ComponentModel.Description("Snow as a field of flakes fixed in the world round the camera, carried by the whole wind (a blizzard flies nearly level). Off: the scene's snow emitter and the far layers")]
-         public bool SnowField { get; set; } = true;
-
-         /// <summary>The snow field's boxes round the camera, each three times the one inside it (1-4).</summary>
-         [System.ComponentModel.Description("Snow field: boxes of flakes round the camera, each three times the size of the one inside it and holding as many flakes (1-4)")]
-         public int SnowFieldCascades { get; set; } = 3;
-
-         /// <summary>Flakes in each of the snow field's boxes in the heaviest snow.</summary>
-         [System.ComponentModel.Description("Snow field: flakes in each box in the heaviest snow")]
-         public int SnowFieldFlakes { get; set; } = 65536;
-
-         /// <summary>Half the width of the snow field's first box, metres.</summary>
-         [System.ComponentModel.Description("Snow field: half the width of the box nearest the camera, in metres")]
-         public float SnowFieldExtent { get; set; } = 8f;
-
-         /// <summary>The height of the snow field's first box, metres.</summary>
-         [System.ComponentModel.Description("Snow field: the height of the box nearest the camera, in metres")]
-         public float SnowFieldHeight { get; set; } = 12f;
-
-         /// <summary>
-         /// The camera in the water (Graphics.Underwater, underwater_cs.hlsl): what it sees fades into the water's own
-         /// light with the distance, things down there take less light the deeper they lie, and a waterline runs across the
-         /// picture where the eye is half in. Off, the water is only seen from above.
-         /// </summary>
-         [System.ComponentModel.Description("The camera under water: the view fades into the water's colour with distance, light dims with depth and a waterline shows when the eye is half in")]
-         public bool Underwater { get; set; } = true;
-
-         /// <summary>The sunlight's play on what lies under the water, seen from in it: 0 = none, 1 = as bright as the sun's share there.</summary>
-         [ValueRange(0f, 2f)]
-         [System.ComponentModel.Description("Caustics under water: how strongly the sunlight focused by the waves plays over things below the surface (0 = none)")]
-         public float UnderwaterCaustics { get; set; } = 0.8f;
-
-         /// <summary>Under water, the sunlight's shafts from the surface down through the water (underwater_cs.hlsl): 0 = none.</summary>
-         [ValueRange(0f, 2f)]
-         [System.ComponentModel.Description("Light shafts under water: how strongly the sunlight shows in the water itself, in shafts from the rippled surface (0 = none)")]
-         public float UnderwaterShafts { get; set; } = 1f;
-
-         /// <summary>
-         /// Under water, the specks that float in it (underwater_cs.hlsl CSMotes): drawn by the underwater pass from a grid of
-         /// cells fixed in the world round the camera, carried by the waves and lit by the light under them. 0 = none.
-         /// </summary>
-         [ValueRange(0f, 3f)]
-         [System.ComponentModel.Description("Specks floating in the water round the eye under water: how many (0 = none). They sway with the waves and glint in the light shafts")]
-         public float UnderwaterMotes { get; set; } = 1f;
-
-         /// <summary>
-         /// Ripples round the camera on lakes, rivers and the sea (Graphics.WaterRipples): what moves in the water stirs them
-         /// (swimmers, waders), into rings and wakes. Off, the water takes no notice of what goes through it.
-         /// </summary>
-         [System.ComponentModel.Description("Ripples on the water round the camera: swimmers and waders leave rings and wakes")]
-         public bool WaterRipples { get; set; } = true;
-
-         /// <summary>
-         /// Grass and plants round the camera pushed aside by the bodies that go through them (Graphics.GrassBending): a
-         /// character's or an animal's capsule lays them over the way it moves and out from its sides, and they spring
-         /// back behind it. Off, the plants take no notice of what walks through them.
-         /// </summary>
-         [System.ComponentModel.Description("Grass and plants round the camera pushed aside by characters and animals walking through them")]
-         public bool GrassBending { get; set; } = true;
-
-         [ValueRange(0.5f, 4f)]
-         public float GTAOPower{ get; set; } = 1.5f;                       // Visibility exponent (higher = darker)
-
-         [ValueRange(1, 8)]
-         public int GTAOSlices { get; set; } = 4;                           // Horizon slices per pixel (quality vs cost)
-
-         /// <summary>
-         /// Trace and denoise AO at half resolution, then upsample it depth-aware to the screen. At 3 slices it shimmered
-         /// in motion; at 8 slices the user found it looks great and stays cheap, so on by default (2026-10-16).
-         /// </summary>
-         public bool GTAOHalfResolution { get; set; } = true;
-
-         [Category("Displacement")]                                      // Screen-Space Displacement Mapping (SSDM)
-         public bool EnableSSDM { get; set; } = true;
-         public bool UseSSDMPyramid { get; set; } = true;
-
-         [ValueRange(0f, 30f)]
-         public float SSDMHeightScale { get; set; } = 1f;
-
-         [ValueRange(1f, 128f)]
-         public float PixelErrorThreshold { get; set; } = 128.0f;
-
-         /// <summary>
-         /// Where a mesh cuts into the ground or another mesh, it takes on the look of what it meets near the seam, by its
-         /// material's BlendRadius (Graphics.MeshBlendPass). Materials without one keep their hard cuts.
-         /// </summary>
-         [Category("Mesh Blending")]
-         [System.ComponentModel.Description("Soften where meshes cut into the ground and into each other: near the seam a mesh takes on the look of what it meets, as far as its material's Blend Radius (materials without one keep a hard cut)")]
-         public bool MeshBlending { get; set; } = true;
-
-         /// <summary>
-         /// A blend's reach from its seam on screen at most (pixels of the render size); up close it narrows past this. At 96
-         /// the band was capped on screen from a few metres in, so it grew with the distance until it reached its radius;
-         /// at 256 a 0.2-0.3 m radius keeps its width in metres to about a metre from the camera (user, 2026-11-25).
-         /// </summary>
-         [ValueRange(8, 256)]
-         [System.ComponentModel.Description("How far from its seam a blend reaches on screen at most, in pixels: closer than where the radius fills this much of the screen, the band narrows to it")]
-         public int MeshBlendMaxPixels { get; set; } = 256;
-
-         [Category("Fog")]
-         public bool Fog { get; set; } = true;                              // Aerial perspective: the atmosphere and its ground fog between camera and scene (Graphics.Atmosphere)
-         // With Fog: the air near the camera as a froxel volume lit with the sun's and the moon's shadows (cascades,
-         // clouds, terrain) and the sky's light only where the sky is seen: shafts of light through trees and windows,
-         // dark air in rooms and caves (Graphics.VolumetricFog). Off: the aerial perspective volume all the way, unshadowed.
-         public bool VolumetricFog { get; set; } = true;
-         // Metres of view depth the volume covers; the aerial perspective volume goes on past it. Longer reaches further
-         // with the shafts but makes each of its 64 slices deeper.
-         [ValueRange(32f, 512f)]
-         public float VolumetricFogRange { get; set; } = 128f;
-
-         // Volumetric clouds (Graphics.Clouds, VOLUMETRIC_CLOUDS_PLAN.md): the cloud field baked round the camera and
-         // marched per view; the sky, the probe, the cloud shadows and the air take them. Off: the 2D cloud layer.
-         [Category("Clouds")]
-         public bool VolumetricClouds { get; set; } = true;
-         // March every texel of the clouds every frame (captures, A/B) instead of one of each 2×2 block and the history
-         public bool VolumetricCloudsFullRate { get; set; } = false;
-
-         // How coarse the cloths' particles are (ClothSystem, ClothMesh.Level): 0 = every cloth all its particles;
-         // 1 and 2 = every cloth forced to about a quarter and a sixteenth of them, to judge that level up close;
-         // 3 = by its size on screen. 0 until levels 1 and 2 hold up close (they mangled the flags, 2026-11-19).
-         [Category("Cloth")]
-         public int ClothParticleLevel { get; set; } = 0;
-
-         // Camera exposure as EV100: light in physical units (lux, cd/m²) times 1 / (1.2 · 2^EV) is what the
-         // tonemapper sees; higher = darker image. Auto: metered from the scene each frame (Graphics.AutoExposure).
-         // Off: ExposureEV, which the captures lock (13.36 = Atmosphere.ReferenceEV shows light sources in the
-         // engine's older units exactly as before).
-         // The sky's ambient light reaches only as much of a surface as sees the sky past the terrain (a cave under a
-         // hill gets none: sky_common.fx SkyVisibility). Off: every surface gets the whole sky (before stage 4).
-         [Category("Ambient")]
-         public bool SkyVisibility { get; set; } = true;
-         // With SkyVisibility: the meshes round the camera shade the sky too (walls, roofs, tree crowns; a room is lit
-         // only through its door and windows), from depth maps drawn from 16 directions of the sky (SkyCapture).
-         // Off: only the terrain shades it.
-         public bool SkyCaptures { get; set; } = true;
-         // With SkyCaptures: the least share of the sky's ambient light a place the meshes cover keeps, a stand-in for
-         // daylight bouncing in through doors and windows (a room without a lamp was black at noon). Caves under the
-         // terrain do not get it.
-         public float SkyCaptureBounce { get; set; } = 0.04f;
-         // The ambient light and glass's sky reflections from the sky probe: a cubemap of the sky, the clouds and the lit
-         // ground round the camera every frame, its SH9 for the ambient (SkyProbe). Off: the sky above, the ground below,
-         // lerped by the normal (stages 1-3).
-         public bool SkyProbe { get; set; } = true;
-
-         [Category("Exposure")]
-         public bool AutoExposure { get; set; } = true;
-
-         [ValueRange(-6f, 20f)]
-         public float ExposureEV { get; set; } = Graphics.Atmosphere.ReferenceEV;
-
-         // EV added to the metering, + = brighter. The metering puts the scene's average at the standard 12.5 % grey
-         // (K = 12.5), darker than this engine's look was tuned at: the default brings a sunny noon back to ~EV 13.4.
-         [ValueRange(-4f, 6f)]
-         public float ExposureCompensation { get; set; } = 1.35f;
-
-         // The exposure follows the light where the camera is (an incident meter there: the sun past the terrain,
-         // the meshes and the clouds, the sky the place sees, the lamps near it), so turning round in the same shade
-         // keeps the shade as bright. The screen's own metering may move it this many EV either way (softly): a
-         // sunlit mountain seen from the shade still darkens the image a little. 8 or more = the screen alone, as
-         // before 2026-10-18 (the shade looked dark facing the sunlit slope and like a sunny meadow turned away).
-         [ValueRange(0f, 8f)]
-         public float ExposureScreenRange { get; set; } = 1f;
-
-         // The same toward a darker image, when the frame is brighter than the light at the camera (sunlit land seen from
-         // the shade of a tree or a cloud): by ExposureScreenRange alone the sunlit part burnt out, exposed for the shade.
-         // The eye adapts to a bright view fast. Never less than ExposureScreenRange. 3 = the user's pick (2026-10-22, from
-         // 1/2/3/4 in a tree's deep shade facing a sunny meadow: at 2 the meadow was still bleached).
-         [ValueRange(0f, 8f)]
-         public float ExposureScreenRangeDarken { get; set; } = 3f;
-
-         // Dim light: below ExposureDimLightEV (the metered EV100 before compensation; a clear noon meters ~14.8, an
-         // overcast one ~14) the exposure follows the scene only partly. Of each EV the scene loses there, this share
-         // still darkens the image, so dusk reads darker than day and a moonlit night darker than dusk; 0 = the eye
-         // adapts fully (dusk as bright as noon until ExposureMinEV, then a sudden fall to black).
-         [ValueRange(0f, 1f)]
-         public float ExposureDimLightDarkening { get; set; } = 0.3f;
-
-         [ValueRange(0f, 16f)]
-         public float ExposureDimLightEV { get; set; } = 12f;
-
-         // A passing cloud's shade: the exposure adapts to the clouds round the camera (their mean over 16 km), and of
-         // each EV the camera's own spot is darker than that this share stays in the image (a spot brighter than the
-         // mean, in the sun under broken cumulus, adapts fully). 0 = it adapts to every cloud's shadow (the shade as
-         // bright as the sun, flat and grey); an even overcast is its own mean and adapts fully whatever this is.
-         [ValueRange(0f, 1f)]
-         public float ExposureCloudShadeKeep { get; set; } = 0.5f;
-
-         // The darkest and brightest the auto exposure goes: how bright a moonless night may get (MinEV) is a choice
-         [ValueRange(-8f, 20f)]
-         public float ExposureMinEV { get; set; } = -1f;
-
-         [ValueRange(-8f, 20f)]
-         public float ExposureMaxEV { get; set; } = 16f;
-
-         // Adaptation rates (1/s, of the remaining EV difference): up = toward a darker image (into the light, fast),
-         // down = toward a brighter one (into the dark, slow, as the eye)
-         [ValueRange(0.05f, 20f)]
-         public float ExposureSpeedUp { get; set; } = 3f;
-
-         [ValueRange(0.05f, 20f)]
-         public float ExposureSpeedDown { get; set; } = 1f;
-
-         // How far the eye adapts to light sources (emissive materials, flames, embers, VFX glow) in the dark: below
-         // EV 13.36 (Atmosphere.ReferenceEV, a sunny noon) their pre-exposure follows the camera's only by 1 - this.
-         // 0 = physically (a 40000-nit flame blows out white at night), 1 = they look at night as at noon. 0.8 is the
-         // user's pick (2026-10-18): flames and lantern glass a little hotter than with 1. Graphics.Atmosphere.EmissiveExposure.
-         [ValueRange(0f, 1f)]
-         public float EmissiveAdaptation { get; set; } = 0.8f;
-
-         [Category("Bloom")]
-         public bool EnableBloom { get; set; } = true;
-
-         [ValueRange(0f, 5f)]
-         public float BloomThreshold { get; set; } = 0f;
-
-         [ValueRange(0f, 1f)]
-         public float BloomSoftKnee { get; set; } = 0.3f;
-
-         [ValueRange(0f, 2f)]
-         public float BloomIntensity { get; set; } = 0.3f;
-
-         // true: BloomIntensity (0-1) is the share of each pixel's light above the threshold that is spread
-         // out; the image keeps its total brightness. false: the bloom is added on top (mip 0 holds the sum of
-         // all mips, so a flat area gains about MipCount × BloomIntensity of its own light).
-         public bool BloomSpreadsLight { get; set; } = true;
-
-         [ValueRange(0.5f, 3f)]
-         public float BloomRadius { get; set; } = 1.0f;
-
-         // The most light one pixel gives the bloom, in the exposed image's units (1 ≈ white): softly capped, L / (1 + L / this).
-         // Daylight seen from a dark cave is thousands of times white, and any share of it spread out was a blinding blob
-         // round the mouth; capped, a bright opening glows like a lamp. 0 = no cap.
-         [ValueRange(0f, 64f)]
-         public float BloomMaxBrightness { get; set; } = 4f;
-
-         [Category("Radiance Cascades")]                                    // Sparse 3D GI
-         public bool EnableRadianceCascades { get; set; } = false;
-
-         [ValueRange(0f, 5f)]
-         public float RCIntensity { get; set; } = 1.0f;
-
-         /// <summary>
-         /// Blades per clump where a terrain decorator variant's distance band draws Blades (grass_blades.fx):
-         /// one clump stands in for one card.
-         /// </summary>
-         [Category("Grass")]
-         [ValueRange(1, 28)]
-         public int GrassBladesPerClump { get; set; } = 24;
-
-         /// <summary>
-         /// Ignore the environment's wind and sway vegetation in OverrideWindStrength / OverrideWindDirection
-         /// instead (Graphics.Wind), for tuning the wind animation without switching presets.
-         /// </summary>
-         [Category("Wind")]
-         public bool OverrideWind { get; set; } = false;
-
-         /// <summary>Wind speed (m/s) while OverrideWind is on.</summary>
-         [ValueRange(0f, 25f)]
-         public float OverrideWindStrength { get; set; } = 6f;
-
-         /// <summary>Direction the wind blows towards (degrees, as EnvironmentPreset) while OverrideWind is on.</summary>
-         [ValueRange(0f, 360f)]
-         public float OverrideWindDirection { get; set; } = 45f;
-
-         /// <summary>
-         /// Set how wet the open surfaces are, how full the rain-filled puddles and how much snow lies, instead of the
-         /// rain and snow building them up and the weather drying and melting them over minutes (Graphics.Weather), for
-         /// tuning the wet and snowy look without waiting.
-         /// </summary>
-         [Category("Weather")]
-         public bool OverrideWeatherSurfaces { get; set; } = false;
-
-         /// <summary>How wet the open surfaces are (0..1) while OverrideWeatherSurfaces is on.</summary>
-         [ValueRange(0f, 1f)]
-         public float OverrideWetness { get; set; } = 1f;
-
-         /// <summary>How full the rain-filled puddles are (0..1) while OverrideWeatherSurfaces is on.</summary>
-         [ValueRange(0f, 1f)]
-         public float OverridePuddleFill { get; set; } = 1f;
-
-         /// <summary>How much snow lies on the open ground (0..1) while OverrideWeatherSurfaces is on.</summary>
-         [ValueRange(0f, 1f)]
-         public float OverrideSnowCover { get; set; } = 0f;
-
-         /// <summary>How frozen the lakes and rivers are (0..1, every WaterBody.Ice) while OverrideWeatherSurfaces is on.</summary>
-         [ValueRange(0f, 1f)]
-         public float OverrideIce { get; set; } = 0f;
-
-         /// <summary>
-         /// How glass, particles, trails and vfx are put together (OrderIndependentTransparency, oit.hlsli). Sorted: each
-         /// kind in its own pass and order, so the ocean and the glass cover what is in front of them. The other two: all
-         /// of them in one accumulation after the water, in any order. Moments by default since 2026-10-28.
-         /// </summary>
-         [Category("Transparency")]
-         public TransparencyMode Transparency { get; set; } = TransparencyMode.Moments;
-
-         /// <summary>A/B: the left half of the screen drawn with TransparencySplitLeft, the right half with Transparency.</summary>
-         public bool TransparencySplit { get; set; } = false;
-
-         public TransparencyMode TransparencySplitLeft { get; set; } = TransparencyMode.Sorted;
-
-         [Category("Debug")]
-         public DebugVizMode DebugVisualizationMode { get; set; } = DebugVizMode.Off; // F5 - Debug viz
-         public int RCDebugSubMode { get; set; } = 1;                       // 0=off, 1=tile lookup, 2=per-level radiance, 3=constant bypass, 4=raw pool readback
-         public bool DisableSeaMask { get; set; } = false;                  // the ocean draws over all ground below sea level again (A/B of SeaMask)
-        [System.ComponentModel.Description(@"The sea ignores the rivers that meet it (WaterBody.MeetsSea): it is not cut at their
-         mouths, keeps its waves and its own look there, and (from the next flood of the sea mask) runs up their beds
-         again: for comparing with and without")]
-        public bool DisableRiverMouths { get; set; } = false;
-        public bool DisableShoreWarp { get; set; } = false;                // the ocean's bands are sampled unwarped at the coast again (A/B of ShoreWarp)
-        [System.ComponentModel.Description(@"The surf reads only the whole terrain's warp (16 m cells on a 16 km terrain), not its
-         pages round the camera at the terrain's own detail (Graphics.SurfPages): for comparing the two")]
-        public bool DisableSurfPages { get; set; } = false;
-        public bool DisableSurfLip { get; set; } = false;                  // no breaking lips (ocean_lip.fx, OceanRenderer): A/B and cost
-        [System.ComponentModel.Description("Ships raise no waves in the sea round the camera (Graphics.WakeWaves, the wake simulation): to compare with and without, or to save its cost.")]
-        public bool DisableShipWaves { get; set; } = false;
-        [System.ComponentModel.Description("How hard a hull presses the sea in the ships' wave simulation (Graphics.WakeWaves): the dent it would sink under itself at rest, per metre of its depth. The wake's height goes with it.")]
-        public float ShipWavePush { get; set; } = 0.4f;
-        [System.ComponentModel.Description("Damping of the ships' waves by their wave number squared (m²/s, Graphics.WakeWaves): higher, the short waves die sooner and the wake is smoother.")]
-        public float ShipWaveViscosity { get; set; } = 0.02f;
-        [System.ComponentModel.Description("Paints the ships' simulated waves over the sea, crests red and troughs blue (full at ±0.3 m), to see the simulation through the sea's own chop.")]
-        public bool ShowShipWaves { get; set; } = false;
-        [System.ComponentModel.Description("The sea keeps its full chop in a ship's track: no calm is left behind a moving hull's stern (Graphics.WakeWaves: the sea's short waves turned down there, the ships' white water fading within a second). To compare with and without.")]
-        public bool DisableWakeCalm { get; set; } = false;
-        [System.ComponentModel.Description("Draws the sea as its old fixed grid, 128 cells a side over the whole ocean (512 m cells in a 65 km sea), instead of the quadtree round the camera: to compare the detail near the eye and the cost.")]
-        public bool OceanUniformGrid { get; set; } = false;
+        // The Settings panel lists these in the order they are declared here, and [Category] works as a header: it opens a
+        // group that runs on until the next [Category]. So a new setting goes inside its group, never after the last one
+        // (2026-12-01: water, rain and snow settings added at the end of a group had landed under Ambient Occlusion), and
+        // every setting carries a Description, which is the panel's tooltip.
+
+        [Category("Display")]
+        [System.ComponentModel.Description("Waits for the screen's refresh before showing each frame: no tearing, and the frame rate is held to the refresh rate. Debug key F9.")]
+        public bool VSync { get; set; } = true;
+
+        /// <summary>
+        /// The share of the view's width and height the scene is drawn at (UPSCALING_PLAN.md): the G-buffer, the
+        /// lights, the composition and the forward passes run at that size, and the picture is scaled up to the view
+        /// before the bloom and the tonemapper. 1 = the view's own size, as before. A change remakes every view's
+        /// targets at the next resize point (RenderView.ResizePipelines).
+        /// </summary>
+        [ValueRange(0.25f, 1.0f)]
+        [System.ComponentModel.Description("Share of the view's width and height the scene is drawn at before it is scaled up to the view (1 = full size; 0.5 = a quarter of the pixels). Used while Upscaler is Off.")]
+        public float RenderScale
+        {
+            get => _renderScale;
+            set
+            {
+                float scale = float.IsFinite(value) ? Math.Clamp(value, 0.25f, 1f) : 1f;
+                if (scale == _renderScale) return;
+                _renderScale = scale;
+                Graphics.RenderView.ResizePipelines();
+            }
+        }
+        private float _renderScale = 1f;
+
+        [Category("Anti-Aliasing & Upscaling")]
+        [System.ComponentModel.Description("Smooths jagged edges in the finished picture (SMAA 1x). Not used while a temporal upscaler runs: FSR and DLSS anti-alias by themselves.")]
+        public bool EnableSMAA { get; set; } = false;
+
+        /// <summary>
+        /// The temporal upscaler (UPSCALING_PLAN.md): Off = RenderScale and the plain upscale, SMAA as set; FSR = AMD's
+        /// FSR (FSR 4 on Radeon RX 9000, FSR 3.1 on any other GPU); DLSS = NVIDIA's (GeForce RTX); Auto = DLSS where it
+        /// runs, else FSR. Each draws at <see cref="UpscaleMode"/>'s size with the camera jittered, its own
+        /// anti-aliasing in SMAA's place. One whose DLLs or GPU are missing falls back to the other (DLSS to FSR), or Off.
+        /// </summary>
+        [System.ComponentModel.Description("Temporal upscaler: Off uses Render Scale and a plain upscale; FSR (AMD, any GPU) and DLSS (NVIDIA RTX) draw at the Upscale Mode's size and rebuild the picture over frames, anti-aliasing included; Auto takes DLSS where it runs, else FSR.")]
+        public UpscalerKind Upscaler
+        {
+            get => _upscaler;
+            set
+            {
+                if (value == _upscaler) return;
+                _upscaler = value;
+                Graphics.RenderView.ResizePipelines();
+            }
+        }
+        private UpscalerKind _upscaler = UpscalerKind.Off;
+
+        /// <summary>
+        /// The temporal upscaler's render size: Native AA draws at the view's size (anti-aliasing only), Quality at
+        /// 1/1.5 of it each way, Balanced 1/1.7, Performance 1/2, Ultra Performance 1/3.
+        /// </summary>
+        [System.ComponentModel.Description("Size the temporal upscaler draws at: Native AA = the view's size (anti-aliasing only), Quality 67 %, Balanced 59 %, Performance 50 %, Ultra Performance 33 % each way.")]
+        public UpscaleQuality UpscaleMode
+        {
+            get => _upscaleMode;
+            set
+            {
+                if (value == _upscaleMode) return;
+                _upscaleMode = value;
+                Graphics.RenderView.ResizePipelines();
+            }
+        }
+        private UpscaleQuality _upscaleMode = UpscaleQuality.Quality;
+
+        /// <summary>FSR's own sharpening of its picture, 0 none to 1 the most. DLSS has none (NVIDIA took it out in 2.5.1).</summary>
+        [ValueRange(0f, 1f)]
+        [System.ComponentModel.Description("Sharpening FSR adds to its picture: 0 = none, 1 = the most. DLSS has no sharpening.")]
+        public float UpscaleSharpness { get; set; } = 0f;
+
+        /// <summary>
+        /// Gives the temporal upscaler the reactive mask the OIT pass writes (OrderIndependentTransparency.ReactiveMask):
+        /// FSR's reactive mask, DLSS's bias-current-colour mask. Off only to compare.
+        /// </summary>
+        [System.ComponentModel.Description("Tells FSR and DLSS where particles, trails and vfx are, so they trust this frame there instead of smearing them from the last. Needs Transparency Moments or Weighted Blended. Off only to compare.")]
+        public bool UpscaleReactiveMask { get; set; } = true;
+
+        /// <summary>
+        /// The camera moved by a sub-pixel amount each frame (DeferredRenderer.JitterPixels) without a temporal upscaler,
+        /// for checking that the motion vectors leave it out (DebugVizMode.Motion stays grey with a still camera): on its
+        /// own the picture shakes. The temporal upscaler (<see cref="Upscaler"/>) jitters whatever this says.
+        /// </summary>
+        [System.ComponentModel.Description("Moves the camera by under a pixel each frame without an upscaler, for testing the motion vectors (the picture shakes). The temporal upscaler (Upscaler) jitters by itself.")]
+        public bool CameraJitter { get; set; } = false;
+
+        /// <summary>
+        /// Global LOD distance scale. Default 1.0. Linear: 2.0 doubles every LOD and cull distance.
+        /// Higher = LODs stay high-detail longer (quality). Lower = transition sooner (performance).
+        /// Multiplied with per-mesh Mesh.LODBias.
+        /// </summary>
+        [Category("LOD & Impostors")]
+        [ValueRange(0.1f, 20.0f)]
+        [System.ComponentModel.Description("Scales every mesh's LOD and cull distances: 2 keeps each LOD out to twice the distance (more detail, more triangles), 0.5 switches at half of it. Multiplied with each mesh's own LOD Bias.")]
+        public float LODScale { get; set; } = 1.0f;
+
+        /// <summary>
+        /// Seconds an instance takes to crossfade from one LOD to the next (dithered, for effects that declare LodFade:
+        /// InstanceBatch, lod_fade.hlsli). 0 = switch at once.
+        /// </summary>
+        [ValueRange(0f, 2f)]
+        [System.ComponentModel.Description("Seconds a mesh takes to crossfade (dithered) from one LOD to the next. 0 = switch at once.")]
+        public float LodFadeTime { get; set; } = 0.4f;
+
+        /// <summary>
+        /// Where an impostor takes its mesh's place (Graphics.Impostors, Impostor.SharpTerm): from the distance at which
+        /// a texel of its picture covers this many pixels of the view. The mesh's LODs that would start further out are
+        /// never drawn. Lower = the mesh stays longer (more of its LODs in use, more triangles); higher = the impostor
+        /// takes over nearer and shows softer there. A change makes every world cell owner's rings and far forms again.
+        /// </summary>
+        [ValueRange(0.25f, 6.0f)]
+        [System.ComponentModel.Description("Pixels a texel of an impostor's picture may cover: from the distance where it does, the impostor is drawn in place of the mesh and the mesh's coarser LODs are never used. Lower keeps the mesh longer; higher hands over nearer and softer.")]
+        public float ImpostorTexelPixels
+        {
+            get => _impostorTexelPixels;
+            set
+            {
+                float pixels = float.IsFinite(value) ? Math.Clamp(value, 0.25f, 6f) : 1.5f;
+                if (pixels == _impostorTexelPixels) return;
+                _impostorTexelPixels = pixels;
+                Graphics.Impostors.TermsChanged(rings: true);
+            }
+        }
+        private float _impostorTexelPixels = 1.5f;
+
+        /// <summary>
+        /// An impostor that is turned freely (a rock) is drawn on the sides of its own bounding box that face the
+        /// viewer, with the box's depth as the nearest its surface can be: the GPU drops the pixels behind the terrain
+        /// and nearer rock before they are shaded, and the rest are far fewer than a quad as wide as its bounding
+        /// sphere has (Graphics.FarForest, gbuffer_impostor.fx FarForestBox). Off: on that quad, every pixel of it
+        /// shaded, as before 2026-11-30; the same picture, kept for comparing the two.
+        /// </summary>
+        [System.ComponentModel.Description("Rock impostors are drawn on the viewer's side of their bounding box, so pixels behind the terrain or beside the rock are never shaded. Off draws each on one quad round its bounding sphere: the same picture at several times the GPU time on a dressed mountain.")]
+        public bool ImpostorBoxes
+        {
+            get => _impostorBoxes;
+            set
+            {
+                if (value == _impostorBoxes) return;
+                _impostorBoxes = value;
+                World.WorldCells.Forest.DescribeAgain();
+            }
+        }
+        private bool _impostorBoxes = true;
+
+        /// <summary>
+        /// Batches whose effect has DepthPrepass and Shade passes (gbuffer_foliage) write their depth before every
+        /// opaque batch, alpha test only, and then shade with an Equal depth test: one G-buffer shader run per pixel
+        /// instead of one per leaf layer.
+        /// </summary>
+        [Category("Culling & Draws")]
+        [System.ComponentModel.Description("Foliage writes its depth before the opaque pass and is then shaded only where it is in front, so each pixel is shaded once instead of once per overlapping leaf layer.")]
+        public bool DepthPrepass { get; set; } = true;
+
+        /// <summary>
+        /// Mesh batches of effects whose vertex shaders read IndexedDraw (Effect.DrawsIndexed) draw through the input
+        /// assembler with the mesh's index buffer (GraphicsDevice.IndexedCommandSignature): a vertex shared by several
+        /// triangles is shaded once instead of once per corner. Camera, sun cascades, point light faces, sky captures and
+        /// the cover map; in the camera's draws a part with a mirrored instance in view stays pulled. Off = every draw
+        /// pulls its indices in the vertex shader (the bindless DrawInstanced path). Since 2026-10-23.
+        /// </summary>
+        [System.ComponentModel.Description("Meshes draw through their index buffer, so a vertex shared by several triangles is shaded once instead of once per corner. Off fetches every corner's vertex in the shader, for comparing.")]
+        public bool IndexedDraws { get; set; } = true;
+
+        /// <summary>GPU doesn't order instances within a draw call, so the depth sort has no visual effect: off by default.</summary>
+        [System.ComponentModel.Description("Skips sorting each batch's instances by depth. The GPU does not keep that order within a draw call anyway, so the sort only costs time.")]
+        public bool DisableDepthSort { get; set; } = true;
+
+        [System.ComponentModel.Description("Turns off occlusion culling against the depth pyramid (Hi-Z): everything in the view is drawn, even what is hidden behind something nearer. For comparing. Debug key F7.")]
+        public bool DisableHiZ { get; set; } = false;
+
+        /// <summary>
+        /// Culling stays at the camera's view of the moment it was frozen (FrozenViewProjection), so flying round shows
+        /// what was culled. Turned on from the Settings panel it takes the view then, as debug key F10 does.
+        /// </summary>
+        [System.ComponentModel.Description("Freezes culling at the camera's current view: fly round to see what was culled and what was drawn. Debug key F10.")]
+        public bool FreezeFrustum
+        {
+            get => _freezeFrustum;
+            set
+            {
+                if (value && !_freezeFrustum && Camera.Main != null) FrozenViewProjection = Camera.Main.ViewProjection;
+                _freezeFrustum = value;
+            }
+        }
+        private bool _freezeFrustum;
+
+        [Category("Shadows")]
+        [System.ComponentModel.Description("Shadow maps: the sun's and moon's cascades and the point lights' shadows. Off: none of them (screen-space contact shadows aside).")]
+        public bool EnableShadows { get; set; } = true;
+
+        /// <summary>
+        /// The sun's cascades (at most DirectionalLight.MaxCascades, the slices of the shadow array). Six since
+        /// 2026-10-18: with SDSM reaching the farthest shadowed receiver, four left the trees 100-500 m out in a
+        /// cascade with 1.5 m texels; the receiver culling keeps the extra cascades cheap.
+        /// </summary>
+        [ValueRange(1, 6)]
+        [System.ComponentModel.Description("Cascades the sun's shadow is split into (1-6): more keep distant shadows sharper, each one drawing its casters again.")]
+        public int ShadowCascadeCount { get; set; } = 6;
+
+        /// <summary>
+        /// The farthest the sun's cascades ever reach. SDSM analyses the depth only up to the farthest receiver a
+        /// visible caster can shade (its shadow's length at this sun height), at least 128 m; this only caps that
+        /// (and with it what the last cascade draws). It was a 300 m cut until 2026-10-18, because pixels past the
+        /// shadows pushed the percentile splits out.
+        /// </summary>
+        [ValueRange(100f, 4000f)]
+        [System.ComponentModel.Description("The farthest the sun's shadows ever reach, in metres. The cascades reach only as far as a visible caster's shadow can fall on screen; this caps it.")]
+        public float MaxShadowDistance { get; set; } = 2000f;
+
+        [System.ComponentModel.Description("Places the cascades' splits by the depths actually on screen (SDSM), so the near cascades hold only what is near; off spreads them evenly. Debug key F5.")]
+        public bool UseAdaptiveSplits { get; set; } = true;
+
+        /// <summary>
+        /// Cascades after the first leave out casters whose bounding sphere spans fewer of that cascade's
+        /// shadow-map texels than this (diameter): far out a small thing darkens a texel or two, which
+        /// screen-space shadows already give it. 0 = every caster in every cascade.
+        /// </summary>
+        [ValueRange(0f, 16f)]
+        [System.ComponentModel.Description("Cascades after the first leave out casters fewer than this many of their texels across: far out a small thing would darken a texel or two, which the contact shadows already give it. 0 = every caster in every cascade.")]
+        public float ShadowMinCasterTexels { get; set; } = 4f;
+
+        /// <summary>
+        /// Each sun cascade draws a caster at the detail the camera would draw it at from the distance where one screen
+        /// pixel spans one of the cascade's texels, never finer than the camera's LOD and never culled
+        /// (cull_instances.hlsl CascadeLodSteps). Off = every cascade draws the camera's LOD. Since 2026-10-23.
+        /// </summary>
+        [System.ComponentModel.Description("Each cascade draws its casters at the LOD the camera would use where a screen pixel is as large as the cascade's texel (never finer than the camera's): coarser meshes in the far cascades. Off = every cascade draws the camera's LOD.")]
+        public bool ShadowLodPerCascade { get; set; } = false;
+
+        /// <summary>
+        /// Receiver-mask caster culling (ShadowReceivers): a cascade entry whose caster lies deeper than every
+        /// visible receiver under its footprint darkens nothing on screen. On = such entries are left out of the
+        /// cascades; Count = the receiver pass only counts them (engine_stats: sunShadowReceivers).
+        /// </summary>
+        [System.ComponentModel.Description("Leaves out of each cascade the casters whose shadow falls on nothing visible (they lie deeper than everything on screen under them). Count only counts them for engine_stats; Off draws them all.")]
+        public ShadowReceiverCulling ShadowReceiverCulling { get; set; } = ShadowReceiverCulling.On;
+
+        /// <summary>
+        /// Per batch, how many sun cascades each caster is drawn into and the triangles per cascade (engine_stats:
+        /// sunShadowReceivers.casters). Needs ShadowReceiverCulling Count or On; counting costs a little, so off by default.
+        /// </summary>
+        [System.ComponentModel.Description("Counts per batch how many cascades each caster is drawn into and the triangles per cascade, for engine_stats (sunShadowReceivers.casters). Needs Shadow Receiver Culling Count or On; costs a little.")]
+        public bool ShadowCasterStats { get; set; } = false;
+
+        /// <summary>
+        /// Point lights that get a shadow each frame, at night: every point light in view whose sphere is at least
+        /// 32 px in radius on screen competes, ranked on the GPU by brightness times the screen share of its sphere,
+        /// lower when its centre is hidden (LocalShadows). Fewer when the atlas is full. 0 = none.
+        /// </summary>
+        [Category("Point Light Shadows")]
+        [ValueRange(0, 32)]
+        [System.ComponentModel.Description("Point lights that cast a shadow at once. Each frame the brightest and largest on screen are picked on the GPU (lights under 32 px in radius never compete); fewer when the shadow atlas is full. 0 = none.")]
+        public int MaxShadowedPointLights { get; set; } = 12;
+
+        /// <summary>Contact shadows traced through the depth buffer toward the light (Bend Studio's technique).</summary>
+        [Category("Screen-Space Shadows")]
+        [System.ComponentModel.Description("Fine contact shadows traced along the screen's depth toward the sun: grass, stones and creases that the shadow maps are too coarse for.")]
+        public bool EnableScreenSpaceShadows { get; set; } = true;
+
+        /// <summary>
+        /// Point lights that also get screen-space shadows: the highest ranked of the shadowed ones, each traced
+        /// within its sphere's rectangle on screen. They carry what the atlas cannot resolve, grass blades and
+        /// flowers. 0 = only the sun has them.
+        /// </summary>
+        [ValueRange(0, 4)]
+        [System.ComponentModel.Description("Point lights that also get contact shadows: the highest ranked of the shadowed ones. They give grass blades and flowers the shadows the atlas cannot resolve. 0 = only the sun.")]
+        public int ScreenShadowedPointLights { get; set; } = 4;
+
+        [ValueRange(0.001f, 0.2f)]
+        [System.ComponentModel.Description("How thick every pixel's surface is taken to be, as a share of its depth: thicker makes thin things cast fuller contact shadows, and more false ones behind edges.")]
+        public float SSSSurfaceThickness { get; set; } = 0.005f;
+
+        [ValueRange(0.005f, 0.1f)]
+        [System.ComponentModel.Description("Depth step (share of depth) beyond which the trace stops blending neighbouring depths and reads the nearest one, so shadows do not smear across the edge between a near and a far surface.")]
+        public float SSSBilinearThreshold { get; set; } = 0.02f;
+
+        [ValueRange(1f, 8f)]
+        [System.ComponentModel.Description("Hardens the contact shadows: 1 = as traced, higher = darker with sharper edges.")]
+        public float SSSShadowContrast { get; set; } = 2.0f;
+
+        /// <summary>Ground-truth ambient occlusion (GTAO), spatial only (no TAA).</summary>
+        [Category("Ambient Occlusion")]
+        [System.ComponentModel.Description("Ambient occlusion (GTAO): darkens creases, corners and the ground under things in the ambient light.")]
+        public bool EnableGTAO { get; set; } = true;
+
+        [ValueRange(0.1f, 4f)]
+        [System.ComponentModel.Description("How far round each pixel occluders are searched for, in metres.")]
+        public float GTAORadius { get; set; } = 1.0f;
+
+        [ValueRange(0f, 1f)]
+        [System.ComponentModel.Description("How much of the computed occlusion is applied: 0 = none, 1 = all.")]
+        public float GTAOIntensity { get; set; } = 1.0f;
+
+        [ValueRange(0.5f, 4f)]
+        [System.ComponentModel.Description("Exponent on the visibility: higher makes occluded places darker.")]
+        public float GTAOPower { get; set; } = 1.5f;
+
+        [ValueRange(1, 8)]
+        [System.ComponentModel.Description("Directions searched round each pixel: more is smoother and costs more.")]
+        public int GTAOSlices { get; set; } = 4;
+
+        /// <summary>
+        /// Trace and denoise AO at half resolution, then upsample it depth-aware to the screen. At 3 slices it shimmered
+        /// in motion; at 8 slices the user found it looks great and stays cheap, so on by default (2026-10-16).
+        /// </summary>
+        [System.ComponentModel.Description("Traces and denoises the occlusion at half resolution and scales it up by depth: much cheaper; with few slices it can shimmer in motion.")]
+        public bool GTAOHalfResolution { get; set; } = true;
+
+        [ValueRange(0f, 1f)]
+        [System.ComponentModel.Description("How much the occlusion also darkens direct sun and lamp light: 0 = ambient light only (physically right), 1 = fully.")]
+        public float GTAODirectStrength { get; set; } = 0.5f;
+
+        // The sky's ambient light reaches only as much of a surface as sees the sky past the terrain (a cave under a
+        // hill gets none: sky_common.fx SkyVisibility). Off: every surface gets the whole sky (before stage 4).
+        [Category("Sky Light & Reflections")]
+        [System.ComponentModel.Description("The sky's ambient light reaches a surface only as far as it sees the sky past the terrain: a cave under a hill gets none. Off: every surface gets the whole sky.")]
+        public bool SkyVisibility { get; set; } = true;
+
+        // With SkyVisibility: the meshes round the camera shade the sky too (walls, roofs, tree crowns; a room is lit
+        // only through its door and windows), from depth maps drawn from 16 directions of the sky (SkyCapture).
+        // Off: only the terrain shades it.
+        [System.ComponentModel.Description("With Sky Visibility: walls, roofs and tree crowns round the camera shade the sky too, from depth maps drawn from 16 directions of the sky, so a room is lit only through its door and windows. Off: only the terrain shades it.")]
+        public bool SkyCaptures { get; set; } = true;
+
+        // With SkyCaptures: the least share of the sky's ambient light a place the meshes cover keeps, a stand-in for
+        // daylight bouncing in through doors and windows (a room without a lamp was black at noon). Caves under the
+        // terrain do not get it.
+        [ValueRange(0f, 1f)]
+        [System.ComponentModel.Description("With Sky Captures: the least share of the sky's light a covered place keeps, standing in for daylight bounced in through doors and windows (0 = a room without a lamp is black at noon). Caves under the terrain do not get it.")]
+        public float SkyCaptureBounce { get; set; } = 0.04f;
+
+        // The ambient light and glass's sky reflections from the sky probe: a cubemap of the sky, the clouds and the lit
+        // ground round the camera every frame, its SH9 for the ambient (SkyProbe). Off: the sky above, the ground below,
+        // lerped by the normal (stages 1-3).
+        [System.ComponentModel.Description("Ambient light and glass reflections from a cubemap of the sky, the clouds and the lit ground, made round the camera every frame. Off: a plain blend of the sky above and the ground below by which way a surface faces.")]
+        public bool SkyProbe { get; set; } = true;
+
+        /// <summary>
+        /// The sky's light reflected by opaque surfaces (composition_cs.hlsl): the sky probe in the mirror direction at the
+        /// surface's roughness, the environment BRDF, the sky visibility and AO. Wet stone and puddles show the sky with it.
+        /// </summary>
+        [System.ComponentModel.Description("Opaque surfaces reflect the sky by their roughness: wet stone and puddles show the sky. Screen-space reflections need it.")]
+        public bool AmbientSpecular { get; set; } = true;
+
+        /// <summary>
+        /// Screen-space reflections on surfaces smoother than roughness 0.45 (ssr_cs.hlsl, half resolution): puddles and
+        /// soaked flat ground mirror the houses and the lanterns; where a ray finds nothing the sky probe stays. Needs
+        /// AmbientSpecular. Lakes and rivers too (water.fx, through WaterReflections' depth pyramid): the banks, the
+        /// mountains and the clouds in the water, broken by its ripples.
+        /// </summary>
+        [System.ComponentModel.Description("Smooth surfaces mirror what is on screen: puddles and soaked ground show the houses and lanterns, lakes and rivers the banks, mountains and clouds; where a ray finds nothing the sky shows. Needs Ambient Specular.")]
+        public bool ScreenSpaceReflections { get; set; } = true;
+
+        /// <summary>Sparse 3D radiance cascades for bounced light (RadianceCascades): experimental, off by default.</summary>
+        [Category("Global Illumination")]
+        [System.ComponentModel.Description("Experimental bounced light from sparse 3D radiance cascades. Its buffers (about 200 MiB a view) are made only while it is on.")]
+        public bool EnableRadianceCascades { get; set; } = false;
+
+        [ValueRange(0f, 5f)]
+        [System.ComponentModel.Description("Strength of the radiance cascades' bounced light.")]
+        public float RCIntensity { get; set; } = 1.0f;
+
+        /// <summary>Screen-space displacement mapping (SSDM, Lobel 2008): materials' height maps displace their surface on screen.</summary>
+        [Category("Displacement")]
+        [System.ComponentModel.Description("Screen-space displacement: materials with a height map raise their surface on screen (cobbles, bark, rock, puddle hollows) without extra geometry.")]
+        public bool EnableSSDM { get; set; } = true;
+
+        [System.ComponentModel.Description("Finds each pixel's displaced source through a mip pyramid, which holds up where offsets are large. Off: one cheaper pass that is less accurate there.")]
+        public bool UseSSDMPyramid { get; set; } = true;
+
+        [ValueRange(0f, 30f)]
+        [System.ComponentModel.Description("Multiplies every material's displacement height: 0 = flat, 1 = as authored.")]
+        public float SSDMHeightScale { get; set; } = 1f;
+
+        /// <summary>
+        /// Where a mesh cuts into the ground or another mesh, it takes on the look of what it meets near the seam, by its
+        /// material's BlendRadius (Graphics.MeshBlendPass). Materials without one keep their hard cuts.
+        /// </summary>
+        [Category("Mesh Blending")]
+        [System.ComponentModel.Description("Softens where meshes cut into the ground and into each other: near the seam a mesh takes on the look of what it meets, as far as its material's Blend Radius (materials without one keep a hard cut).")]
+        public bool MeshBlending { get; set; } = true;
+
+        /// <summary>
+        /// A blend's reach from its seam on screen at most (pixels of the render size); up close it narrows past this. At 96
+        /// the band was capped on screen from a few metres in, so it grew with the distance until it reached its radius;
+        /// at 256 a 0.2-0.3 m radius keeps its width in metres to about a metre from the camera (user, 2026-11-25).
+        /// </summary>
+        [ValueRange(8, 256)]
+        [System.ComponentModel.Description("How far from its seam a blend reaches on screen at most, in pixels: closer than where the radius fills this much of the screen, the band narrows to it.")]
+        public int MeshBlendMaxPixels { get; set; } = 256;
+
+        /// <summary>
+        /// How glass, particles, trails and vfx are put together (OrderIndependentTransparency, oit.hlsli). Sorted: each
+        /// kind in its own pass and order, so the ocean and the glass cover what is in front of them. The other two: all
+        /// of them in one accumulation after the water, in any order. Moments by default since 2026-10-28.
+        /// </summary>
+        [Category("Transparency")]
+        [System.ComponentModel.Description("How glass, particles, trails and vfx are combined. Sorted: each kind in its own pass, sorted only within its batch, so one kind can cover another wrongly. Weighted Blended and Moments: all together after the water in any order; Moments weighs each by what lies in front of it and comes closest to true sorting.")]
+        public TransparencyMode Transparency { get; set; } = TransparencyMode.Moments;
+
+        /// <summary>A/B: the left half of the screen drawn with TransparencySplitLeft, the right half with Transparency.</summary>
+        [System.ComponentModel.Description("Splits the screen to compare: the left half drawn with Transparency Split Left, the right half with Transparency.")]
+        public bool TransparencySplit { get; set; } = false;
+
+        [System.ComponentModel.Description("The transparency mode of the left half of the screen while Transparency Split is on.")]
+        public TransparencyMode TransparencySplitLeft { get; set; } = TransparencyMode.Sorted;
+
+        /// <summary>Aerial perspective: the atmosphere and its ground fog between camera and scene (Graphics.Atmosphere).</summary>
+        [Category("Fog")]
+        [System.ComponentModel.Description("Aerial perspective: the atmosphere and its ground fog between the camera and the scene.")]
+        public bool Fog { get; set; } = true;
+
+        // With Fog: the air near the camera as a froxel volume lit with the sun's and the moon's shadows (cascades,
+        // clouds, terrain) and the sky's light only where the sky is seen: shafts of light through trees and windows,
+        // dark air in rooms and caves (Graphics.VolumetricFog). Off: the aerial perspective volume all the way, unshadowed.
+        [System.ComponentModel.Description("With Fog: the air near the camera lit through the sun's and moon's shadows, so light falls in shafts through trees and windows and rooms and caves have dark air. Off: the plain aerial perspective all the way, unshadowed.")]
+        public bool VolumetricFog { get; set; } = true;
+
+        // Metres of view depth the volume covers; the aerial perspective volume goes on past it. Longer reaches further
+        // with the shafts but makes each of its 64 slices deeper.
+        [ValueRange(32f, 512f)]
+        [System.ComponentModel.Description("Metres of view depth the lit fog volume covers before the plain aerial perspective takes over: longer carries the shafts further but makes each of its 64 slices deeper and coarser.")]
+        public float VolumetricFogRange { get; set; } = 128f;
+
+        // Volumetric clouds (Graphics.Clouds, VOLUMETRIC_CLOUDS_PLAN.md): the cloud field baked round the camera and
+        // marched per view; the sky, the probe, the cloud shadows and the air take them. Off: the 2D cloud layer.
+        [Category("Clouds")]
+        [System.ComponentModel.Description("Volumetric clouds marched per view, which the sky, the sky probe, the cloud shadows and the air all take in. Off: the flat 2D cloud layer.")]
+        public bool VolumetricClouds { get; set; } = true;
+
+        // March every texel of the clouds every frame (captures, A/B) instead of one of each 2×2 block and the history
+        [System.ComponentModel.Description("Marches every pixel of the clouds every frame instead of one of each 2x2 block plus last frame's: for captures and comparing, at several times the cost.")]
+        public bool VolumetricCloudsFullRate { get; set; } = false;
+
+        // Camera exposure as EV100: light in physical units (lux, cd/m²) times 1 / (1.2 · 2^EV) is what the
+        // tonemapper sees; higher = darker image. Auto: metered from the scene each frame (Graphics.AutoExposure).
+        // Off: ExposureEV, which the captures lock (13.36 = Atmosphere.ReferenceEV shows light sources in the
+        // engine's older units exactly as before).
+        [Category("Exposure")]
+        [System.ComponentModel.Description("Meters the exposure each frame from the light where the camera is, nudged by the picture itself. Off: the fixed Exposure EV.")]
+        public bool AutoExposure { get; set; } = true;
+
+        [ValueRange(-6f, 20f)]
+        [System.ComponentModel.Description("The fixed exposure as EV100 while Auto Exposure is off: higher = darker. 13.36 shows a sunny noon as the engine's look was tuned.")]
+        public float ExposureEV { get; set; } = Graphics.Atmosphere.ReferenceEV;
+
+        // EV added to the metering, + = brighter. The metering puts the scene's average at the standard 12.5 % grey
+        // (K = 12.5), darker than this engine's look was tuned at: the default brings a sunny noon back to ~EV 13.4.
+        [ValueRange(-4f, 6f)]
+        [System.ComponentModel.Description("EV added to the auto exposure's metering: + brighter, - darker. The default brings a sunny noon to the engine's tuned look.")]
+        public float ExposureCompensation { get; set; } = 1.35f;
+
+        // The exposure follows the light where the camera is (an incident meter there: the sun past the terrain,
+        // the meshes and the clouds, the sky the place sees, the lamps near it), so turning round in the same shade
+        // keeps the shade as bright. The screen's own metering may move it this many EV either way (softly): a
+        // sunlit mountain seen from the shade still darkens the image a little. 8 or more = the screen alone, as
+        // before 2026-10-18 (the shade looked dark facing the sunlit slope and like a sunny meadow turned away).
+        [ValueRange(0f, 8f)]
+        [System.ComponentModel.Description("How many EV the picture's own metering may move the exposure (softly) from what the light at the camera says, so turning round in the same shade keeps it as bright. 8 or more = metered from the screen alone.")]
+        public float ExposureScreenRange { get; set; } = 1f;
+
+        // The same toward a darker image, when the frame is brighter than the light at the camera (sunlit land seen from
+        // the shade of a tree or a cloud): by ExposureScreenRange alone the sunlit part burnt out, exposed for the shade.
+        // The eye adapts to a bright view fast. Never less than ExposureScreenRange. 3 = the user's pick (2026-10-22, from
+        // 1/2/3/4 in a tree's deep shade facing a sunny meadow: at 2 the meadow was still bleached).
+        [ValueRange(0f, 8f)]
+        [System.ComponentModel.Description("The same toward a darker picture, when the view is brighter than the light at the camera (a sunlit meadow seen from shade), so the bright part does not burn out. Never less than Exposure Screen Range.")]
+        public float ExposureScreenRangeDarken { get; set; } = 3f;
+
+        // Dim light: below ExposureDimLightEV (the metered EV100 before compensation; a clear noon meters ~14.8, an
+        // overcast one ~14) the exposure follows the scene only partly. Of each EV the scene loses there, this share
+        // still darkens the image, so dusk reads darker than day and a moonlit night darker than dusk; 0 = the eye
+        // adapts fully (dusk as bright as noon until ExposureMinEV, then a sudden fall to black).
+        [ValueRange(0f, 1f)]
+        [System.ComponentModel.Description("Below Exposure Dim Light EV, the share of each EV of lost light that still darkens the picture, so dusk reads darker than day and night darker than dusk. 0 = the eye adapts fully.")]
+        public float ExposureDimLightDarkening { get; set; } = 0.3f;
+
+        [ValueRange(0f, 16f)]
+        [System.ComponentModel.Description("Metered EV100 below which the exposure follows the light only partly (Exposure Dim Light Darkening). A clear noon meters about 14.8, an overcast one about 14.")]
+        public float ExposureDimLightEV { get; set; } = 12f;
+
+        // A passing cloud's shade: the exposure adapts to the clouds round the camera (their mean over 16 km), and of
+        // each EV the camera's own spot is darker than that this share stays in the image (a spot brighter than the
+        // mean, in the sun under broken cumulus, adapts fully). 0 = it adapts to every cloud's shadow (the shade as
+        // bright as the sun, flat and grey); an even overcast is its own mean and adapts fully whatever this is.
+        [ValueRange(0f, 1f)]
+        [System.ComponentModel.Description("Under broken cloud, the share of a passing cloud's shade that stays in the picture: the exposure adapts to the clouds' mean round the camera, not to each shadow. 0 = it adapts to every shadow (flat and grey).")]
+        public float ExposureCloudShadeKeep { get; set; } = 0.5f;
+
+        // The darkest and brightest the auto exposure goes: how bright a moonless night may get (MinEV) is a choice
+        [ValueRange(-8f, 20f)]
+        [System.ComponentModel.Description("The lowest EV100 the auto exposure goes to: how far it brightens the picture in the dark. Lower = a moonless night shown brighter.")]
+        public float ExposureMinEV { get; set; } = -1f;
+
+        [ValueRange(-8f, 20f)]
+        [System.ComponentModel.Description("The highest EV100 the auto exposure goes to: how far it darkens the picture in the brightest light.")]
+        public float ExposureMaxEV { get; set; } = 16f;
+
+        // Adaptation rates (1/s, of the remaining EV difference): up = toward a darker image (into the light, fast),
+        // down = toward a brighter one (into the dark, slow, as the eye)
+        [ValueRange(0.05f, 20f)]
+        [System.ComponentModel.Description("How fast the exposure adapts when going into brighter light (darkening the picture), as the share of the remaining difference per second: fast, as the eye.")]
+        public float ExposureSpeedUp { get; set; } = 3f;
+
+        [ValueRange(0.05f, 20f)]
+        [System.ComponentModel.Description("How fast the exposure adapts when going into the dark (brightening the picture), as the share of the remaining difference per second: slow, as the eye.")]
+        public float ExposureSpeedDown { get; set; } = 1f;
+
+        // How far the eye adapts to light sources (emissive materials, flames, embers, VFX glow) in the dark: below
+        // EV 13.36 (Atmosphere.ReferenceEV, a sunny noon) their pre-exposure follows the camera's only by 1 - this.
+        // 0 = physically (a 40000-nit flame blows out white at night), 1 = they look at night as at noon. 0.8 is the
+        // user's pick (2026-10-18): flames and lantern glass a little hotter than with 1. Graphics.Atmosphere.EmissiveExposure.
+        [ValueRange(0f, 1f)]
+        [System.ComponentModel.Description("How far the eye adapts to light sources (glowing materials, flames, embers, vfx) in the dark: 0 = physically (a flame blows out white at night), 1 = they look at night as at noon.")]
+        public float EmissiveAdaptation { get; set; } = 0.8f;
+
+        [Category("Bloom")]
+        [System.ComponentModel.Description("A glow spreading round bright light.")]
+        public bool EnableBloom { get; set; } = true;
+
+        [ValueRange(0f, 5f)]
+        [System.ComponentModel.Description("Brightness (1 = white in the exposed picture) above which a pixel's light feeds the bloom. 0 = all light.")]
+        public float BloomThreshold { get; set; } = 0f;
+
+        [ValueRange(0f, 1f)]
+        [System.ComponentModel.Description("How softly the bloom sets in round its threshold: 0 = a hard cut, 1 = a wide ramp.")]
+        public float BloomSoftKnee { get; set; } = 0.3f;
+
+        [ValueRange(0f, 2f)]
+        [System.ComponentModel.Description("Strength of the bloom: with Bloom Spreads Light the share of each pixel's light spread round it (0-1), otherwise how much glow is added on top.")]
+        public float BloomIntensity { get; set; } = 0.3f;
+
+        // true: BloomIntensity (0-1) is the share of each pixel's light above the threshold that is spread
+        // out; the image keeps its total brightness. false: the bloom is added on top (mip 0 holds the sum of
+        // all mips, so a flat area gains about MipCount × BloomIntensity of its own light).
+        [System.ComponentModel.Description("The bloom spreads a share of each pixel's light round it, so the picture keeps its total brightness. Off: the glow is added on top and brightens the picture.")]
+        public bool BloomSpreadsLight { get; set; } = true;
+
+        [ValueRange(0.5f, 3f)]
+        [System.ComponentModel.Description("How wide the glow spreads: scales the blur at each step of the bloom's mip chain.")]
+        public float BloomRadius { get; set; } = 1.0f;
+
+        // The most light one pixel gives the bloom, in the exposed image's units (1 ≈ white): softly capped, L / (1 + L / this).
+        // Daylight seen from a dark cave is thousands of times white, and any share of it spread out was a blinding blob
+        // round the mouth; capped, a bright opening glows like a lamp. 0 = no cap.
+        [ValueRange(0f, 64f)]
+        [System.ComponentModel.Description("The most light one pixel gives the bloom (1 = white), softly capped, so daylight seen from a cave glows like a lamp instead of a blinding blob. 0 = no cap.")]
+        public float BloomMaxBrightness { get; set; } = 4f;
+
+        /// <summary>
+        /// The terrain's quadtree (terrain_quadtree.hlsl): a node splits into four while its height range, projected to
+        /// the screen at its nearest point, spans more pixels than this.
+        /// </summary>
+        [Category("Terrain")]
+        [ValueRange(1f, 128f)]
+        [System.ComponentModel.Description("Terrain mesh detail: a patch splits into finer ones while its rise and fall spans more than this many pixels on screen. Lower = finer ground near and far, more triangles.")]
+        public float PixelErrorThreshold { get; set; } = 128.0f;
+
+        /// <summary>
+        /// Metres round the camera in which a terrain's heights are at full detail (level 0 pages); twice and four times
+        /// that the next two levels, coarser beyond (TerrainHeightResidency, TERRAIN_PAGES_PLAN.md 5a). 0 = every level 0
+        /// page stays in the height pool. 4096 by default since 5c (2026-11-08), when the paint, the decoration control and
+        /// the decorations' normals came to pages or the heights round the camera: until then they were baked whole-map
+        /// from the pool and would have read coarse heights away from the camera.
+        /// </summary>
+        [ValueRange(0f, 16384f)]
+        [System.ComponentModel.Description("Metres round the camera where the terrain's heights are at full detail; twice and four times that the next two levels, coarser beyond. 0 = every height page stays loaded.")]
+        public float TerrainDetailRadius { get; set; } = 4096f;
+
+        /// <summary>Height pages uploaded into the pool in a frame while a terrain streams (TerrainDetailRadius above 0).</summary>
+        [ValueRange(1, 256)]
+        [System.ComponentModel.Description("Height pages uploaded to the GPU per frame while the heights stream round the camera (Terrain Detail Radius above 0).")]
+        public int TerrainPageUploadsPerFrame { get; set; } = 16;
+
+        /// <summary>
+        /// Paint pages (the layers' blend weights, 256 texels a side) a side of the window round the camera at every level,
+        /// each level's pages twice the last's size (TerrainMapResidency, TERRAIN_PAGES_PLAN.md 5b): the paint is baked
+        /// from the stamps as pages arrive. 0 = every level 0 page in the pool, the whole map at full paint as before 5b.
+        /// 3 by default since 2026-11-08 (5 before): full paint at least a page past the camera every way (256 m at 1 texel
+        /// a metre), which the user found looks the same as 5 on TestWorld (193 → ~105 MB there). Odd numbers: an even one
+        /// reaches as far as the odd one below it with more slots, and 1 is only the camera's own page.
+        /// </summary>
+        [ValueRange(0, 32)]
+        [System.ComponentModel.Description("Paint pages (the layers' blend weights, 256 texels each) a side round the camera at every level, coarser further out; use an odd number (3: full detail at least a page past the camera every way). 0 = every page of the whole map at full detail.")]
+        public int TerrainPaintPages { get; set; } = 3;
+
+        /// <summary>Paint baked in a frame as pages arrive or change away from the camera's own window, in level 0 pages'
+        /// worth: a coarser page samples each texel 16 times, so it costs 16 and is baked over several frames, shown once
+        /// whole (TerrainMapResidency). The level 0 pages an edit touches near the camera bake at once. Whole pages a frame
+        /// (until 2026-11-08) stalled a flight over TestWorld: four coarse pages were 16-25 ms of GPU in one frame.</summary>
+        [ValueRange(1, 64)]
+        [System.ComponentModel.Description("Paint baked per frame as pages come into range or after an edit away from the camera, in full-detail pages' worth: a coarser page costs 16 and is spread over several frames. Near pages an edit touches bake at once.")]
+        public int TerrainPaintBakesPerFrame { get; set; } = 4;
+
+        /// <summary>
+        /// Decoration control pages (the top 8 decorators per metre, 256 a side) a side of the window round the camera at every
+        /// level (TerrainMapResidency, TERRAIN_PAGES_PLAN.md 5c): full detail where plants are spawned, coarser beyond for the
+        /// sward's colour on the far ground. 0 = every level 0 page, the whole map as before 5c. 3 by default since
+        /// 2026-11-09 (5 before): full detail at least a page past the camera every way (256 m), past the 120-140 m the
+        /// plants are drawn to; the far sward and the fields from 500 m looked the same as at 5 (TestWorld 213 -> ~110 MiB).
+        /// Odd numbers, as <see cref="TerrainPaintPages"/>.
+        /// </summary>
+        [ValueRange(0, 32)]
+        [System.ComponentModel.Description("Decoration pages (which plants grow where, one texel a metre, 256 each) a side round the camera at every level, coarser further out; use an odd number (3: full detail at least a page past the camera every way, beyond where plants are drawn). 0 = every page of the whole map at full detail.")]
+        public int TerrainDecoPages { get; set; } = 3;
+
+        /// <summary>Decoration control baked in a frame as pages arrive or change away from the camera's own window, in level
+        /// 0 pages' worth, as <see cref="TerrainPaintBakesPerFrame"/>: a coarser page costs 16 and is spread over frames.</summary>
+        [ValueRange(1, 64)]
+        [System.ComponentModel.Description("Decoration pages baked per frame as they come into range or after an edit away from the camera, in full-detail pages' worth: a coarser page costs 16 and is spread over several frames.")]
+        public int TerrainDecoBakesPerFrame { get; set; } = 4;
+
+        /// <summary>
+        /// Metres round each viewer (Vicinity.Viewers, else the main camera) within which the terrain has collision: a height
+        /// field per page, cooked on workers as pages come in range, dropped a quarter further out (TERRAIN_PAGES_PLAN.md 5c).
+        /// 0 = every page, as before 5c.
+        /// </summary>
+        [ValueRange(0f, 16384f)]
+        [System.ComponentModel.Description("Metres round each viewer (the player, else the camera) within which the terrain has collision; pages are cooked as they come in range and dropped a quarter further out. 0 = collision everywhere.")]
+        public float TerrainCollisionRadius { get; set; } = 1024f;
+
+        /// <summary>
+        /// Blades per clump where a terrain decorator variant's distance band draws Blades (grass_blades.fx):
+        /// one clump stands in for one card.
+        /// </summary>
+        [Category("Grass")]
+        [ValueRange(1, 28)]
+        [System.ComponentModel.Description("Blades per clump where a decorator's distance band draws blades instead of cards: one clump stands in for one card.")]
+        public int GrassBladesPerClump { get; set; } = 24;
+
+        /// <summary>
+        /// Grass and plants round the camera pushed aside by the bodies that go through them (Graphics.GrassBending): a
+        /// character's or an animal's capsule lays them over the way it moves and out from its sides, and they spring
+        /// back behind it. Off, the plants take no notice of what walks through them.
+        /// </summary>
+        [System.ComponentModel.Description("Grass and plants round the camera are pushed aside by characters and animals walking through them and spring back behind.")]
+        public bool GrassBending { get; set; } = true;
+
+        /// <summary>
+        /// World cells (<see cref="Freefall.World.WorldCells"/>): a generator's cells are entities within this many
+        /// metres of a viewer, the "A" of WORLD_CELLS_PLAN.md.
+        /// </summary>
+        [Category("World Cells")]
+        [ValueRange(16f, 2048f)]
+        [System.ComponentModel.Description("Metres from a viewer (the player, else the camera) within which the cells of a generator with Cells on are entities, with their colliders and scripts; they go again 15 % further out. Past it they are drawn as instances, without entities.")]
+        public float WorldCellsNear { get; set; } = 200f;
+
+        /// <summary>Time a frame for making and dropping cells' entities and instances (at least one a frame).</summary>
+        [ValueRange(0.1f, 50f)]
+        [System.ComponentModel.Description("Milliseconds a frame for making and dropping the world cells' entities and instances; at least one cell is done each frame whatever it takes.")]
+        public float WorldCellsBudgetMs { get; set; } = 2f;
+
+        /// <summary>
+        /// Near cells' copies kept for reuse when their cell goes (WorldCells, "Parked copies"): a cell coming near takes
+        /// them instead of making new ones, so moving about makes no garbage. ~1 KB each while parked.
+        /// </summary>
+        [ValueRange(0f, 1000000f)]
+        [System.ComponentModel.Description("How many of the world cells' copies are kept, hidden and not drawn, for the next cells that come near, instead of being made again (about 1 KB each). Past it they are destroyed when their cell goes. 0 = none kept.")]
+        public int WorldCellsParkedMax { get; set; } = 100000;
+
+        /// <summary>
+        /// The area samplers of the PCG generators about to run are worked out side by side on the workers before
+        /// their graphs run (PCG.PCGAhead), 64 generators at a time. Off: each graph samples in its own run, one
+        /// generator after another, as before 2026-12-01; the same scene, kept for comparing the two.
+        /// </summary>
+        [Category("PCG")]
+        [System.ComponentModel.Description("PCG area samplers of the next 64 generators are worked out together on all cores before their graphs run. Off samples them one generator at a time, as before; the scene is the same either way.")]
+        public bool PcgSamplersAhead { get; set; } = true;
+
+        /// <summary>
+        /// Characters are posed less often the smaller they are on screen and when out of view, and not at all
+        /// once too small to be drawn (AnimatorSystem). Off = every character every frame.
+        /// </summary>
+        [Category("Animation")]
+        [System.ComponentModel.Description("Characters are posed less often the smaller they are on screen and when out of view, and not at all once too small to be drawn. Off = every character every frame.")]
+        public bool PoseBySize { get; set; } = true;
+
+        // How coarse the cloths' particles are (ClothSystem, ClothMesh.Level): 0 = every cloth all its particles;
+        // 1 and 2 = every cloth forced to about a quarter and a sixteenth of them, to judge that level up close;
+        // 3 = by its size on screen. 0 until levels 1 and 2 hold up close (they mangled the flags, 2026-11-19).
+        [Category("Cloth")]
+        [ValueRange(0, 3)]
+        [System.ComponentModel.Description("How coarse the cloth simulation is: 0 = every cloth with all its particles; 1 and 2 = every cloth forced to about a quarter and a sixteenth of them, to judge that level up close; 3 = each by its size on screen.")]
+        public int ClothParticleLevel { get; set; } = 0;
+
+        /// <summary>
+        /// Ripples round the camera on lakes, rivers and the sea (Graphics.WaterRipples): what moves in the water stirs them
+        /// (swimmers, waders), into rings and wakes. Off, the water takes no notice of what goes through it.
+        /// </summary>
+        [Category("Water")]
+        [System.ComponentModel.Description("Ripples on lakes, rivers and the sea round the camera: swimmers and waders leave rings and wakes.")]
+        public bool WaterRipples { get; set; } = true;
+
+        /// <summary>
+        /// The camera in the water (Graphics.Underwater, underwater_cs.hlsl): what it sees fades into the water's own
+        /// light with the distance, things down there take less light the deeper they lie, and a waterline runs across the
+        /// picture where the eye is half in. Off, the water is only seen from above.
+        /// </summary>
+        [System.ComponentModel.Description("The camera under water: the view fades into the water's colour with distance, light dims with depth and a waterline shows when the eye is half in. Off: the water is only seen from above.")]
+        public bool Underwater { get; set; } = true;
+
+        /// <summary>The sunlight's play on what lies under the water, seen from in it: 0 = none, 1 = as bright as the sun's share there.</summary>
+        [ValueRange(0f, 2f)]
+        [System.ComponentModel.Description("Caustics under water: how strongly the sunlight focused by the waves plays over things below the surface (0 = none).")]
+        public float UnderwaterCaustics { get; set; } = 0.8f;
+
+        /// <summary>Under water, the sunlight's shafts from the surface down through the water (underwater_cs.hlsl): 0 = none.</summary>
+        [ValueRange(0f, 2f)]
+        [System.ComponentModel.Description("Light shafts under water: how strongly the sunlight shows in the water itself, in shafts from the rippled surface (0 = none).")]
+        public float UnderwaterShafts { get; set; } = 1f;
+
+        /// <summary>
+        /// Under water, the specks that float in it (underwater_cs.hlsl CSMotes): drawn by the underwater pass from a grid of
+        /// cells fixed in the world round the camera, carried by the waves and lit by the light under them. 0 = none.
+        /// </summary>
+        [ValueRange(0f, 3f)]
+        [System.ComponentModel.Description("Specks floating in the water round the eye under water: how many (0 = none). They sway with the waves and glint in the light shafts.")]
+        public float UnderwaterMotes { get; set; } = 1f;
+
+        [Category("Ocean")]
         [System.ComponentModel.Description("How long the sea's triangles are on screen, in pixels of a 1024-pixel-high screen (about 0.8 of a render pixel at 1249 high): smaller is finer waves near the eye and costs more. The cost is the sea's pixel shading, which runs more often on small triangles (2 x 2 pixel quads shared by their edges): at TestWorld's ship bench 10 px cost 3.0 ms, 20 px 2.4, 40 px 2.0.")]
         [ValueRange(4f, 64f)]
         public float OceanPixelsPerEdge { get; set; } = 20f;
-        [System.ComponentModel.Description("Within this distance of the eye (m) the sea's triangles keep OceanPixelsPerEdge; beyond it they grow with the distance (twice as long on screen at twice the distance), where the waves' height is a pixel or two and the normal maps carry them. 0 keeps the same size everywhere. Saves little: behind a ship 1.94 ms -> 1.78 at 100 m, 1.68 at 50 (crests softer 60-150 m out); nothing from near the water.")]
+
+        [System.ComponentModel.Description("Within this distance of the eye (m) the sea's triangles keep Ocean Pixels Per Edge; beyond it they grow with the distance (twice as long on screen at twice the distance), where the waves' height is a pixel or two and the normal maps carry them. 0 keeps the same size everywhere. Saves little: behind a ship 1.94 ms -> 1.78 at 100 m, 1.68 at 50 (crests softer 60-150 m out); nothing from near the water.")]
         [ValueRange(0f, 2000f)]
         public float OceanFineDistance { get; set; } = 100f;
 
-         public System.Numerics.Matrix4x4 FrozenViewProjection { get; set; } // VP matrix when frustum frozen
+        [System.ComponentModel.Description("Draws the sea as its old fixed grid, 128 cells a side over the whole ocean (512 m cells in a 65 km sea), instead of the quadtree round the camera: to compare the detail near the eye and the cost.")]
+        public bool OceanUniformGrid { get; set; } = false;
+
+        /// <summary>The ocean draws over all ground below sea level again (A/B of the sea mask).</summary>
+        [System.ComponentModel.Description("The sea draws over all ground below sea level, lake beds and caves included, instead of only where the open sea can flow in: for comparing.")]
+        public bool DisableSeaMask { get; set; } = false;
+
+        [System.ComponentModel.Description("The sea ignores the rivers that meet it: it is not cut at their mouths, keeps its waves and its own look there, and (from the next flood of the sea mask) runs up their beds again. For comparing.")]
+        public bool DisableRiverMouths { get; set; } = false;
+
+        /// <summary>The ocean's bands are sampled unwarped at the coast again (A/B of ShoreWarp).</summary>
+        [System.ComponentModel.Description("The sea's waves are no longer bent to follow the coast: they run on unwarped into the shore. For comparing.")]
+        public bool DisableShoreWarp { get; set; } = false;
+
+        [System.ComponentModel.Description("The surf reads only the whole terrain's coarse warp (16 m cells on a 16 km terrain), not the pages round the camera at the terrain's own detail: for comparing the two.")]
+        public bool DisableSurfPages { get; set; } = false;
+
+        /// <summary>No breaking lips (ocean_lip.fx, OceanRenderer): A/B and cost.</summary>
+        [System.ComponentModel.Description("No breaking lips on the surf: for comparing the look and the cost.")]
+        public bool DisableSurfLip { get; set; } = false;
+
+        [Category("Ships")]
+        [System.ComponentModel.Description("Ships raise no waves in the sea round the camera (the wake simulation): to compare with and without, or to save its cost.")]
+        public bool DisableShipWaves { get; set; } = false;
+
+        [System.ComponentModel.Description("How hard a hull presses the sea in the ships' wave simulation: the dent it would sink under itself at rest, per metre of its depth. The wake's height goes with it.")]
+        public float ShipWavePush { get; set; } = 0.4f;
+
+        [System.ComponentModel.Description("Damping of the ships' waves by their wave number squared (m²/s): higher, the short waves die sooner and the wake is smoother.")]
+        public float ShipWaveViscosity { get; set; } = 0.02f;
+
+        [System.ComponentModel.Description("Paints the ships' simulated waves over the sea, crests red and troughs blue (full at ±0.3 m), to see the simulation through the sea's own chop.")]
+        public bool ShowShipWaves { get; set; } = false;
+
+        [System.ComponentModel.Description("The sea keeps its full chop in a ship's track: no calm is left behind a moving hull's stern (the sea's short waves turned down there, the ships' white water fading within a second). To compare with and without.")]
+        public bool DisableWakeCalm { get; set; } = false;
+
+        /// <summary>
+        /// Ignore the environment's wind and sway vegetation in OverrideWindStrength / OverrideWindDirection
+        /// instead (Graphics.Wind), for tuning the wind animation without switching presets.
+        /// </summary>
+        [Category("Wind")]
+        [System.ComponentModel.Description("Ignores the weather's wind and blows at Override Wind Strength and Direction instead, for tuning the wind's look without changing the weather.")]
+        public bool OverrideWind { get; set; } = false;
+
+        /// <summary>Wind speed (m/s) while OverrideWind is on.</summary>
+        [ValueRange(0f, 25f)]
+        [System.ComponentModel.Description("Wind speed in m/s while Override Wind is on.")]
+        public float OverrideWindStrength { get; set; } = 6f;
+
+        /// <summary>Direction the wind blows towards (degrees, as EnvironmentPreset) while OverrideWind is on.</summary>
+        [ValueRange(0f, 360f)]
+        [System.ComponentModel.Description("Direction the wind blows towards, in degrees, while Override Wind is on.")]
+        public float OverrideWindDirection { get; set; } = 45f;
+
+        /// <summary>
+        /// The falling rain and snow past the near particles (precipitation_layers_cs.hlsl): layers of streaks and flakes
+        /// from 10 to 70 m, cut by the scene's depth and kept off covered places, so the fall has depth, not specks round
+        /// the camera alone.
+        /// </summary>
+        [Category("Rain & Snow")]
+        [System.ComponentModel.Description("Rain and snow further out, 10 to 70 m from the camera, as layers of streaks and flakes cut by the scene and kept off covered places, so the fall has depth.")]
+        public bool PrecipitationLayers { get; set; } = true;
+
+        /// <summary>
+        /// The rain as a field (Graphics.RainField): a lattice of drops fixed in the world that the camera moves through,
+        /// in boxes round it, with the splashes and the rings on the water where those drops strike. Off: the rain
+        /// emitters an EnvironmentController drives and the far layers' rain, as before 2026-11-28.
+        /// </summary>
+        [System.ComponentModel.Description("Rain as a field of drops fixed in the world round the camera, with splashes and rings where they strike. Off: the scene's rain emitters and the far layers.")]
+        public bool RainField { get; set; } = true;
+
+        /// <summary>The rain field's boxes round the camera, each three times the one inside it (1-4).</summary>
+        [ValueRange(1, 4)]
+        [System.ComponentModel.Description("Rain field: boxes of drops round the camera, each three times the size of the one inside it and holding as many drops (1-4).")]
+        public int RainFieldCascades { get; set; } = 3;
+
+        /// <summary>Drops in each of the rain field's boxes in the heaviest rain.</summary>
+        [System.ComponentModel.Description("Rain field: drops in each box in the heaviest rain.")]
+        public int RainFieldDrops { get; set; } = 49152;
+
+        /// <summary>Half the width of the rain field's first box, metres.</summary>
+        [System.ComponentModel.Description("Rain field: half the width of the box nearest the camera, in metres.")]
+        public float RainFieldExtent { get; set; } = 10f;
+
+        /// <summary>The height of the rain field's first box, metres.</summary>
+        [System.ComponentModel.Description("Rain field: the height of the box nearest the camera, in metres.")]
+        public float RainFieldHeight { get; set; } = 16f;
+
+        /// <summary>Every this-many-th drop of the rain field throws up a splash where it strikes (0 = no splashes).</summary>
+        [System.ComponentModel.Description("Rain field: every this-many-th drop throws up a splash where it strikes (0 = none).")]
+        public int RainSplashEvery { get; set; } = 3;
+
+        /// <summary>How high a rain splash's jet throws its bead, metres (each splash 65-120 % of it).</summary>
+        [System.ComponentModel.Description("Rain field: how high a splash's jet throws its bead, in metres.")]
+        public float RainSplashSize { get; set; } = 0.07f;
+
+        /// <summary>Seconds a rain splash on water lasts (on hard ground half).</summary>
+        [System.ComponentModel.Description("Rain field: seconds a splash on water lasts (half as long on hard ground).")]
+        public float RainSplashLife { get; set; } = 0.34f;
+
+        /// <summary>
+        /// The snow as a field (Graphics.SnowField): a lattice of flakes fixed in the world that the camera moves through,
+        /// in boxes round it, swaying and carried by the whole wind, ending on what they fall onto. Off: the snow emitter an
+        /// EnvironmentController drives and the far layers' snow, as before 2026-11-29.
+        /// </summary>
+        [System.ComponentModel.Description("Snow as a field of flakes fixed in the world round the camera, carried by the whole wind (a blizzard flies nearly level). Off: the scene's snow emitter and the far layers.")]
+        public bool SnowField { get; set; } = true;
+
+        /// <summary>The snow field's boxes round the camera, each three times the one inside it (1-4).</summary>
+        [ValueRange(1, 4)]
+        [System.ComponentModel.Description("Snow field: boxes of flakes round the camera, each three times the size of the one inside it and holding as many flakes (1-4).")]
+        public int SnowFieldCascades { get; set; } = 3;
+
+        /// <summary>Flakes in each of the snow field's boxes in the heaviest snow.</summary>
+        [System.ComponentModel.Description("Snow field: flakes in each box in the heaviest snow.")]
+        public int SnowFieldFlakes { get; set; } = 65536;
+
+        /// <summary>Half the width of the snow field's first box, metres.</summary>
+        [System.ComponentModel.Description("Snow field: half the width of the box nearest the camera, in metres.")]
+        public float SnowFieldExtent { get; set; } = 8f;
+
+        /// <summary>The height of the snow field's first box, metres.</summary>
+        [System.ComponentModel.Description("Snow field: the height of the box nearest the camera, in metres.")]
+        public float SnowFieldHeight { get; set; } = 12f;
+
+        /// <summary>
+        /// Set how wet the open surfaces are, how full the rain-filled puddles and how much snow lies, instead of the
+        /// rain and snow building them up and the weather drying and melting them over minutes (Graphics.Weather), for
+        /// tuning the wet and snowy look without waiting.
+        /// </summary>
+        [Category("Weather Surfaces")]
+        [System.ComponentModel.Description("Sets the wetness, the puddles, the snow cover and the ice below by hand instead of the weather building them up and drying or melting them over minutes: for tuning the wet and snowy look without waiting.")]
+        public bool OverrideWeatherSurfaces { get; set; } = false;
+
+        /// <summary>How wet the open surfaces are (0..1) while OverrideWeatherSurfaces is on.</summary>
+        [ValueRange(0f, 1f)]
+        [System.ComponentModel.Description("How wet the open surfaces are (0-1) while Override Weather Surfaces is on.")]
+        public float OverrideWetness { get; set; } = 1f;
+
+        /// <summary>How full the rain-filled puddles are (0..1) while OverrideWeatherSurfaces is on.</summary>
+        [ValueRange(0f, 1f)]
+        [System.ComponentModel.Description("How full the rain-filled puddles are (0-1) while Override Weather Surfaces is on.")]
+        public float OverridePuddleFill { get; set; } = 1f;
+
+        /// <summary>How much snow lies on the open ground (0..1) while OverrideWeatherSurfaces is on.</summary>
+        [ValueRange(0f, 1f)]
+        [System.ComponentModel.Description("How much snow lies on the open ground (0-1) while Override Weather Surfaces is on.")]
+        public float OverrideSnowCover { get; set; } = 0f;
+
+        /// <summary>How frozen the lakes and rivers are (0..1, every WaterBody.Ice) while OverrideWeatherSurfaces is on.</summary>
+        [ValueRange(0f, 1f)]
+        [System.ComponentModel.Description("How frozen the lakes and rivers are (0-1) while Override Weather Surfaces is on.")]
+        public float OverrideIce { get; set; } = 0f;
+
+        [Category("Editor")]
+        [System.ComponentModel.Description("Shows the editor's grid in the scene view.")]
+        public bool ShowGrid { get; set; } = true;
+
+        /// <summary>Markers systems draw in the scene view whatever is selected (Systems.Gizmos).</summary>
+        [System.ComponentModel.Description("Shows the markers systems draw in the scene view whatever is selected (NPC places, ways and the like).")]
+        public bool ShowSystemGizmos { get; set; } = true;
+
+        [Category("Debug")]
+        [System.ComponentModel.Description("Replaces the picture with a debug view: shadow cascades, shadow factor, contact shadows, depth, decoration control, heights, radiance cascades, sky visibility, motion vectors, the upscaler's reactive mask or mesh blending's weight. Debug key F6 steps through them.")]
+        public DebugVizMode DebugVisualizationMode { get; set; } = DebugVizMode.Off;
+
+        [ValueRange(0, 4)]
+        [System.ComponentModel.Description("With Debug Visualization Mode RCDebug: 0 = off, 1 = tile lookup, 2 = radiance per level, 3 = constant bypass, 4 = raw pool readback.")]
+        public int RCDebugSubMode { get; set; } = 1;
+
+        [System.ComponentModel.Description("Draws every mesh as wireframe. Debug key F8.")]
+        public bool Wireframe { get; set; } = false;
+
+        /// <summary>The view-projection culling keeps while FreezeFrustum is on: state, not a setting, so not in the panel.</summary>
+        [System.ComponentModel.Browsable(false)]
+        public System.Numerics.Matrix4x4 FrozenViewProjection { get; set; }
     }
 }
