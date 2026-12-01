@@ -399,14 +399,15 @@ namespace Freefall.Graphics
             return (before == 0) != (_impostorHolders.Count == 0);
         }
 
-        /// <summary>The impostors' distances changed (the view's size, LODScale, the sharpness asked for).</summary>
-        internal void RefreshImpostorTerm()
+        /// <summary>The impostors' distances changed (the view's size, LODScale, the sharpness asked for). <paramref name="force"/>:
+        /// its LOD entries are written again even so (the far tier's hold-off came or went: Impostors.CutsChanged).</summary>
+        internal void RefreshImpostorTerm(bool force = false)
         {
             float term = 0f;
             if (_impostorHolders != null)
                 foreach (var (impostor, scale) in _impostorHolders)
                     term = MathF.Max(term, impostor.HandTerm / scale);
-            if (term == ImpostorTerm) return;
+            if (term == ImpostorTerm && !force) return;
             ImpostorTerm = term;
             if (_meshPartIds != null) RegisterMeshParts();
         }

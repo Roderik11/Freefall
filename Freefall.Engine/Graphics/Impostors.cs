@@ -437,6 +437,18 @@ namespace Freefall.Graphics
             if (rings) World.WorldCells.FarFormsChanged();
         }
 
+        /// <summary>
+        /// <see cref="FarTier.HeldOffWithin"/> came on or went: every mesh an impostor stands in for writes its LOD entries
+        /// again, with no hand-over while it is on (MeshRegistry.BuildLodEntry), so its draws reach any distance as the
+        /// far tier's hold-off promises; with it off they stop at the hand-over again.
+        /// </summary>
+        public static void CutsChanged()
+        {
+            foreach (var impostor in All())
+                if (impostor.Holds > 0)
+                    foreach (var mesh in impostor.Meshes.Keys) mesh.RefreshImpostorTerm(force: true);
+        }
+
         /// <summary>The view as it is now becomes the one the world cells' rings are made for (<see cref="RingLines"/>,
         /// <see cref="RingLodFactor"/>). Whoever calls it has every owner's rings made again, or none are made yet (a
         /// scene's load is starting).</summary>

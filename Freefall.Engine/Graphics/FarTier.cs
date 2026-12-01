@@ -35,11 +35,26 @@ namespace Freefall.Graphics
         /// <summary>
         /// Metres round the camera (level) within which every kind of the world cells keeps its instances and nothing takes
         /// a far form; 0 = off, the far tier as usual. While above 0 the world cells hold <see cref="Band"/> at 0 (instances
-        /// draw at any distance; the far forest nowhere) and every kind's ring reaches at least this far. For
-        /// the world map's bake, which draws a chunk up to 1 km wide from straight above: a tree kind hands over where its
-        /// coarsest LOD starts, as near as 128 m, so the chunk's corners showed far forms.
+        /// draw at any distance; the far forest nowhere), every kind's ring reaches at least this far, and no mesh stops
+        /// at its impostor's hand-over (MeshRegistry writes no HandK: <see cref="Impostors.CutsChanged"/>). For the world
+        /// map's bake, which draws a chunk up to 1 km wide from straight above: a tree kind hands over where its coarsest
+        /// LOD starts, as near as 128 m, so the chunk's corners showed far forms. Once impostors cut their meshes at the
+        /// hand-over (2026-11-28) and the far forest was off, trees farther than ~600 m from the bake's camera drew
+        /// nothing: the corners of every chunk lost their sparse trees (2026-12-01).
         /// </summary>
-        public static float HeldOffWithin;
+        public static float HeldOffWithin
+        {
+            get => s_heldOffWithin;
+            set
+            {
+                if (value == s_heldOffWithin) return;
+                bool turned = (value > 0f) != (s_heldOffWithin > 0f);
+                s_heldOffWithin = value;
+                if (turned) Impostors.CutsChanged();
+            }
+        }
+
+        private static float s_heldOffWithin;
 
         /// <summary>Metres a side of a cell, the unit they fade by: a cell's centre is at (floor(x / CellSize) + 0.5) × CellSize.</summary>
         public static float CellSize = 64f;

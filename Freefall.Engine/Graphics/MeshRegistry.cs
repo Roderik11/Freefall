@@ -145,7 +145,9 @@ namespace Freefall.Graphics
         private static MeshPartLod BuildLodEntry(Mesh mesh, int partIndex)
         {
             mesh.GetPartLod(partIndex, out var center, out float cullK, out float nearK, out float farK, out int nextPartIndex);
-            float handTerm = mesh.ImpostorTerm;
+            // No hand-over while the far tier is held off (the world map's bake): the far forest is off then, and a mesh cut
+            // at its impostor's distance left nothing there (FarTier.HeldOffWithin, Impostors.CutsChanged)
+            float handTerm = FarTier.HeldOffWithin > 0f ? 0f : mesh.ImpostorTerm;
 
             uint next = 0;
             if (nextPartIndex >= 0 && _idMap.TryGetValue((mesh.GetInstanceId(), nextPartIndex), out int nextId))
