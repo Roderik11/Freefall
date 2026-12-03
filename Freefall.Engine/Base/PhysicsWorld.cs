@@ -153,6 +153,12 @@ namespace Freefall.Base
         /// <summary>Seconds a step covers.</summary>
         public static float StepSeconds => FixedTimestep;
 
+        /// <summary>
+        /// Raised right before each step, on the main thread: forces and torques added now act for that step (PhysX
+        /// clears them after it). A ragdoll's joints push back as they near their limits here.
+        /// </summary>
+        internal static event Action? BeforeStep;
+
         public static void Update(float deltaTime)
         {
             _accumulator += deltaTime;
@@ -160,6 +166,7 @@ namespace Freefall.Base
                 return;
 
             _accumulator -= FixedTimestep;
+            BeforeStep?.Invoke();
             Scene.Simulate(FixedTimestep);
             Scene.FetchResults(true);
             Steps++;

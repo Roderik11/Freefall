@@ -71,11 +71,20 @@ namespace Freefall.Components
 
         public float AnkleTwist = 15f;
 
-        [Description("How firmly a joint is held at its limits, in 1/s² (a turn's acceleration per radian past the limit, whatever the part weighs). 0 = a hard stop. Above 0 a limit gives like a stiff spring, so a limb comes to a stop there without a knock; too little and it goes visibly past.")]
+        [Description("How firmly a joint is held at its limits, in 1/s² (a turn's acceleration per radian past the limit, as for the part's own weight). 0 = a hard stop: keep it. Above 0 a limit gives like a spring, and a body lying on a limb bends it far past (at 1000 a guard's own weight folded his arm back past the shoulder and the elbow).")]
         public float LimitStiffness = 0f;
 
         [Description("How quickly a limb's swing past a soft limit dies down, in 1/s.")]
         public float LimitDamping = 40f;
+
+        [Description("How much harder the pull towards neutral gets as a joint nears a limit, in 1/s² more stiffness at the limit (as Neutral Pull), rising from nothing Edge Band degrees before it as the square of the way in: a limb slows before its limit instead of knocking into it. The limit behind stays a hard stop, so a body lying on a limb cannot bend it past. 0 = none.")]
+        public float EdgePull = 400f;
+
+        [Description("How much more of a joint's swing either way the pull takes out near a limit, in 1/s more damping at the limit (as Neutral Damping), rising with the way in: without it the harder pull throws the limb off again, and a body on the ground jiggles along it and never sleeps.")]
+        public float EdgeDamping = 40f;
+
+        [Description("Degrees before a limit where the pull starts getting harder: at most half the way from the middle of the joint's range, and 5 at a knee's or an elbow's straight end.")]
+        public float EdgeBand = 20f;
 
         [Category("Neutral")]
         [Description("How hard each joint is pulled towards the neutral body posture below, in 1/s² (a turn's acceleration per radian away from it, whatever the part weighs). Weak, so that gravity still lays a body down; it slows a limb well before its limit and lets a body come to rest bent as a body does, not jammed at the ends of its joints. 0 = no pull.")]
@@ -128,6 +137,27 @@ namespace Freefall.Components
         private Shape[] _shapes;
         private D6Joint[] _joints;
         private float[] _radii;
+
+        // Per part, its joint as the pull towards neutral reads it: the joint's frames on the two actors, its neutral
+        // turn, its limits in radians, the part's inertia about it, and the drive's level now (Stiffen)
+        private struct Ends
+        {
+            public int Parent;
+            public Quaternion OnParent, OnPart, Neutral;
+            public bool Hinge;
+            public float Low, High, Swing, Twist, Inertia;
+            public int Level;
+        }
+        private Ends[] _ends;
+
+        // The pull's drives from nothing near a limit to all of it at a limit (NeutralPull + EdgePull × share², NeutralDamping +
+        // EdgeDamping × share), made when the bodies are: a joint takes the one for how near its limit it is
+        private const int Levels = 16;
+        private D6JointDrive[] _levels;
+
+        // The ragdolls falling now, pushed back before each step
+        private static readonly List<Ragdoll> s_falling = new();
+        private static bool s_hooked;
 
         // The parts' world poses after the step before the last and after the last, and their model matrices drawn now
         private Vector3[] _wasAt, _nowAt;
@@ -191,6 +221,13 @@ namespace Freefall.Components
 
             Release();
             Build(body, frames, velocity);
+            if (!s_hooked)
+            {
+                PhysicsWorld.BeforeStep += BeforeStep;
+                s_hooked = true;
+            }
+            s_falling.Add(this);
+            StartMeasuring();
             Push(impulse, at);
             _state = State.Falling;
             _fallen = 0f;
@@ -225,6 +262,7 @@ namespace Freefall.Components
             _actors = new RigidDynamic[count];
             _shapes = new Shape[count];
             _joints = new D6Joint[count];
+            _ends = new Ends[count];
             _radii = new float[count];
             _wasAt = new Vector3[count];
             _nowAt = new Vector3[count];
@@ -290,7 +328,8 @@ namespace Freefall.Components
             {
                 var part = parts[i];
                 if (part.Parent < 0) continue;
-                _joints[i] = Join(part, parts[part.Parent], _actors[part.Parent], _actors[i], inertia[i]);
+                _joints[i] = Join(part, parts[part.Parent], _actors[part.Parent], _actors[i], inertia[i], ref _ends[i]);
+                _ends[i].Parent = part.Parent;
             }
         }
 
@@ -317,7 +356,7 @@ namespace Freefall.Components
         /// <see cref="LimitStiffness"/> is above 0. <paramref name="inertia"/>: the part's about its joint, which turns the
         /// limits' stiffness (an acceleration) into a torque.
         /// </summary>
-        private D6Joint Join(BodyPart part, BodyPart parent, RigidDynamic parentActor, RigidDynamic actor, float inertia)
+        private D6Joint Join(BodyPart part, BodyPart parent, RigidDynamic parentActor, RigidDynamic actor, float inertia, ref Ends ends)
         {
             var kind = KindOf(part.Bone);
             var bind = part.Bind;
@@ -357,6 +396,9 @@ namespace Freefall.Components
             Matrix4x4.Invert(parent.Bind, out var toParent);
             Matrix4x4.Invert(bind, out var toPart);
             var d6 = PhysicsWorld.Physics.CreateJoint<D6Joint>(parentActor, onParent * toParent, actor, joint * toPart);
+            Matrix4x4.Decompose(onParent * toParent, out _, out ends.OnParent, out _);
+            Matrix4x4.Decompose(joint * toPart, out _, out ends.OnPart, out _);
+            ends.Inertia = inertia;
 
             // Soft limits: a spring past the limit, its stiffness an acceleration whatever the part weighs
             float give = MathF.Max(0f, LimitStiffness) * inertia, giveDamping = MathF.Max(0f, LimitDamping) * inertia;
@@ -371,7 +413,11 @@ namespace Freefall.Components
                     var bendLimit = new JointAngularLimitPair(-5f * Degree, Math.Clamp(most, 0.1f, 3f));
                     if (give > 0f) { bendLimit.Stiffness = give; bendLimit.Damping = giveDamping; }
                     d6.TwistLimit = bendLimit;
-                    Drive(d6, D6Drive.Twist, Quaternion.CreateFromAxisAngle(Vector3.UnitX, (kind == Kind.Elbow ? NeutralElbow : NeutralKnee) * Degree));
+                    ends.Hinge = true;
+                    ends.Low = -5f * Degree;
+                    ends.High = Math.Clamp(most, 0.1f, 3f);
+                    ends.Neutral = Quaternion.CreateFromAxisAngle(Vector3.UnitX, (kind == Kind.Elbow ? NeutralElbow : NeutralKnee) * Degree);
+                    Drive(d6, D6Drive.Twist, ends.Neutral);
                     return d6;
                 case Kind.Neck: swing = NeckBend; twist = NeckTwist; break;
                 case Kind.Shoulder: swing = ShoulderSwing; twist = ShoulderTwist; break;
@@ -394,23 +440,36 @@ namespace Freefall.Components
             }
             d6.TwistLimit = twistLimit;
             d6.SwingLimit = swingLimit;
+            ends.Swing = swing;
+            ends.Twist = twist;
 
             // The child's joint frame as the neutral posture turns it, in the parent's joint frame: the turn in the rig's
             // model space between the rest pose and the posture, carried into the joint's frames
             var turn = Neutral(kind, parent, along, anchor, forward);
             var restOnParent = Quaternion.CreateFromRotationMatrix(onParent);
             var restJoint = Quaternion.CreateFromRotationMatrix(joint);
-            Drive(d6, D6Drive.Slerp, Quaternion.Normalize(Quaternion.Inverse(restOnParent) * turn * restJoint));
+            ends.Neutral = Quaternion.Normalize(Quaternion.Inverse(restOnParent) * turn * restJoint);
+            Drive(d6, D6Drive.Slerp, ends.Neutral);
             return d6;
         }
 
         private const float Degree = MathF.PI / 180f;
 
-        // A soft pull of the joint towards a turn of the child's frame in the parent's (NeutralPull)
+        // A soft pull of the joint towards a turn of the child's frame in the parent's (NeutralPull), the level for the
+        // middle of its range to start with (Stiffen raises it near a limit)
         private void Drive(D6Joint d6, D6Drive drive, Quaternion target)
         {
-            if (NeutralPull <= 0f) return;
-            d6.SetDrive(drive, new D6JointDrive(NeutralPull, MathF.Max(0f, NeutralDamping), float.MaxValue, true));
+            if (_levels == null)
+            {
+                _levels = new D6JointDrive[Levels];
+                for (int l = 0; l < Levels; l++)
+                {
+                    float share = l / (Levels - 1f);
+                    _levels[l] = new D6JointDrive(MathF.Max(0f, NeutralPull) + MathF.Max(0f, EdgePull) * share * share,
+                                                  MathF.Max(0f, NeutralDamping) + MathF.Max(0f, EdgeDamping) * share, float.MaxValue, true);
+                }
+            }
+            d6.SetDrive(drive, _levels[0]);
             d6.DrivePosition = Matrix4x4.CreateFromQuaternion(target);
         }
 
@@ -523,7 +582,7 @@ namespace Freefall.Components
 
                 if (asleep || _fallen >= SettleAfter)
                 {
-                    Lie();
+                    Lie(asleep);
                     return;
                 }
             }
@@ -531,12 +590,13 @@ namespace Freefall.Components
             Place(PhysicsWorld.StepFraction);
         }
 
-        // At rest: the last pose is kept, the bodies go
-        private void Lie()
+        // At rest: the last pose is kept, the fall reported, the bodies go
+        private void Lie(bool slept)
         {
             Array.Copy(_nowAt, _wasAt, _nowAt.Length);
             Array.Copy(_nowTurn, _wasTurn, _nowTurn.Length);
             Place(1f);
+            Report(slept);
             Release();
             _state = State.Lying;
         }
@@ -636,10 +696,210 @@ namespace Freefall.Components
             }
         }
 
+        // ---- Before each step (PhysicsWorld.BeforeStep, main thread) ----
+
+        private static void BeforeStep()
+        {
+            for (int i = s_falling.Count - 1; i >= 0; i--)
+            {
+                var ragdoll = s_falling[i];
+                ragdoll.Measure();
+                ragdoll.Stiffen();
+            }
+        }
+
+        // A joint as it is bent now: the part's joint frame in its parent's, split as PhysX's D6 does into a twist about
+        // the part's own axis and the swing of that axis away from the parent's (a hinge's bend is its twist)
+        private struct Bend
+        {
+            public Quaternion Turn, OnParent, OnPart;
+            public float Twist, Swing;
+            public Vector3 SwingAxis;       // world, unit; zero with no swing
+        }
+
+        private Bend Read(int i)
+        {
+            ref var ends = ref _ends[i];
+            var bend = new Bend
+            {
+                OnParent = _actors[ends.Parent].GlobalPoseQuat * ends.OnParent,
+                OnPart = _actors[i].GlobalPoseQuat * ends.OnPart,
+            };
+            var turn = Quaternion.Conjugate(bend.OnParent) * bend.OnPart;
+            if (turn.W < 0f) turn = -turn;
+            bend.Turn = turn;
+
+            var twist = turn.X * turn.X + turn.W * turn.W > 1e-10f
+                ? Quaternion.Normalize(new Quaternion(turn.X, 0f, 0f, turn.W)) : Quaternion.Identity;
+            bend.Twist = 2f * MathF.Atan2(twist.X, twist.W);
+            if (ends.Hinge) return bend;
+
+            var swing = turn * Quaternion.Conjugate(twist);
+            var swingBy = new Vector3(swing.X, swing.Y, swing.Z);
+            float sine = swingBy.Length();
+            if (sine > 1e-6f)
+            {
+                bend.Swing = 2f * MathF.Atan2(sine, MathF.Abs(swing.W));
+                bend.SwingAxis = Vector3.Transform(swingBy / sine, bend.OnParent);
+            }
+            return bend;
+        }
+
+        // Within 2° of a hard limit
+        private static bool AtLimit(in Ends ends, in Bend bend)
+        {
+            const float Near = 2f * Degree;
+            return ends.Hinge
+                ? bend.Twist >= ends.High - Near || bend.Twist <= ends.Low + Near
+                : bend.Swing >= ends.Swing - Near || MathF.Abs(bend.Twist) >= ends.Twist - Near;
+        }
+
+        /// <summary>
+        /// The pull towards neutral made harder near the limits, as the picture of a soft pull towards neutral has it:
+        /// as it is in the middle of a joint's range, then from <see cref="EdgeBand"/> before a limit up to
+        /// <see cref="EdgePull"/> more stiffness (as the square of the way in) and <see cref="EdgeDamping"/> more damping at
+        /// the limit. It is the joint's own drive, which PhysX works out with the step, so damping of any strength stays
+        /// stable: torques of the same size added from here before the step threw bodies across the floor
+        /// (RagdollBench, 2026-12-03). The hard limit stays behind it: a body lying on a limb cannot bend it past. The
+        /// drive changes only when a joint crosses into another of the <see cref="Levels"/>; a sleeping pair is left.
+        /// </summary>
+        private void Stiffen()
+        {
+            if (_actors == null || _ends == null || _levels == null || (EdgePull <= 0f && EdgeDamping <= 0f)) return;
+            float band = MathF.Max(0f, EdgeBand) * Degree;
+            if (band <= 0f) return;
+
+            for (int i = 0; i < _actors.Length; i++)
+            {
+                if (_joints[i] == null) continue;
+                ref var ends = ref _ends[i];
+                if (_actors[ends.Parent].IsSleeping && _actors[i].IsSleeping) continue;
+
+                var bend = Read(i);
+                float into = ends.Hinge
+                    ? Into(bend.Twist, ends.Low, ends.High, MathF.Min(band, 5f * Degree), band)
+                    : MathF.Max(Into(bend.Twist, -ends.Twist, ends.Twist, MathF.Min(band, ends.Twist * 0.5f), MathF.Min(band, ends.Twist * 0.5f)),
+                                Into(bend.Swing, -ends.Swing, ends.Swing, MathF.Min(band, ends.Swing * 0.5f), MathF.Min(band, ends.Swing * 0.5f)));
+                int level = Math.Clamp((int)MathF.Round(into * (Levels - 1)), 0, Levels - 1);
+                if (level == ends.Level) continue;
+                ends.Level = level;
+                _joints[i].SetDrive(ends.Hinge ? D6Drive.Twist : D6Drive.Slerp, _levels[level]);
+            }
+        }
+
+        // How far into the band before either end an angle is, 0 (outside it) to 1 (at the limit)
+        private static float Into(float angle, float low, float high, float lowBand, float highBand)
+        {
+            if (highBand > 0f && angle > high - highBand) return MathF.Min((angle - (high - highBand)) / highBand, 1f);
+            if (lowBand > 0f && angle < low + lowBand) return MathF.Min((low + lowBand - angle) / lowBand, 1f);
+            return 0f;
+        }
+
+        // ---- How the fall goes (LastFall) ----
+
+        // Seconds into a fall from which a body counts as down: what moves after it is jiggling, sliding, settling
+        private const float LateFrom = 1.5f;
+
+        private int _measuredSteps, _jointSteps, _limitSteps, _lateSteps;
+        private float _lateSpeed, _lateTravel;
+        private Vector3 _pelvisWas;
+        private FallReport _report;
+
+        /// <summary>How a fall went, written when the body comes to rest (<see cref="LastFall"/>): for comparing settings.</summary>
+        public struct FallReport
+        {
+            /// <summary>Seconds from the fall to rest.</summary>
+            public float Seconds;
+
+            /// <summary>Came to rest because every part slept; false: <see cref="SettleAfter"/> ran out while it still moved.</summary>
+            public bool Slept;
+
+            /// <summary>The parts' mean speed, m/s, from 1.5 s on: what still moves once the body is down (jiggling, sliding).</summary>
+            public float LateSpeed;
+
+            /// <summary>Metres the pelvis went along the ground from 1.5 s on.</summary>
+            public float LateTravel;
+
+            /// <summary>Share of the joints' steps spent within 2° of a hard limit.</summary>
+            public float AtLimits;
+
+            /// <summary>Joints within 2° of a hard limit when it came to rest, of <see cref="Joints"/>.</summary>
+            public int EndAtLimits;
+
+            /// <summary>Mean degrees the joints lie from the neutral body posture at rest.</summary>
+            public float EndFromNeutral;
+
+            public int Joints;
+        }
+
+        /// <summary>How the last fall went (zeroes before the first has come to rest).</summary>
+        [Freefall.Reflection.DontSerialize]
+        public FallReport LastFall => _report;
+
+        private void StartMeasuring()
+        {
+            _measuredSteps = _jointSteps = _limitSteps = _lateSteps = 0;
+            _lateSpeed = _lateTravel = 0f;
+            _pelvisWas = _actors[0].GlobalPosePosition;
+        }
+
+        // The step's share of the report: joints at their limits, and once the body is down its speed and the pelvis's way
+        private void Measure()
+        {
+            if (_actors == null || _ends == null) return;
+            _measuredSteps++;
+            for (int i = 0; i < _actors.Length; i++)
+            {
+                if (_joints[i] == null) continue;
+                _jointSteps++;
+                if (AtLimit(_ends[i], Read(i))) _limitSteps++;
+            }
+
+            var pelvis = _actors[0].GlobalPosePosition;
+            if (_measuredSteps * PhysicsWorld.StepSeconds >= LateFrom)
+            {
+                float speed = 0f;
+                foreach (var actor in _actors) speed += actor.LinearVelocity.Length();
+                _lateSpeed += speed / _actors.Length;
+                _lateSteps++;
+                _lateTravel += new Vector2(pelvis.X - _pelvisWas.X, pelvis.Z - _pelvisWas.Z).Length();
+            }
+            _pelvisWas = pelvis;
+        }
+
+        // The report, from the counts and the pose it rests in (before the bodies go)
+        private void Report(bool slept)
+        {
+            if (_actors == null || _ends == null) return;
+            int joints = 0, atLimits = 0;
+            float fromNeutral = 0f;
+            for (int i = 0; i < _actors.Length; i++)
+            {
+                if (_joints[i] == null) continue;
+                var bend = Read(i);
+                joints++;
+                if (AtLimit(_ends[i], bend)) atLimits++;
+                float w = MathF.Abs(Quaternion.Dot(bend.Turn, _ends[i].Neutral));
+                fromNeutral += 2f * MathF.Acos(MathF.Min(w, 1f)) / Degree;
+            }
+            _report = new FallReport
+            {
+                Seconds = _fallen,
+                Slept = slept,
+                LateSpeed = _lateSteps > 0 ? _lateSpeed / _lateSteps : 0f,
+                LateTravel = _lateTravel,
+                AtLimits = _jointSteps > 0 ? (float)_limitSteps / _jointSteps : 0f,
+                EndAtLimits = atLimits,
+                EndFromNeutral = joints > 0 ? fromNeutral / joints : 0f,
+                Joints = joints,
+            };
+        }
+
         // ---- Small things ----
 
         private void Release()
         {
+            s_falling.Remove(this);
             if (_actors == null) return;
             var scene = PhysicsWorld.Scene;
             if (_joints != null)
@@ -655,6 +915,7 @@ namespace Freefall.Components
             _actors = null;
             _shapes = null;
             _joints = null;
+            _levels = null;         // made again at the next fall, from its settings then
         }
 
         private static Matrix4x4 Rigid(in Matrix4x4 matrix)
