@@ -93,7 +93,7 @@ namespace Freefall.Base
         private EntitySerializer.Job? _read;
         private readonly HashSet<PCGComponent> _ran = new();
         private int _ranTotal;
-        private bool _batchOpen;
+        private bool _batchOpen, _cacheChecked;
         private int _terrainFrames, _finishFrames, _woken;
         private readonly List<(Task Task, string What)> _waits = new();
         private readonly List<(Func<long, bool> Work, string What)> _work = new();
@@ -308,6 +308,8 @@ namespace Freefall.Base
                     {
                         _serializer = new EntitySerializer();
                         _read = _serializer.BeginLoad(_yaml);
+                        PCGCache.BeginLoad(this, _yaml);   // the PCG placements kept by the last load, read meanwhile
+                        AssetPrefetch.Start(_yaml);        // and the meshes and clips it references, unpacked on the workers
                     }
                     Activity = _read.Activity;
                     if (!_read.Step(deadline)) return false;
@@ -342,6 +344,21 @@ namespace Freefall.Base
                     {
                         ObstacleCache.BeginBatch();
                         _batchOpen = true;
+                    }
+                    if (!_cacheChecked)
+                    {
+                        // Which generators' placements an earlier load kept with nothing they read changed since. Once the
+                        // heights are in: what woke with the terrain's heights (a hill town's pads and streets) adds stamps
+                        // that bake again here, and a key read from the heights before would differ from load to load
+                        if (PCGScheduler.TerrainHeightsPending)
+                        {
+                            Activity = "Generating: terrain heights";
+                            return false;
+                        }
+                        _cacheChecked = true;
+                        Activity = "Generating: checking what is kept";
+                        PCGCache.Prepare(PCGScheduler.Pending, Entities);
+                        if (Stopwatch.GetTimestamp() >= deadline) return false;
                     }
                     int ranBefore = _ran.Count;
                     bool queueDone = PCGScheduler.RunQueued(deadline, _ran, _report.GraphRan);
@@ -469,6 +486,8 @@ namespace Freefall.Base
             for (int i = 0; i < _stepMs.Length; i++)
                 text.Append($" {(Step)i} {_stepMs[i]:F0}/{_stepEndS[i]:F1}");
             text.Append($"); {_slices} slices, longest {_longestSliceMs:F0} ms; PCG {_ranTotal} runs");
+            text.Append(PCGCache.EndLoad(write: Error == null && !Superseded));
+            text.Append(AssetPrefetch.Stop());
             if (_texturesAtStart > 0)
                 text.Append($"; {_texturesAtStart} textures waited for over {_textureFrames} frames ({Stopwatch.GetElapsedTime(_textureWaitStart).TotalSeconds:F1} s)");
             _work.Clear();   // a script's work is not kept (the last load stays referenced: SceneManager.LastLoad)
@@ -517,6 +536,7 @@ namespace Freefall.Base
         private static readonly string[] Sections =
         {
             "Wake-up", "PCG", "PCG graph", "PCG destroy output", "PCG placements end", "PCG output changed",
+            "PCG restore", "PCG restore assets", "PCG restore begin", "PCG restore place", "PCG restore cells", "Cells work", "Cells rings", "Cells far prep", "Cells watch", "Cells ids", "Cells slices", "Cells far forms",
             "Graph nodes on workers", "ExcludeStamps gather", "ExcludeStamps filter", "Prefab.Instantiate", "Prefab.ApplyTo",
             "Parse YAML", "Resolve references", "Resolve assets", "Hydrate prefabs",
             "TerrainRenderer", "Terrain texture arrays", "Terrain holes", "Terrain height plan", "Terrain palettes",
@@ -536,6 +556,8 @@ namespace Freefall.Base
         private readonly Dictionary<string, double> _wakeMs = new();
         private readonly Dictionary<string, double> _pcgNodeMs = new();   // the node types under "PCG graph"
         private readonly Dictionary<string, (int Runs, double Ms, double MaxMs, string MaxOf)> _graphs = new();
+
+        private readonly Dictionary<string, (int Count, long Ticks)> _loadsAtStart = AssetManager.LoadTotals();
 
         public SceneLoadReport() => Freefall.Graph.NodeGraph.WorkerStats.Take();   // from here on
 
@@ -613,6 +635,21 @@ namespace Freefall.Base
             foreach (var n in Sections)
                 if (_sectionMs.TryGetValue(n, out var ms)) sections.Add($"{n} {ms:F0}");
             text.Append(". Sections (ms): ").Append(string.Join(", ", sections));
+
+            // The asset loads of the load, by type: their own time (what they load in turn left out), on any thread
+            var loads = new List<(string Type, int Count, double Ms)>();
+            foreach (var (type, now) in AssetManager.LoadTotals())
+            {
+                var was = _loadsAtStart.GetValueOrDefault(type);
+                if (now.Count > was.Count)
+                    loads.Add((type, now.Count - was.Count, (now.Ticks - was.Ticks) * 1000.0 / Stopwatch.Frequency));
+            }
+            if (loads.Count > 0)
+            {
+                loads.Sort((a, b) => b.Ms.CompareTo(a.Ms));
+                text.Append($". Asset loads (own ms, count; {loads.Sum(l => l.Ms):F0} ms in all): ")
+                    .Append(string.Join(", ", loads.GetRange(0, Math.Min(10, loads.Count)).ConvertAll(l => $"{l.Type} {l.Ms:F0} ({l.Count})")));
+            }
 
             var wake = new List<KeyValuePair<string, double>>(_wakeMs);
             wake.Sort((a, b) => b.Value.CompareTo(a.Value));

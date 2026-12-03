@@ -228,6 +228,10 @@ namespace Freefall.Components
                 pair.Value.SetParameter("CloudParamsIdx", cloudParamsIdx);
                 pair.Value.SetParameter("CloudsOn", Graphics.Clouds.Active ? 1u : 0u);
                 pair.Value.SetParameter("TerrainIdx", Graphics.Atmosphere.TerrainIdx);
+                // The cold by place for any material (climate.hlsli): a rock's moss where summers are mild
+                pair.Value.SetParameter("SceneClimateMap", Graphics.ClimateMap.Srv);
+                pair.Value.SetParameter("SceneClimateRect", Graphics.ClimateMap.Rect);
+                pair.Value.SetParameter("SceneClimateNow", Graphics.ClimateMap.Now);
                 pair.Value.SetParameter("FarTierFrom", Graphics.FarTier.From);
                 pair.Value.SetParameter("FarTierBand", Graphics.FarTier.Band);
                 pair.Value.SetParameter("FarTierCell", Graphics.FarTier.CellSize);

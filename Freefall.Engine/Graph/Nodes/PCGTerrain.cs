@@ -33,6 +33,42 @@ namespace Freefall.PCG
         Freefall.Components.PCGComponent Owner { get; set; }
     }
 
+    /// <summary>
+    /// A node that takes part of its context from the generator that runs it, beyond the spline and the transform: a
+    /// component on the generator's entity that says what the run is for. A graph is shared by every generator that uses
+    /// it, so a node has no other way to tell them apart. (2026-12-01: the project's rock dresser runs one graph over the
+    /// terrain in tiles, each tile a generator with a component that holds its area; RockCover reads it from there.)
+    /// Reading the generator's own entity does not change the generator's <see cref="Freefall.Components.PCGComponent.ReadStage"/>.
+    /// </summary>
+    public interface IGeneratorNode
+    {
+        /// <summary>The executing PCGComponent. Injected before execution.</summary>
+        Freefall.Components.PCGComponent Generator { get; set; }
+    }
+
+    /// <summary>
+    /// A node whose run for a generator can be worked out before that generator's turn, on a worker, side by side with
+    /// the runs of the next generators (<see cref="PCGAhead"/>): for a node whose output hangs on its settings, its seed
+    /// and its generator alone, not on its inputs' points. One generator runs at a time, so a node that is most of every
+    /// run (the rock dresser's RockCover, a tile at a time: 43 s of a TestWorld load in 1,343 tiles) kept one core busy.
+    /// </summary>
+    public interface IWorksAhead
+    {
+        /// <summary>Main thread, before the generators run: what this node's run for <paramref name="generator"/> will
+        /// read, captured, with whatever must happen on the main thread done; null where the run is not worked out
+        /// ahead. <paramref name="seed"/> is the seed the node runs with for that generator.</summary>
+        object AheadState(Freefall.Components.PCGComponent generator, int seed);
+
+        /// <summary>On a worker, beside the same node's runs for other generators: the run worked out from what
+        /// <see cref="AheadState"/> captured. It changes nothing of the node (generators sharing a graph share its
+        /// nodes) and nothing else shared.</summary>
+        object WorkAhead(object state);
+
+        /// <summary>Set before the node runs for a generator: what was worked out ahead for that run, or null (the
+        /// node then works it out itself).</summary>
+        object Ahead { get; set; }
+    }
+
     [Category("Terrain")]
     public class TerrainProjection : Node, IWorldSpaceNode, IParallelNode
     {

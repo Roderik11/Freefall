@@ -1,0 +1,1716 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Numerics;
+using System.Reflection;
+using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading.Tasks;
+using Freefall.Assets;
+using Freefall.Base;
+using Freefall.Components;
+using Freefall.Graph;
+using Freefall.Graphics;
+using Freefall.Serialization;
+using Freefall.World;
+
+namespace Freefall.PCG
+{
+    /// <summary>
+    /// PCG output kept from one scene load to the next. A load used to run every generator of the scene (TestWorld,
+    /// 2026-12-03: ~3,600 generators, Generating about half of a minute-long load); now each generator's placements are
+    /// written to the project's <c>Cache/PCG/&lt;scene guid&gt;.pcg</c> after the load, under the generator's UID and a
+    /// <b>key</b>, and the next load puts them back through the world cells, in the generator's turn, instead of running
+    /// its graph, whenever the key is the same.
+    /// <para>The key is a hash of everything the run reads, worked out at the start of the load's Generating step once the
+    /// terrain's heights are in (a hill town's pads and streets bake again there), and for a reader in its turn:</para>
+    /// <list type="bullet">
+    /// <item>the generator itself: its UID, every component of its entity and of its spline's entity as the scene would
+    /// save them (the graph, the seed, the spline's points, a rock dress tile's settings) and their world matrices;</item>
+    /// <item>the assets those reference, each by its meta (import time, size, settings) and, for a text asset (a graph, a
+    /// prefab, a material), every asset it references in turn;</item>
+    /// <item>the code: each node type of the graph and each component type on the generator and above it. Engine types by
+    /// their IL with every token read as the member it names (so a change elsewhere in the assembly changes nothing), with
+    /// every type of the engine's PCG and Graph namespaces; a project script by <see cref="ScriptVersion"/> (its source and
+    /// what it uses, as a script reload decides what to run again); and <see cref="Version"/>, raised by hand when engine
+    /// code outside those namespaces changes what a graph puts out;</item>
+    /// <item>what lies round its area (its spline's bounds and 15 m, as <see cref="PCGScheduler.OutputChanged"/> reaches,
+    /// and <see cref="EnvPadding"/> more): the terrain's height and hole pages there, and every entity of the scene file
+    /// whose reach (its renderers, splines, stamps, the records it placed, and everything below it) touches that area, as
+    /// the file has it, with the assets it references. An entity with no reach at all (the sun, the sky, managers) counts
+    /// for nothing; a global stamp counts everywhere;</item>
+    /// <item>for a generator that reads others (<see cref="PCGComponent.ReadStage"/> above 0): what the generators it sees put
+    /// out round its area (<see cref="ReadsPadding"/>), each placement's prefab, place, turn and scale, worked out in its
+    /// turn when they have all run or been restored (<see cref="ReadsOf"/>); a generator whose output is not all in the
+    /// world cells counts by its whole key. So a change in one corner of a land does not send every wood of it to run
+    /// because the land's open ground ran again.</item>
+    /// </list>
+    /// <para>Only a run that went entirely through the world cells is kept (<see cref="PCGComponent.Cells"/> on, no sink of
+    /// its own, nothing under its output but the live placements, no node that threw); the rest run in every load. The
+    /// cache is read and written by loads alone (a file load, Play and Stop alike): edits in the editor regenerate as
+    /// before, and the next load finds by the keys what they changed. What a key cannot see would be put back stale: engine
+    /// code outside the PCG and Graph namespaces (raise <see cref="Version"/>), or a project node reading an entity with no
+    /// reach or farther away than the paddings. Ground that bakes differently from load to load (Brook Crag's heights,
+    /// 2026-12-03) only costs the gain: its generators run every time. <see cref="EngineSettings.PcgCache"/> switches it off;
+    /// <c>FREEFALL_PCGCACHE_TRACE=1</c> writes what went into every key next to the file (<see cref="Trace"/>).</para>
+    /// <para><b>In a published game</b> the file is an artifact of the build (its own GUID, <see cref="CacheGuidOf"/>), read
+    /// through the packs and never written. The publish scan packs it only while its <see cref="Stamp"/> matches what is
+    /// published (<see cref="CheckForBuild"/>: the scene's YAML, every asset and code version the keys used), since the
+    /// game can work out none of that (no source files or import times, scripts built otherwise). So the game takes each
+    /// entry's own, code and surroundings parts as they are, and checks only what it can: the ground under each generator
+    /// from its own saved heights, and in a reader's turn what the generators before it put out round it.</para>
+    /// </summary>
+    public static class PCGCache
+    {
+        /// <summary>Raised by hand when engine code that is not in the PCG or Graph namespaces (the terrain's reads, splines,
+        /// prefab bounds) changes what a graph puts out: every kept run is then made again.</summary>
+        public const int Version = 1;
+
+        /// <summary>Metres round a generator's area (beyond its spline's 15 m) whose heights and entities count for its key.</summary>
+        public const float EnvPadding = 48f;
+
+        /// <summary>A project script type's version (its source and that of the types it uses), set by the editor's script
+        /// compiler; null for a type it does not know. Without it a script type is taken by its IL alone.</summary>
+        public static Func<Type, string?>? ScriptVersion;
+
+        private const uint Magic = 0x47435046;   // "FPCG"
+        private const int FileFormat = 3;
+        private const float CellSize = 256f;
+
+        // ── One load's state ──
+
+        private sealed class Entry
+        {
+            public ulong Uid;
+            public Key Key;
+            public Parts Parts;
+            public byte[] Data = Array.Empty<byte>();
+            public int Offset, Length;
+            public int Placements;
+        }
+
+        /// <summary>
+        /// What a file's entries were keyed from, beyond the scene's entities and the ground: the scene's YAML, every asset
+        /// version and every code version the keys used. A published game cannot work those out (no source files, no
+        /// import times, scripts built otherwise), so the editor packs a scene's file with a build only while its stamp still
+        /// matches what is published (<see cref="CheckForBuild"/>), and the game takes those parts of the keys as they are.
+        /// </summary>
+        public sealed class Stamp
+        {
+            public ulong Scene;
+            public readonly List<(string Guid, ulong Version)> Assets = new();
+            public readonly List<(string Type, string Version)> Code = new();
+        }
+
+        private static bool s_active;
+        private static bool s_player;      // a published game's load: read only, its own ground and reads checked
+        private static bool s_keep;        // this load writes the file (the editor, the scene as saved)
+        private static string? s_path;
+        private static Task<(Stamp? Stamp, Dictionary<ulong, Entry>? Entries)>? s_reading;
+        private static Task? s_writing;
+        private static Dictionary<ulong, Entry>? s_old;
+        private static ulong s_sceneHash;
+        private static readonly Dictionary<Type, string> s_codeUsed = new();
+        private static readonly Dictionary<PCGComponent, Key?> s_keys = new();
+        private static readonly Dictionary<PCGComponent, (Vector2 Min, Vector2 Max, bool Bounded)> s_regions = new();
+        private static readonly List<PCGComponent> s_order = new();
+        private static readonly Dictionary<PCGComponent, Entry> s_hits = new();
+        private static readonly HashSet<PCGComponent> s_maybe = new();     // readers expected back, decided in their turn
+        private static readonly HashSet<PCGComponent> s_turned = new();    // generators that ran in this load
+        private static readonly Dictionary<ulong, Entry> s_next = new();
+        private static readonly HashSet<ulong> s_clean = new();   // generators whose output in this load is all in the world cells (restored, or a run that could be replayed)
+        private static Env? s_env;
+        private static byte[]? s_yaml;
+        private static bool s_listening;
+
+        // For the load's summary
+        private static int s_restored, s_ran, s_kept, s_missed, s_dropped;
+        private static long s_restoredPlacements;
+        private static double s_readMs, s_keysMs, s_restoreMs, s_writeMs, s_readsMs;
+        private static readonly Dictionary<string, int> s_notKept = new();
+
+        /// <summary>Whether this load restores PCG output (the setting, a project or a game, a saved scene). The editor also
+        /// keeps what runs; a published game only reads what its packs hold.</summary>
+        private static bool Enabled => (Engine.Settings?.PcgCache ?? true) && Engine.Project != null;
+
+        /// <summary>The GUID a scene's cache file goes by: in the Cache folder and as an artifact in a build's packs, where the
+        /// scene's own GUID is the scene's (packs know an artifact by its GUID alone).</summary>
+        public static string CacheGuidOf(string sceneGuid)
+        {
+            var md5 = System.Security.Cryptography.MD5.HashData(Encoding.UTF8.GetBytes("PCG cache of " + sceneGuid.ToLowerInvariant()));
+            return Convert.ToHexString(md5).ToLowerInvariant();
+        }
+
+        /// <summary>Where a scene's cache file is: <c>Cache/PCG/&lt;its own GUID&gt;.pcg</c> (read through
+        /// <see cref="Artifacts"/>, so a published game finds it in its packs).</summary>
+        public static string PathOf(string sceneGuid) => Path.Combine(Engine.Project!.CacheDirectory, "PCG", CacheGuidOf(sceneGuid) + ".pcg");
+
+        /// <summary>A scene load starts reading: the cache file is read on a worker meanwhile.</summary>
+        internal static void BeginLoad(SceneLoad load, byte[] yaml)
+        {
+            Reset();
+            if (!Enabled || load.Scene == null || string.IsNullOrEmpty(load.Scene.Guid)) return;
+            s_player = !Engine.HostedByEditor;
+            // Only a load of the scene as saved writes the file: its stamp must describe the scene a build packs. Play and
+            // Stop load the scene serialized from memory, which never equals the file byte for byte (the sky turns, bodies
+            // move), so after any Play the next publish would leave the file out. They read it all the same.
+            s_keep = !s_player && ReferenceEquals(yaml, load.Scene.Yaml);
+            s_path = PathOf(load.Scene.Guid);
+            s_yaml = yaml;
+            if (!s_player)
+            {
+                // Named by the scene's own GUID before 2026-12-03
+                var old = Path.Combine(Engine.Project!.CacheDirectory, "PCG", load.Scene.Guid + ".pcg");
+                try { if (File.Exists(old)) File.Delete(old); } catch (IOException) { }
+            }
+
+            var path = s_path;
+            var writing = s_writing;
+            s_reading = Task.Run(() =>
+            {
+                writing?.Wait();   // the last load's file first
+                var sw = Stopwatch.StartNew();
+                var read = Read(path);
+                s_readMs = sw.Elapsed.TotalMilliseconds;
+                return read;
+            });
+            if (!s_listening)
+            {
+                s_listening = true;
+                MessageDispatcher.AddListener(EngineMsg.TerrainHeightsChanged, OnGroundChanged);
+                MessageDispatcher.AddListener(EngineMsg.TerrainPaintChanged, OnGroundChanged);
+            }
+        }
+
+        /// <summary>
+        /// The load's Generating step begins: the keys of every generator queued, in the order they run, and which of them
+        /// the cache holds. Main thread.
+        /// </summary>
+        internal static void Prepare(IReadOnlyCollection<PCGComponent> queued, List<Entity> entities)
+        {
+            if (s_reading == null) return;
+            var sw = Stopwatch.StartNew();
+            try { s_old = s_reading.Result.Entries; }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("PCGCache", $"Reading '{s_path}' failed: {ex.GetBaseException().Message}");
+                s_old = null;
+            }
+            s_reading = null;
+            s_active = true;
+            s_trace = Trace ? new StringBuilder() : null;
+            if (s_player)
+            {
+                PreparePlayer(queued);
+                s_keysMs = sw.Elapsed.TotalMilliseconds;
+                return;
+            }
+
+            try
+            {
+                var scene = Hasher.Start();
+                scene.Add(s_yaml!);
+                s_sceneHash = scene.Finish64();
+                s_env = Env.Build(s_yaml!, entities);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("PCGCache", $"The scene's surroundings could not be worked out, nothing is restored or kept: {ex.Message}");
+                s_active = false;
+                return;
+            }
+            s_yaml = null;
+
+            // A generator that reads nothing is decided here. One that reads others is decided in its turn, from what they
+            // put out round it by then; here it is only expected back if nothing of its own changed (the work ahead is not
+            // done for it), and runs after all if what it reads did
+            var order = new List<PCGComponent>(queued);
+            order.Sort(PCGComponent.CompareOrder);
+            foreach (var c in order)
+            {
+                if (PartsOf(c) is not { } parts || s_old == null || !s_old.TryGetValue(c.UID, out var entry)) continue;
+                if (c.ReadStage > 0)
+                {
+                    if (parts.Own == entry.Parts.Own && parts.Code == entry.Parts.Code && parts.Env == entry.Parts.Env && parts.Ground == entry.Parts.Ground) s_maybe.Add(c);
+                    else NoteChange(entry.Parts, parts with { Reads = entry.Parts.Reads });
+                    continue;
+                }
+                if (KeyOf(c) is { } k && entry.Key.Equals(k)) s_hits[c] = entry;
+                else NoteChange(entry.Parts, parts);
+            }
+            s_missed = order.Count;
+            s_keysMs = sw.Elapsed.TotalMilliseconds;
+        }
+
+        // A published game's load: the file came with the build because its stamp matched what was published, so each
+        // entry's own, code and surroundings parts stand; the ground is the game's own (its saved heights, which may not be
+        // the heights the editor last baked), and a reader's reads are worked out in its turn as in the editor
+        private static void PreparePlayer(IReadOnlyCollection<PCGComponent> queued)
+        {
+            s_yaml = null;
+            if (s_old == null) return;
+            try { s_env = Env.GroundOnly(); }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("PCGCache", $"The ground could not be read, nothing is restored: {ex.Message}");
+                s_active = false;
+                return;
+            }
+            var order = new List<PCGComponent>(queued);
+            order.Sort(PCGComponent.CompareOrder);
+            foreach (var c in order)
+            {
+                s_order.Add(c);
+                if (c.Entity == null || c.Graph == null) continue;
+                bool bounded = c.TryGetRegion(out var min, out var max);
+                s_regions[c] = (min, max, bounded);
+                if (!s_old.TryGetValue(c.UID, out var entry)) continue;
+                var parts = entry.Parts;
+                parts.Ground = s_env.Ground(bounded, min - new Vector2(EnvPadding), max + new Vector2(EnvPadding));
+                s_parts[c] = parts;
+                if (parts.Ground != entry.Parts.Ground) { NoteChange(entry.Parts, parts); continue; }
+                if (c.ReadStage > 0) s_maybe.Add(c);
+                else s_hits[c] = entry;
+            }
+            s_missed = order.Count;
+        }
+
+        /// <summary>Whether the generator's turn will put back its kept placements instead of running its graph.</summary>
+        internal static bool WillRestore(PCGComponent c) => s_active && (s_hits.ContainsKey(c) || s_maybe.Contains(c));
+
+        /// <summary>
+        /// Whether the generator's kept placements are put back for sure (decided at the start, or a reader's reads checked),
+        /// so that it can go in a batch with those after it (<see cref="RestoreBatch"/>). The first time a reader of the first
+        /// stage asks, every reader of that stage is decided: they read only what the first stage put out, and all of that is
+        /// there by then. A reader of the scene at large is decided in its own turn (<see cref="TryRestore"/>).
+        /// </summary>
+        internal static bool IsHit(PCGComponent c)
+        {
+            if (!s_active) return false;
+            if (c.ReadStage == 1 && !s_firstStageSettled) SettleFirstStage();
+            return s_hits.ContainsKey(c);
+        }
+
+        private static bool s_firstStageSettled;
+
+        private static void SettleFirstStage()
+        {
+            s_firstStageSettled = true;
+            var readers = new List<PCGComponent>();
+            foreach (var m in s_maybe)
+                if (m.ReadStage == 1) readers.Add(m);
+            readers.Sort(PCGComponent.CompareOrder);
+            foreach (var m in readers)
+            {
+                s_maybe.Remove(m);
+                if (CheckReads(m) is { } entry) s_hits[m] = entry;
+            }
+        }
+
+        // A reader's reads now against what its entry was kept with: the entry when they are the same, else noted and null
+        private static Entry? CheckReads(PCGComponent c)
+        {
+            if (s_old == null || !s_old.TryGetValue(c.UID, out var entry)) return null;
+            var sw = Stopwatch.StartNew();
+            bool same;
+            if (s_player)
+            {
+                var reads = ReadsOf(c);
+                same = reads == entry.Parts.Reads;
+                if (!same && s_parts.TryGetValue(c, out var p)) NoteChange(entry.Parts, p with { Reads = reads ?? 0 });
+            }
+            else
+            {
+                var key = KeyOf(c);
+                same = key is { } k && k.Equals(entry.Key);
+                if (!same && s_parts.TryGetValue(c, out var now)) NoteChange(entry.Parts, now);
+            }
+            s_readsMs += sw.Elapsed.TotalMilliseconds;
+            return same ? entry : null;
+        }
+
+        /// <summary>
+        /// The generator's turn in a load: its kept placements put back (true), or false and its graph runs. Main thread.
+        /// </summary>
+        internal static bool TryRestore(PCGComponent c)
+        {
+            if (!s_active) return false;
+            if (!s_hits.ContainsKey(c))
+            {
+                // A reader: what the generators before it put out round it, now that they have
+                if (!s_maybe.Remove(c) || CheckReads(c) is not { } entry) return false;
+                s_hits[c] = entry;
+            }
+            s_one[0] = c;
+            try { return RestoreBatch(s_one).Count == 0; }
+            finally { s_one[0] = null!; }
+        }
+
+        private static readonly PCGComponent[] s_one = new PCGComponent[1];
+
+        /// <summary>Generators restored together at most: a batch is one slice of the load.</summary>
+        internal const int BatchMax = 256;
+
+        /// <summary>
+        /// Puts back the kept placements of these generators (each of them <see cref="IsHit"/>), in their order, as their
+        /// turns one after another would: each one's output made again and its placements handed to the world cells in bulk
+        /// (<see cref="WorldCells.PlaceMany"/>, straight from the file's bytes), then the cells of all of them worked out side
+        /// by side on the workers (<see cref="WorldCells.EndAll"/>), then each one's run announced. Returns those that could
+        /// not be put back (a prefab gone): they run. Main thread.
+        /// </summary>
+        internal static List<PCGComponent> RestoreBatch(IReadOnlyList<PCGComponent> batch)
+        {
+            var failed = new List<PCGComponent>();
+            var done = new List<(PCGComponent C, Entry E)>(batch.Count);
+            var sw = Stopwatch.StartNew();
+            using (s_restoreMarker.Auto())
+            {
+                foreach (var c in batch)
+                {
+                    if (!s_hits.Remove(c, out var entry)) { failed.Add(c); continue; }
+                    try
+                    {
+                        bool decoded;
+                        Prefab?[] prefabs;
+                        MaterialSwap?[] swaps;
+                        int at;
+                        using (s_assetsMarker.Auto())
+                            decoded = Decode(entry, out prefabs, out swaps, out at);
+                        bool begun;
+                        using (s_beginMarker.Auto()) begun = decoded && c.RestoreBegin();
+                        if (!begun) { failed.Add(c); continue; }
+                        int count = BitConverter.ToInt32(entry.Data, at);
+                        var placements = MemoryMarshal.Cast<byte, WorldCells.BulkPlacement>(
+                            new ReadOnlySpan<byte>(entry.Data, at + 4, count * PlacementBytes));
+                        using (s_placeMarker.Auto())
+                            WorldCells.PlaceMany(c, placements, prefabs, swaps);
+                        done.Add((c, entry));
+                    }
+                    catch (Exception ex)
+                    {
+                        Debug.LogWarning("PCGCache", $"'{c.Entity?.Name}': its kept placements could not be put back ({ex.Message}); it runs");
+                        failed.Add(c);
+                    }
+                }
+
+                var owners = new List<Component>(done.Count);
+                foreach (var (c, _) in done) owners.Add(c);
+                using (s_endMarker.Auto())
+                    WorldCells.EndAll(owners);
+
+                foreach (var (c, entry) in done)
+                {
+                    c.RestoreEnd();
+                    s_next[c.UID] = entry;
+                    s_clean.Add(c.UID);
+                    s_restored++;
+                    s_restoredPlacements += entry.Placements;
+                }
+            }
+            s_restoreMs += sw.Elapsed.TotalMilliseconds;
+            return failed;
+        }
+
+        // A placement as the file keeps it (and WorldCells.BulkPlacement lays it out)
+        private const int PlacementBytes = 56;
+
+        /// <summary>
+        /// A recorder of the run's placements in place of <paramref name="sink"/>, when this run may be kept (a load's run of
+        /// a generator with a key whose placements go into the world cells); else null.
+        /// </summary>
+        internal static Recorder? Record(PCGComponent c, IPlacementSink? sink)
+        {
+            if (!s_active) return null;
+            s_ran++;
+            if (sink is not WorldCells.Sink)
+            {
+                s_clean.Remove(c.UID);
+                if (s_keep) NotKept(sink == null ? "Cells off" : "a sink of its own");
+                return null;
+            }
+            // A load that writes nothing (a published game, Play, Stop) still notes whether the run went all into the
+            // world cells: the readers after it then read its placements round them, not its whole key
+            if (!s_keep) return new Recorder(sink, writes: false);
+            // A reader that runs again in this load (what it reads ran again) reads what is there now
+            if (!s_turned.Add(c) && c.ReadStage > 0) s_keys.Remove(c);
+            if (KeyOf(c) == null) NotKept("no key");
+            return new Recorder(sink, writes: true);
+        }
+
+        /// <summary>The recorded run is done: kept for the next load if nothing else came of it.</summary>
+        internal static void Ran(PCGComponent c, Recorder recorder, bool failed, Entity? output)
+        {
+            string? why = failed ? "a node threw"
+                        : recorder.Spoiled ? "a prefab or material without a GUID"
+                        : output != null && output.Transform.Count != WorldCells.LiveOf(c) ? "entities beside its placements"
+                        : null;
+            if (why != null)
+            {
+                s_clean.Remove(c.UID);
+                if (s_keep) NotKept(why);
+                s_next.Remove(c.UID);
+                return;
+            }
+            s_clean.Add(c.UID);
+            if (!recorder.Writes || KeyOf(c) is not { } key) return;
+            var data = recorder.ToArray();
+            s_next[c.UID] = new Entry { Uid = c.UID, Key = key, Parts = s_parts[c], Data = data, Offset = 0, Length = data.Length, Placements = recorder.Count };
+            s_kept++;
+        }
+
+        private static void NotKept(string why) => s_notKept[why] = s_notKept.GetValueOrDefault(why) + 1;
+
+        /// <summary>The load is over: the file is written again on a worker (when it finished), and the state let go.</summary>
+        internal static string EndLoad(bool write)
+        {
+            string summary = "";
+            if (s_active)
+            {
+                summary = $"; PCG cache: {s_restored} of {s_missed} generators restored ({s_restoredPlacements:N0} placements, {s_restoreMs:F0} ms), {s_ran} ran" +
+                          $" ({s_kept} kept), keys {s_keysMs:F0} ms and {s_readsMs:F0} ms in readers' turns (env {s_env?.BuildMs ?? 0:F0}: reach {s_env?.ReachMs ?? 0:F0}, entities and assets {s_env?.ItemsMs ?? 0:F0}, pages {s_env?.PagesMs ?? 0:F0}), file read {s_readMs:F0} ms" +
+                          (s_dropped > 0 ? $", {s_dropped} dropped by a ground change" : "") +
+                          (s_changed.Count > 0 ? "; ran for a change of " + string.Join(", ", ToList(s_changed)) : "") +
+                          (!s_keep && !s_player ? "; nothing kept: the scene as it was in memory (Play, Stop), not as saved" : "") +
+                          (s_notKept.Count > 0 && s_keep ? "; not kept: " + string.Join(", ", ToList(s_notKept)) : "");
+                if (s_trace != null && !s_player && s_path != null)
+                {
+                    try { File.WriteAllText(Path.ChangeExtension(s_path, ".trace.txt"), s_trace.ToString()); }
+                    catch (IOException) { }
+                }
+                if (write && s_keep && s_path != null)
+                {
+                    var entries = new List<Entry>(s_next.Values);
+                    var stamp = StampOfLoad();
+                    var path = s_path;
+                    var before = s_writing;
+                    s_writing = Task.Run(() =>
+                    {
+                        before?.Wait();
+                        var sw = Stopwatch.StartNew();
+                        try { Write(path, stamp, entries); }
+                        catch (Exception ex) { Debug.LogWarning("PCGCache", $"Writing '{path}' failed: {ex.Message}"); }
+                        s_writeMs = sw.Elapsed.TotalMilliseconds;
+                    });
+                }
+            }
+            Reset();
+            return summary;
+        }
+
+        private static IEnumerable<string> ToList(Dictionary<string, int> counts)
+        {
+            foreach (var (why, n) in counts) yield return $"{n} {why}";
+        }
+
+        private static void Reset()
+        {
+            s_active = false;
+            s_player = false;
+            s_keep = false;
+            s_sceneHash = 0;
+            s_codeUsed.Clear();
+            s_path = null;
+            s_reading = null;
+            s_old = null;
+            s_keys.Clear();
+            s_parts.Clear();
+            s_changed.Clear();
+            s_trace = null;
+            s_regions.Clear();
+            s_order.Clear();
+            s_hits.Clear();
+            s_maybe.Clear();
+            s_firstStageSettled = false;
+            s_prefabHashes.Clear();
+            s_turned.Clear();
+            s_next.Clear();
+            s_clean.Clear();
+            s_env = null;
+            s_yaml = null;
+            s_restored = s_ran = s_kept = s_missed = s_dropped = 0;
+            s_restoredPlacements = 0;
+            s_readMs = s_keysMs = s_restoreMs = s_readsMs = 0;
+            s_notKept.Clear();
+        }
+
+        // Heights or paint changed during the load (a generated stamp): the generators still to come round it run, since
+        // their keys were worked out from the ground before
+        private static void OnGroundChanged(Message msg)
+        {
+            if (!s_active || s_hits.Count == 0) return;
+            if (msg.Data is not TerrainHeightsChange change || change.All)
+            {
+                s_dropped += s_hits.Count;
+                s_hits.Clear();
+                return;
+            }
+            List<PCGComponent>? drop = null;
+            foreach (var c in s_hits.Keys)
+                if (!s_regions.TryGetValue(c, out var r) || !r.Bounded || change.Overlaps(r.Min, r.Max))
+                    (drop ??= new()).Add(c);
+            if (drop == null) return;
+            foreach (var c in drop) s_hits.Remove(c);
+            s_dropped += drop.Count;
+        }
+
+        // ── Keys ──
+
+        /// <summary>A 128-bit hash in two lanes.</summary>
+        internal struct Key : IEquatable<Key>
+        {
+            public ulong A, B;
+            public bool Equals(Key other) => A == other.A && B == other.B;
+            public override bool Equals(object? obj) => obj is Key k && Equals(k);
+            public override int GetHashCode() => (int)(A ^ (A >> 32) ^ B);
+        }
+
+        /// <summary>A hash of a stream of words in two lanes.</summary>
+        internal struct Hasher
+        {
+            private ulong _a, _b;
+            private long _n;
+
+            public static Hasher Start() => new() { _a = 0x9E3779B97F4A7C15UL, _b = 0xC2B2AE3D27D4EB4FUL };
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public void Add(ulong v)
+            {
+                _a = BitOperations.RotateLeft((_a ^ v) * 0x100000001B3UL, 29) + 0x165667B19E3779F9UL;
+                _b = BitOperations.RotateLeft(_b + v * 0xC2B2AE3D27D4EB4FUL, 31) * 0x9E3779B185EBCA87UL;
+                _n++;
+            }
+
+            public void Add(int v) => Add((ulong)(uint)v);
+            public void Add(float v) => Add((ulong)BitConverter.SingleToUInt32Bits(v));
+            public void Add(Key k) { Add(k.A); Add(k.B); }
+
+            public void Add(ReadOnlySpan<byte> bytes)
+            {
+                var words = MemoryMarshal.Cast<byte, ulong>(bytes);
+                foreach (var w in words) Add(w);
+                ulong tail = 0;
+                for (int i = words.Length * 8; i < bytes.Length; i++) tail = (tail << 8) | bytes[i];
+                Add(tail);
+                Add((ulong)bytes.Length);
+            }
+
+            public void Add(string? s)
+            {
+                if (s == null) { Add(0xFFFFFFFFUL); return; }
+                Add(MemoryMarshal.AsBytes(s.AsSpan()));
+            }
+
+            public void Add(in Matrix4x4 m)
+            {
+                Add(m.M11); Add(m.M12); Add(m.M13); Add(m.M14);
+                Add(m.M21); Add(m.M22); Add(m.M23); Add(m.M24);
+                Add(m.M31); Add(m.M32); Add(m.M33); Add(m.M34);
+                Add(m.M41); Add(m.M42); Add(m.M43); Add(m.M44);
+            }
+
+            public Key Finish()
+            {
+                ulong a = Mix(_a ^ (ulong)_n), b = Mix(_b + (ulong)_n);
+                return new Key { A = a, B = b ^ a };
+            }
+
+            public ulong Finish64() => Finish().A;
+
+            private static ulong Mix(ulong x)
+            {
+                x ^= x >> 33; x *= 0xFF51AFD7ED558CCDUL;
+                x ^= x >> 33; x *= 0xC4CEB9FE1A85EC53UL;
+                x ^= x >> 33;
+                return x;
+            }
+        }
+
+        private static readonly ProfilerMarker s_restoreMarker = ProfilerMarker.Get("PCG restore");
+        private static readonly ProfilerMarker s_assetsMarker = ProfilerMarker.Get("PCG restore assets");
+        private static readonly ProfilerMarker s_endMarker = ProfilerMarker.Get("PCG restore cells");
+        private static readonly ProfilerMarker s_beginMarker = ProfilerMarker.Get("PCG restore begin");
+        private static readonly ProfilerMarker s_placeMarker = ProfilerMarker.Get("PCG restore place");
+
+        private static readonly YAMLSerializer s_serializer = new();
+
+        /// <summary>
+        /// The generator's key for this load, or null when it has none. A reader's (<see cref="PCGComponent.ReadStage"/>
+        /// above 0) reads what the generators before it put out round it, so it is asked for in its turn.
+        /// </summary>
+        private static Key? KeyOf(PCGComponent c)
+        {
+            if (s_keys.TryGetValue(c, out var known)) return known;
+            Key? key = null;
+            if (PartsOf(c) is { } parts)
+            {
+                try
+                {
+                    if (c.ReadStage > 0)
+                    {
+                        if (ReadsOf(c) is { } reads) parts.Reads = reads;
+                        else parts.Reads = 0;
+                        s_parts[c] = parts;
+                        s_trace?.Append($"{c.UID} '{c.Entity?.Name}' reads {parts.Reads:x16}\n");
+                        if (parts.Reads != 0) key = KeyOf(parts);
+                    }
+                    else key = KeyOf(parts);
+                }
+                catch (Exception ex) { Debug.LogWarning("PCGCache", $"'{c.Entity?.Name}': no key ({ex.Message})"); }
+            }
+            s_keys[c] = key;
+            return key;
+        }
+
+        /// <summary>The parts of a generator's key known before the run (itself, its code, its surroundings), once a load.</summary>
+        private static Parts? PartsOf(PCGComponent c)
+        {
+            if (s_parts.TryGetValue(c, out var known)) return known;
+            Parts? parts = null;
+            try { parts = Compute(c); }
+            catch (Exception ex) { Debug.LogWarning("PCGCache", $"'{c.Entity?.Name}': no key ({ex.Message})"); }
+            if (parts is { } p) s_parts[c] = p;
+            s_order.Add(c);
+            return parts;
+        }
+
+        /// <summary>Metres round a reader's area within which the placements of the generators it reads count for its key:
+        /// a placement outside can still reach in (a rock mass is up to ~110 m across).</summary>
+        public const float ReadsPadding = 128f;
+
+        /// <summary>
+        /// What the generators a reader sees put out round its area: each one's records and live placements there (prefab,
+        /// place, turn, scale), or its whole key where its output is not all in the world cells. Null when one of those
+        /// has no key. Worked out in the reader's turn, when they have all run or been restored.
+        /// </summary>
+        private static ulong? ReadsOf(PCGComponent c)
+        {
+            var (min, max, bounded) = s_regions.TryGetValue(c, out var r) ? r : (default, default, false);
+            var lo = min - new Vector2(ReadsPadding);
+            var hi = max + new Vector2(ReadsPadding);
+            var reads = Hasher.Start();
+            foreach (var u in s_order)
+            {
+                if (u == c || u.IsDestroyed || !c.Sees(u)) continue;
+                var (umin, umax, ubounded) = s_regions.TryGetValue(u, out var ur) ? ur : (default, default, false);
+                if (bounded && ubounded && (umax.X < lo.X || umin.X > hi.X || umax.Y < lo.Y || umin.Y > hi.Y)) continue;
+                reads.Add(u.UID);
+                if (!u.HasOutput) { reads.Add(1UL); continue; }   // nothing put out
+                if (s_clean.Contains(u.UID))
+                {
+                    // Its output is all in the world cells (kept or restored in this load): what of it lies round the reader
+                    if (WorldCells.OwnerOf(u) is { } o) reads.Add(PlacedIn(o, bounded, lo, hi));
+                    else reads.Add(2UL);
+                }
+                else if (s_keys.TryGetValue(u, out var uk) && uk is { } k) reads.Add(k);
+                else return null;
+            }
+            return reads.Finish64() | 1UL;   // never 0, which stands for none
+        }
+
+        private static readonly Dictionary<Prefab, ulong> s_prefabHashes = new();
+
+        // An owner's records and live placements within a box, in no order (a sum of each one's hash)
+        private static ulong PlacedIn(WorldCells.Owner o, bool bounded, Vector2 lo, Vector2 hi)
+        {
+            ulong sum = 0, count = 0;
+            foreach (var slice in o.Slices)
+            {
+                if (slice.Gone) continue;
+                if (bounded && (slice.Max.X < lo.X || slice.Min.X > hi.X || slice.Max.Y < lo.Y || slice.Min.Y > hi.Y)) continue;
+                foreach (int i in slice.Records)
+                {
+                    var rec = o.Records[i];
+                    var w = Vector3.Transform(rec.Position, o.ToWorld);
+                    if (bounded && (w.X < lo.X || w.X > hi.X || w.Z < lo.Y || w.Z > hi.Y)) continue;
+                    var h = Hasher.Start();
+                    h.Add(PrefabHash(o.Kinds[rec.Kind].Prefab));
+                    h.Add(w.X); h.Add(w.Y); h.Add(w.Z);
+                    h.Add(rec.Rotation.X); h.Add(rec.Rotation.Y); h.Add(rec.Rotation.Z); h.Add(rec.Rotation.W);
+                    h.Add(rec.Scale.X); h.Add(rec.Scale.Y); h.Add(rec.Scale.Z);
+                    sum += h.Finish64();
+                    count++;
+                }
+            }
+            foreach (var e in o.Live)
+            {
+                if (e == null || e.IsBeingDestroyed || e.Transform == null) continue;
+                var p = e.Transform.WorldPosition;
+                if (bounded && (p.X < lo.X || p.X > hi.X || p.Z < lo.Y || p.Z > hi.Y)) continue;
+                var h = Hasher.Start();
+                h.Add(e.Prefab?.Guid ?? e.Name);
+                h.Add(e.Transform.Matrix);
+                sum += h.Finish64();
+                count++;
+            }
+            var t = Hasher.Start();
+            t.Add(o.ToWorld);
+            t.Add(sum);
+            t.Add(count);
+            return t.Finish64();
+        }
+
+        private static ulong PrefabHash(Prefab prefab)
+        {
+            if (s_prefabHashes.TryGetValue(prefab, out var known)) return known;
+            var h = Hasher.Start();
+            h.Add(prefab.Guid);
+            return s_prefabHashes[prefab] = h.Finish64();
+        }
+
+        /// <summary>What a key is made of, kept with each entry so a load can say which part changed for a generator it ran.</summary>
+        internal struct Parts
+        {
+            public ulong Own, Code, Env, Ground, Reads;
+        }
+
+        private static readonly Dictionary<PCGComponent, Parts> s_parts = new();
+
+        /// <summary>Which part of the key changed for the generators that ran with an entry of an earlier load.</summary>
+        private static readonly Dictionary<string, int> s_changed = new();
+
+        /// <summary>
+        /// Off by default: when on, each load writes every generator's parts and what went into its own part next to the
+        /// cache file (<c>&lt;scene&gt;.trace.txt</c>), so two loads' files can be compared line by line.
+        /// </summary>
+        public static bool Trace = Environment.GetEnvironmentVariable("FREEFALL_PCGCACHE_TRACE") == "1";
+        private static StringBuilder? s_trace;
+
+        private static Parts? Compute(PCGComponent c)
+        {
+            var env = s_env;
+            if (env == null || c.Entity == null || c.Graph == null) return null;
+            var parts = new Parts();
+
+            // Itself: its components and its spline's as the scene would save them, with their world matrices
+            var own = Hasher.Start();
+            own.Add(Version);
+            own.Add(c.UID);
+            var types = new HashSet<Type>();
+            AddEntity(ref own, c.Entity, types, env);
+            var spline = c.Entity.GetComponentInChildren<Spline>();
+            if (spline?.Entity != null && spline.Entity != c.Entity) AddEntity(ref own, spline.Entity, types, env);
+            parts.Own = own.Finish64();
+
+            // Its graph's nodes and whatever is above it (the rock dresser over its tiles)
+            foreach (var node in c.Graph.Nodes) types.Add(node.GetType());
+            for (var t = c.Entity.Transform?.Parent; t != null; t = t.Parent)
+                if (t.Entity != null)
+                    foreach (var component in t.Entity.Components) types.Add(component.GetType());
+            var sorted = new List<string>();
+            foreach (var type in types)
+            {
+                var version = Code.VersionOf(type);
+                s_codeUsed[type] = version;
+                sorted.Add(type.FullName + "=" + version);
+            }
+            sorted.Sort(StringComparer.Ordinal);
+            var code = Hasher.Start();
+            foreach (var s in sorted) code.Add(s);
+            parts.Code = code.Finish64();
+
+            // What lies round it
+            bool bounded = c.TryGetRegion(out var min, out var max);
+            s_regions[c] = (min, max, bounded);
+            parts.Env = env.Around(bounded, min - new Vector2(EnvPadding), max + new Vector2(EnvPadding)).A;
+            parts.Ground = env.Ground(bounded, min - new Vector2(EnvPadding), max + new Vector2(EnvPadding));
+
+            // What it reads of other generators comes in its turn (ReadsOf); a generator that reads nothing has this
+            parts.Reads = 0x5EAD5EAD5EAD5EADUL;
+            s_trace?.Append($"{c.UID} '{c.Entity.Name}' own {parts.Own:x16} code {parts.Code:x16} env {parts.Env:x16}\n");
+            return parts;
+        }
+
+        private static Key KeyOf(in Parts parts)
+        {
+            var h = Hasher.Start();
+            h.Add(parts.Own);
+            h.Add(parts.Code);
+            h.Add(parts.Env);
+            h.Add(parts.Ground);
+            h.Add(parts.Reads);
+            return h.Finish();
+        }
+
+        private static void AddEntity(ref Hasher h, Entity e, HashSet<Type> types, Env env)
+        {
+            h.Add(e.UID);
+            h.Add(e.Transform.Matrix);
+            s_trace?.Append($"  entity {e.UID} '{e.Name}' {e.Transform.Matrix}\n");
+            foreach (var component in e.Components)
+            {
+                if (component is Transform) continue;
+                types.Add(component.GetType());
+                // Without its own UID: a component made at the load (a rock dress tile's) gets a new one every time
+                string yaml = WithoutUids(s_serializer.Serialize(component) ?? "");
+                h.Add(yaml);
+                s_trace?.Append(yaml).Append('\n');
+                foreach (var guid in Guids.In(yaml))
+                {
+                    ulong v = env.Assets.VersionOf(guid);
+                    h.Add(v);
+                    s_trace?.Append($"  asset {guid} {v:x16}\n");
+                }
+            }
+        }
+
+        private static string WithoutUids(string yaml)
+        {
+            if (!yaml.Contains("UID:", StringComparison.Ordinal)) return yaml;
+            var text = new StringBuilder(yaml.Length);
+            foreach (var line in yaml.Split('\n'))
+                if (!line.TrimStart().StartsWith("UID:", StringComparison.Ordinal)) text.Append(line).Append('\n');
+            return text.ToString();
+        }
+
+        // Why a generator with an entry of an earlier load ran: which parts of its key changed
+        private static void NoteChange(in Parts was, in Parts now)
+        {
+            var why = new List<string>(4);
+            if (was.Own != now.Own) why.Add("itself");
+            if (was.Code != now.Code) why.Add("code");
+            if (was.Env != now.Env) why.Add("surroundings");
+            if (was.Ground != now.Ground) why.Add("ground");
+            if (was.Reads != now.Reads) why.Add("what it reads");
+            string key = why.Count == 0 ? "nothing (?)" : string.Join("+", why);
+            s_changed[key] = s_changed.GetValueOrDefault(key) + 1;
+        }
+
+        // ── What lies round a generator ──
+
+        /// <summary>
+        /// The scene file's entities by where they reach, in a grid of 256 m cells, and the terrains' pages: what a key reads
+        /// round a generator. Built once per load from the file the load read and the entities it made.
+        /// </summary>
+        private sealed class Env
+        {
+            public readonly AssetVersions Assets = new();
+            public double BuildMs, ReachMs, ItemsMs, PagesMs;
+            private readonly List<ulong> _global = new();
+            private readonly Dictionary<(int, int), List<ulong>> _cells = new();
+            private readonly Dictionary<(int, int), ulong> _cellHashes = new();
+            private readonly List<(Vector2 Origin, Vector2 Size, int Resolution, TerrainPages Pages, ulong[] PageHashes)> _terrains = new();
+
+            public static Env Build(byte[] yaml, List<Entity> entities)
+            {
+                var sw = Stopwatch.StartNew();
+                var env = new Env();
+                var byUid = new Dictionary<ulong, Entity>(entities.Count);
+                foreach (var e in entities)
+                    if (e != null) byUid.TryAdd(e.UID, e);
+
+                var reach = new Reach();
+                foreach (var (uid, start, length) in Groups(yaml))
+                {
+                    if (!byUid.TryGetValue(uid, out var entity) || entity.Transform == null || entity.IsBeingDestroyed) continue;
+                    long r0 = Stopwatch.GetTimestamp();
+                    var box = reach.Of(entity.Transform);
+                    env.ReachMs += Stopwatch.GetElapsedTime(r0).TotalMilliseconds;
+                    if (!box.Any) continue;   // the sun, the sky, managers: nothing of theirs stands anywhere
+
+                    var span = new ReadOnlySpan<byte>(yaml, start, length);
+                    var h = Hasher.Start();
+                    h.Add(span);
+                    long a0 = Stopwatch.GetTimestamp();
+                    foreach (var guid in Guids.In(span)) h.Add(env.Assets.VersionOf(guid));
+                    env.ItemsMs += Stopwatch.GetElapsedTime(a0).TotalMilliseconds;
+                    ulong item = h.Finish64();
+                    s_trace?.Append($"item {uid} '{entity.Name}' {item:x16} {(box.Global ? "global" : $"{box.Min} {box.Max}")}\n");
+
+                    if (box.Global) { env._global.Add(item); continue; }
+                    var (x0, z0) = CellOf(box.Min);
+                    var (x1, z1) = CellOf(box.Max);
+                    if ((long)(x1 - x0 + 1) * (z1 - z0 + 1) > 16384) { env._global.Add(item); continue; }
+                    for (int z = z0; z <= z1; z++)
+                        for (int x = x0; x <= x1; x++)
+                        {
+                            if (!env._cells.TryGetValue((x, z), out var list)) env._cells[(x, z)] = list = new List<ulong>(2);
+                            list.Add(item);
+                        }
+                }
+
+                env.AddGround();
+                env.BuildMs = sw.Elapsed.TotalMilliseconds;
+                return env;
+            }
+
+            /// <summary>Only the terrains' pages: a published game checks the ground under each generator, nothing else.</summary>
+            public static Env GroundOnly()
+            {
+                var sw = Stopwatch.StartNew();
+                var env = new Env();
+                env.AddGround();
+                env.BuildMs = sw.Elapsed.TotalMilliseconds;
+                return env;
+            }
+
+            private void AddGround()
+            {
+                var env = this;
+                long p0 = Stopwatch.GetTimestamp();
+                foreach (var renderer in ComponentCache<TerrainRenderer>.All)
+                {
+                    if (renderer.IsDestroyed || renderer.Terrain?.Pages is not { } pages || renderer.Transform == null) continue;
+                    var p = renderer.Transform.WorldPosition;
+                    var hashes = new ulong[pages.PagesAcross * pages.PagesAcross];
+                    ParallelWork.For(hashes.Length, i =>
+                    {
+                        int px = i % pages.PagesAcross, pz = i / pages.PagesAcross;
+                        var h = Hasher.Start();
+                        var heights = pages.HeightPage(px, pz);
+                        if (heights.IsEmpty) h.Add(1UL); else h.Add(MemoryMarshal.AsBytes(heights));
+                        var holes = pages.HolePage(px, pz);
+                        if (holes.IsEmpty) h.Add(2UL); else h.Add(holes);
+                        hashes[i] = h.Finish64();
+                    });
+                    if (s_trace != null) for (int i = 0; i < hashes.Length; i++) s_trace.Append($"page {i % pages.PagesAcross},{i / pages.PagesAcross} {hashes[i]:x16}\n");
+                    env._terrains.Add((new Vector2(p.X, p.Z), renderer.Terrain.TerrainSize, pages.Resolution, pages, hashes));
+                }
+                env.PagesMs = Stopwatch.GetElapsedTime(p0).TotalMilliseconds;
+            }
+
+            private static (int, int) CellOf(Vector2 p) => ((int)MathF.Floor(p.X / CellSize), (int)MathF.Floor(p.Y / CellSize));
+
+            /// <summary>The scene file's entities that reach an area (or all of them when it has none): one key.</summary>
+            public Key Around(bool bounded, Vector2 min, Vector2 max)
+            {
+                var h = Hasher.Start();
+                foreach (var g in _global) h.Add(g);
+                if (!bounded)
+                {
+                    var keys = new List<(int, int)>(_cells.Keys);
+                    keys.Sort();
+                    foreach (var k in keys) { h.Add(k.Item1); h.Add(k.Item2); h.Add(CellHash(k)); }
+                }
+                else
+                {
+                    var (x0, z0) = CellOf(min);
+                    var (x1, z1) = CellOf(max);
+                    for (int z = z0; z <= z1; z++)
+                        for (int x = x0; x <= x1; x++)
+                            if (_cells.ContainsKey((x, z))) { h.Add(x); h.Add(z); h.Add(CellHash((x, z))); }
+                }
+                return h.Finish();
+            }
+
+            /// <summary>The terrains' height and hole pages under an area (or all of them when it has none).</summary>
+            public ulong Ground(bool bounded, Vector2 min, Vector2 max)
+            {
+                var h = Hasher.Start();
+                foreach (var (origin, size, resolution, pages, hashes) in _terrains)
+                {
+                    int across = pages.PagesAcross;
+                    int px0 = 0, pz0 = 0, px1 = across, pz1 = across;   // px1, pz1 exclusive
+                    if (bounded)
+                    {
+                        float toSampleX = (resolution - 1) / MathF.Max(size.X, 1f), toSampleZ = (resolution - 1) / MathF.Max(size.Y, 1f);
+                        int sx0 = (int)MathF.Floor((min.X - origin.X) * toSampleX), sz0 = (int)MathF.Floor((min.Y - origin.Y) * toSampleZ);
+                        int sx1 = (int)MathF.Ceiling((max.X - origin.X) * toSampleX) + 1, sz1 = (int)MathF.Ceiling((max.Y - origin.Y) * toSampleZ) + 1;
+                        if (sx1 <= 0 || sz1 <= 0 || sx0 > resolution - 1 || sz0 > resolution - 1) continue;
+                        (px0, pz0, px1, pz1) = pages.PagesOf(Math.Max(0, sx0), Math.Max(0, sz0), Math.Min(resolution, sx1), Math.Min(resolution, sz1));
+                    }
+                    for (int pz = pz0; pz < pz1; pz++)
+                        for (int px = px0; px < px1; px++)
+                        {
+                            h.Add(px); h.Add(pz);
+                            h.Add(hashes[pz * across + px]);
+                        }
+                }
+                return h.Finish64();
+            }
+
+            private ulong CellHash((int, int) cell)
+            {
+                if (_cellHashes.TryGetValue(cell, out var known)) return known;
+                var h = Hasher.Start();
+                foreach (var item in _cells[cell]) h.Add(item);
+                return _cellHashes[cell] = h.Finish64();
+            }
+
+            /// <summary>Each entity's document group in the file: its Entity document and the component documents after it.</summary>
+            private static IEnumerable<(ulong Uid, int Start, int Length)> Groups(byte[] yaml)
+            {
+                int n = yaml.Length;
+                int groupStart = -1;
+                ulong groupUid = 0;
+                int i = n >= 3 && yaml[0] == 0xEF && yaml[1] == 0xBB && yaml[2] == 0xBF ? 3 : 0;   // the file's BOM
+                while (i < n)
+                {
+                    // Documents begin with a line "---"
+                    int lineEnd = Array.IndexOf(yaml, (byte)'\n', i);
+                    if (lineEnd < 0) lineEnd = n;
+                    bool separator = lineEnd - i >= 3 && yaml[i] == '-' && yaml[i + 1] == '-' && yaml[i + 2] == '-'
+                                     && (lineEnd - i == 3 || yaml[i + 3] == '\r');
+                    if (separator && StartsWith(yaml, lineEnd + 1, "Entity:"))
+                    {
+                        if (groupStart >= 0) yield return (groupUid, groupStart, i - groupStart);
+                        groupStart = i;
+                        groupUid = UidAfter(yaml, lineEnd + 1);
+                    }
+                    i = lineEnd + 1;
+                }
+                if (groupStart >= 0) yield return (groupUid, groupStart, n - groupStart);
+            }
+
+            private static bool StartsWith(byte[] b, int at, string s)
+            {
+                if (at + s.Length > b.Length) return false;
+                for (int k = 0; k < s.Length; k++)
+                    if (b[at + k] != s[k]) return false;
+                return true;
+            }
+
+            // The "UID: n" line of the document beginning at `at`
+            private static ulong UidAfter(byte[] b, int at)
+            {
+                int end = Math.Min(b.Length, at + 512);
+                for (int k = at; k + 5 < end; k++)
+                {
+                    if (b[k] != 'U' || b[k + 1] != 'I' || b[k + 2] != 'D' || b[k + 3] != ':') continue;
+                    int j = k + 4;
+                    while (j < end && b[j] == ' ') j++;
+                    ulong v = 0;
+                    while (j < end && b[j] >= '0' && b[j] <= '9') v = v * 10 + (ulong)(b[j++] - '0');
+                    return v;
+                }
+                return 0;
+            }
+        }
+
+        /// <summary>Where an entity and everything below it stand on the ground (XZ), worked out once per transform.</summary>
+        private sealed class Reach
+        {
+            public struct Box
+            {
+                public Vector2 Min, Max;
+                public bool HasBox, Global;
+                public bool Any => HasBox || Global;
+
+                public void Add(Vector2 min, Vector2 max)
+                {
+                    if (!(min.X <= max.X && min.Y <= max.Y) || !float.IsFinite(min.X) || !float.IsFinite(max.X)
+                        || !float.IsFinite(min.Y) || !float.IsFinite(max.Y)) return;
+                    if (!HasBox) { Min = min; Max = max; HasBox = true; return; }
+                    Min = Vector2.Min(Min, min);
+                    Max = Vector2.Max(Max, max);
+                }
+
+                public void Add(in Box other)
+                {
+                    if (other.Global) Global = true;
+                    if (other.HasBox) Add(other.Min, other.Max);
+                }
+            }
+
+            private readonly Dictionary<Transform, Box> _known = new();
+            private readonly Dictionary<Component, WorldCells.Owner> _owners = new();
+
+            public Reach()
+            {
+                foreach (var o in WorldCells.Owners)
+                    if (o.Component != null && o.Component is not PCGComponent) _owners[o.Component] = o;
+            }
+
+            public Box Of(Transform t)
+            {
+                if (_known.TryGetValue(t, out var known)) return known;
+                var box = new Box();
+                var e = t.Entity;
+                // A body made at the load (a settlement's people, a herd's animals) stands wherever it was put this time:
+                // where the entity above it reaches must be the same in every load
+                if (e != null && e.DontSave && (e.GetComponent<Animator>() != null || e.GetComponent<NavMeshAgent>() != null))
+                {
+                    _known[t] = box;
+                    return box;
+                }
+                if (e != null)
+                {
+                    foreach (var component in e.Components)
+                    {
+                        switch (component)
+                        {
+                            case SkinnedMeshRenderer: break;
+                            case PersistentRenderer r when r.BoundingSphere.Radius > 0f:
+                                var c = r.BoundingSphere.Center;
+                                float rad = r.BoundingSphere.Radius;
+                                box.Add(new Vector2(c.X - rad, c.Z - rad), new Vector2(c.X + rad, c.Z + rad));
+                                break;
+                            case Spline s when s.TryGetWorldBoundsXZ(0f, out var smin, out var smax):
+                                box.Add(smin, smax);
+                                break;
+                            case TerrainStamp stamp:
+                                if (stamp.IsGlobal) box.Global = true;
+                                else
+                                {
+                                    try
+                                    {
+                                        var b = stamp.GetWorldBounds();
+                                        box.Add(new Vector2(b.Min.X, b.Min.Z), new Vector2(b.Max.X, b.Max.Z));
+                                    }
+                                    catch (Exception) { box.Global = true; }
+                                }
+                                break;
+                            case TerrainRenderer tr when tr.Terrain != null:
+                                var p = t.WorldPosition;
+                                box.Add(new Vector2(p.X, p.Z), new Vector2(p.X + tr.Terrain.TerrainSize.X, p.Z + tr.Terrain.TerrainSize.Y));
+                                break;
+                        }
+                        if (_owners.TryGetValue(component, out var owner) && WorldCells.TryGetBoundsXZ(owner, out var omin, out var omax))
+                            box.Add(omin, omax);
+                    }
+                }
+                for (int i = 0; i < t.Count; i++)
+                {
+                    var child = t.GetChild(i);
+                    if (child == null || PCGComponent.IsOutput(child.Entity)) continue;
+                    var cb = Of(child);
+                    box.Add(cb);
+                }
+                _known[t] = box;
+                return box;
+            }
+        }
+
+        /// <summary>The 32-hex-digit GUIDs in a text (asset references as the scene and the serializer write them).</summary>
+        private static class Guids
+        {
+            public static List<string> In(string text) => In(Encoding.UTF8.GetBytes(text));
+
+            public static List<string> In(ReadOnlySpan<byte> text)
+            {
+                var found = new List<string>();
+                int run = 0;
+                for (int i = 0; i <= text.Length; i++)
+                {
+                    bool hex = i < text.Length && IsHex(text[i]);
+                    if (hex) { run++; continue; }
+                    bool word = i < text.Length && IsWord(text[i]);
+                    if (run == 32 && !word && (i - 33 < 0 || !IsWord(text[i - 33])))
+                        found.Add(Encoding.ASCII.GetString(text.Slice(i - 32, 32)).ToLowerInvariant());
+                    run = 0;
+                }
+                return found;
+            }
+
+            private static bool IsHex(byte b) => b is >= (byte)'0' and <= (byte)'9' or >= (byte)'a' and <= (byte)'f' or >= (byte)'A' and <= (byte)'F';
+            private static bool IsWord(byte b) => IsHex(b) || b is >= (byte)'g' and <= (byte)'z' or >= (byte)'G' and <= (byte)'Z' or (byte)'_';
+        }
+
+        /// <summary>
+        /// An asset's version: its meta (import time, file size, import settings) and, for a text file (a graph, a prefab, a
+        /// material), the versions of the assets it references. One load's worth, remembered.
+        /// </summary>
+        private sealed class AssetVersions
+        {
+            private readonly Dictionary<string, ulong> _known = new(StringComparer.OrdinalIgnoreCase);
+
+            /// <summary>Every version worked out (an asset, and what it references), for the stamp.</summary>
+            public IEnumerable<KeyValuePair<string, ulong>> Known => _known;
+
+            public ulong VersionOf(string guid)
+            {
+                if (_known.TryGetValue(guid, out var known)) return known;
+                _known[guid] = 0;   // a reference back to itself counts for nothing
+                var h = Hasher.Start();
+                h.Add(guid);
+                var meta = AssetDatabase.GetMeta(guid);
+                // A terrain's heights are read from its pages (Env); its asset is saved whenever they are
+                if (meta != null && AssetDatabase.GetAssetTypeName(guid) != "Terrain")
+                {
+                    h.Add(meta.Guid);
+                    h.Add((ulong)meta.LastImported.Ticks);
+                    h.Add((ulong)meta.FileSize);
+                    h.Add(meta.ImporterSettings);
+                    if (ReadText(meta) is { } text)
+                        foreach (var reference in Guids.In(text))
+                            if (!string.Equals(reference, guid, StringComparison.OrdinalIgnoreCase)
+                                && !string.Equals(reference, meta.Guid, StringComparison.OrdinalIgnoreCase))
+                                h.Add(VersionOf(reference));
+                }
+                return _known[guid] = h.Finish64();
+            }
+
+            private readonly Dictionary<string, byte[]?> _texts = new(StringComparer.OrdinalIgnoreCase);
+
+            // Files never read for references: models, pictures, sounds, fonts
+            private static readonly HashSet<string> Binary = new(StringComparer.OrdinalIgnoreCase)
+            {
+                ".fbx", ".obj", ".gltf", ".glb", ".blend", ".png", ".jpg", ".jpeg", ".tga", ".dds", ".exr", ".hdr", ".psd",
+                ".tif", ".tiff", ".bmp", ".wav", ".ogg", ".mp3", ".flac", ".ttf", ".otf", ".bin", ".raw", ".r16",
+            };
+
+            // A text source file's bytes (no NUL in its first KiB, under 8 MiB); null for a binary one
+            private byte[]? ReadText(MetaFile meta)
+            {
+                if (_texts.TryGetValue(meta.Guid, out var known)) return known;
+                byte[]? text = null;
+                try
+                {
+                    // Only the start of a file is read to tell text from binary (a texture or a model is read no further)
+                    var path = AssetDatabase.GuidToFullPath(meta.Guid);
+                    if (path != null && !Binary.Contains(Path.GetExtension(path)) && File.Exists(path))
+                    {
+                        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096);
+                        long length = stream.Length;
+                        if (length < 8 << 20)
+                        {
+                            var head = new byte[(int)Math.Min(length, 1024)];
+                            int got = stream.ReadAtLeast(head, head.Length, throwOnEndOfStream: false);
+                            if (Array.IndexOf(head, (byte)0, 0, got) < 0)
+                            {
+                                var bytes = new byte[length];
+                                Array.Copy(head, bytes, got);
+                                stream.ReadAtLeast(bytes.AsSpan(got), (int)length - got, throwOnEndOfStream: false);
+                                text = bytes;
+                            }
+                        }
+                    }
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                return _texts[meta.Guid] = text;
+            }
+        }
+
+        /// <summary>
+        /// Code versions. An engine type: its IL with every token read as the member it names, and that of every type of the
+        /// engine's PCG and Graph namespaces. A script type: <see cref="ScriptVersion"/>, else its IL the same way.
+        /// </summary>
+        private static class Code
+        {
+            // By module and name, never the Type: a script type held here would keep its assembly from unloading after a reload
+            private static readonly Dictionary<(Guid, string), string> s_known = new();
+            private static (Guid, string) KeyOf(Type type) => (type.Module.ModuleVersionId, type.FullName ?? type.Name);
+            private static string? s_engine;
+            private static Dictionary<short, OpCode>? s_opcodes;
+
+            public static string VersionOf(Type type)
+            {
+                lock (s_known)
+                {
+                    if (s_known.TryGetValue(KeyOf(type), out var known)) return known;
+                    string version;
+                    if (type.Assembly == typeof(PCGCache).Assembly)
+                        version = EngineCode() + ":" + IlOf(type).ToString("x16");
+                    else
+                        version = ScriptVersion?.Invoke(type) ?? IlOf(type).ToString("x16");
+                    return s_known[KeyOf(type)] = version;
+                }
+            }
+
+            private static string EngineCode()
+            {
+                if (s_engine != null) return s_engine;
+                var names = new List<Type>();
+                foreach (var t in typeof(PCGCache).Assembly.GetTypes())
+                    // Not the cache itself: how it keys and keeps changes nothing a graph puts out (its file says its format)
+                    if (t.DeclaringType == null && t != typeof(PCGCache) && t.Namespace is { } ns && (ns.StartsWith("Freefall.PCG") || ns.StartsWith("Freefall.Graph")))
+                        names.Add(t);
+                names.Sort((a, b) => string.CompareOrdinal(a.FullName, b.FullName));
+                var h = Hasher.Start();
+                foreach (var t in names) { h.Add(t.FullName); h.Add(IlOf(t)); }
+                return s_engine = h.Finish64().ToString("x16");
+            }
+
+            private const BindingFlags All = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
+
+            // A type's fields, methods and nested types, its IL read by member
+            public static ulong IlOf(Type type)
+            {
+                var h = Hasher.Start();
+                AddType(ref h, type);
+                return h.Finish64();
+            }
+
+            private static void AddType(ref Hasher h, Type type)
+            {
+                h.Add(type.FullName);
+                h.Add(type.BaseType?.FullName);
+                var fields = new List<string>();
+                foreach (var f in type.GetFields(All)) fields.Add(f.FieldType.FullName + " " + f.Name);
+                fields.Sort(StringComparer.Ordinal);
+                foreach (var f in fields) h.Add(f);
+
+                var methods = new List<MethodBase>();
+                methods.AddRange(type.GetMethods(All));
+                methods.AddRange(type.GetConstructors(All));
+                methods.Sort((a, b) => string.CompareOrdinal(a.ToString(), b.ToString()));
+                foreach (var m in methods)
+                {
+                    h.Add(m.ToString());
+                    AddIl(ref h, m);
+                }
+
+                var nested = new List<Type>(type.GetNestedTypes(BindingFlags.Public | BindingFlags.NonPublic));
+                nested.Sort((a, b) => string.CompareOrdinal(a.FullName, b.FullName));
+                foreach (var n in nested) AddType(ref h, n);
+            }
+
+            private static void AddIl(ref Hasher h, MethodBase method)
+            {
+                byte[]? il;
+                try { il = method.GetMethodBody()?.GetILAsByteArray(); }
+                catch (Exception) { il = null; }
+                if (il == null) { h.Add(0UL); return; }
+
+                var opcodes = Opcodes();
+                var module = method.Module;
+                Type[]? typeArgs = method.DeclaringType is { IsGenericType: true } dt ? dt.GetGenericArguments() : null;
+                Type[]? methodArgs = method.IsGenericMethod ? method.GetGenericArguments() : null;
+                int i = 0;
+                while (i < il.Length)
+                {
+                    short value = il[i++];
+                    if (value == 0xFE && i < il.Length) value = (short)(0xFE00 | il[i++]);
+                    if (!opcodes.TryGetValue(value, out var op))
+                    {
+                        // Not an opcode we know: the rest as bytes
+                        h.Add(new ReadOnlySpan<byte>(il, i - 1, il.Length - i + 1));
+                        return;
+                    }
+                    h.Add((ulong)(ushort)value);
+                    switch (op.OperandType)
+                    {
+                        case OperandType.InlineNone: break;
+                        case OperandType.ShortInlineBrTarget:
+                        case OperandType.ShortInlineI:
+                        case OperandType.ShortInlineVar:
+                            h.Add((ulong)il[i]); i += 1; break;
+                        case OperandType.InlineVar:
+                            h.Add((ulong)BitConverter.ToUInt16(il, i)); i += 2; break;
+                        case OperandType.InlineI:
+                        case OperandType.InlineBrTarget:
+                        case OperandType.ShortInlineR:
+                            h.Add((ulong)BitConverter.ToUInt32(il, i)); i += 4; break;
+                        case OperandType.InlineI8:
+                        case OperandType.InlineR:
+                            h.Add(BitConverter.ToUInt64(il, i)); i += 8; break;
+                        case OperandType.InlineSwitch:
+                        {
+                            int n = BitConverter.ToInt32(il, i);
+                            h.Add(n);
+                            i += 4;
+                            for (int k = 0; k < n; k++, i += 4) h.Add((ulong)BitConverter.ToUInt32(il, i));
+                            break;
+                        }
+                        case OperandType.InlineString:
+                        {
+                            int token = BitConverter.ToInt32(il, i);
+                            i += 4;
+                            try { h.Add(module.ResolveString(token)); }
+                            catch (Exception) { h.Add((ulong)(uint)token); }
+                            break;
+                        }
+                        case OperandType.InlineField:
+                        case OperandType.InlineMethod:
+                        case OperandType.InlineTok:
+                        case OperandType.InlineType:
+                        {
+                            int token = BitConverter.ToInt32(il, i);
+                            i += 4;
+                            try
+                            {
+                                var member = module.ResolveMember(token, typeArgs, methodArgs);
+                                h.Add(member?.DeclaringType?.FullName);
+                                h.Add(member?.ToString());
+                            }
+                            catch (Exception) { h.Add((ulong)(uint)token); }
+                            break;
+                        }
+                        case OperandType.InlineSig:
+                            i += 4; break;   // calli: rare, and its signature token says nothing stable
+                        default:
+                            i += 4; break;
+                    }
+                }
+            }
+
+            private static Dictionary<short, OpCode> Opcodes()
+            {
+                if (s_opcodes != null) return s_opcodes;
+                var map = new Dictionary<short, OpCode>();
+                foreach (var f in typeof(OpCodes).GetFields(BindingFlags.Public | BindingFlags.Static))
+                    if (f.GetValue(null) is OpCode op) map[op.Value] = op;
+                return s_opcodes = map;
+            }
+        }
+
+        // ── Recording and the file ──
+
+        /// <summary>Takes a run's placements down while handing them on to the world cells.</summary>
+        internal sealed class Recorder : IPlacementSink
+        {
+            private readonly IPlacementSink _inner;
+            private readonly List<string> _prefabs = new();
+            private readonly Dictionary<Prefab, int> _prefabIndex = new();
+            private readonly List<MaterialSwap> _swaps = new();
+            private readonly Dictionary<MaterialSwap, int> _swapIndex = new();
+            private readonly MemoryStream _body = new();
+            private readonly BinaryWriter _writer;
+
+            public int Count { get; private set; }
+            public bool Spoiled { get; private set; }
+            /// <summary>False: only whether the run can be replayed is noted, no placement is written down.</summary>
+            public bool Writes { get; }
+
+            public Recorder(IPlacementSink inner, bool writes)
+            {
+                _inner = inner;
+                _writer = new BinaryWriter(_body);
+                Writes = writes;
+            }
+
+            public void PlacementsBegin(Entity container) => _inner.PlacementsBegin(container);
+            public void PlacementsEnd() => _inner.PlacementsEnd();
+
+            public void Place(Prefab prefab, Vector3 position, Quaternion rotation, Vector3 scale)
+            {
+                Note(prefab, position, rotation, scale, 0f, SpawnFar.Generator, null);
+                _inner.Place(prefab, position, rotation, scale);
+            }
+
+            public void Place(Prefab prefab, Vector3 position, Quaternion rotation, Vector3 scale, float ring, SpawnFar far)
+            {
+                Note(prefab, position, rotation, scale, ring, far, null);
+                _inner.Place(prefab, position, rotation, scale, ring, far);
+            }
+
+            public void Place(Prefab prefab, Vector3 position, Quaternion rotation, Vector3 scale, float ring, SpawnFar far, MaterialSwap? swap)
+            {
+                Note(prefab, position, rotation, scale, ring, far, swap);
+                _inner.Place(prefab, position, rotation, scale, ring, far, swap);
+            }
+
+            private void Note(Prefab prefab, Vector3 position, Quaternion rotation, Vector3 scale, float ring, SpawnFar far, MaterialSwap? swap)
+            {
+                if (prefab == null) return;   // the world cells skip it too
+                if (!_prefabIndex.TryGetValue(prefab, out int p))
+                {
+                    if (string.IsNullOrEmpty(prefab.Guid)) Spoiled = true;
+                    _prefabIndex[prefab] = p = _prefabs.Count;
+                    _prefabs.Add(prefab.Guid ?? "");
+                }
+                int s = -1;
+                if (swap != null && !_swapIndex.TryGetValue(swap, out s))
+                {
+                    foreach (var (from, to) in swap.Pairs)
+                        if (string.IsNullOrEmpty(from?.Guid) || string.IsNullOrEmpty(to?.Guid)) Spoiled = true;
+                    _swapIndex[swap] = s = _swaps.Count;
+                    _swaps.Add(swap);
+                }
+                if (!Writes) { Count++; return; }
+                _writer.Write(p);
+                _writer.Write(s);
+                _writer.Write(ring);
+                _writer.Write((int)far);
+                _writer.Write(position.X); _writer.Write(position.Y); _writer.Write(position.Z);
+                _writer.Write(rotation.X); _writer.Write(rotation.Y); _writer.Write(rotation.Z); _writer.Write(rotation.W);
+                _writer.Write(scale.X); _writer.Write(scale.Y); _writer.Write(scale.Z);
+                Count++;
+            }
+
+            /// <summary>The prefabs' GUIDs, the swaps' pairs, then the placements in the order they came.</summary>
+            public byte[] ToArray()
+            {
+                using var head = new MemoryStream();
+                using var w = new BinaryWriter(head);
+                w.Write(_prefabs.Count);
+                foreach (var guid in _prefabs) w.Write(guid);
+                w.Write(_swaps.Count);
+                foreach (var swap in _swaps)
+                {
+                    var pairs = new List<KeyValuePair<Material, Material>>(swap.Pairs);
+                    w.Write(pairs.Count);
+                    foreach (var (from, to) in pairs) { w.Write(from.Guid ?? ""); w.Write(to.Guid ?? ""); }
+                }
+                w.Write(Count);
+                _writer.Flush();
+                w.Write(_body.GetBuffer(), 0, (int)_body.Length);
+                w.Flush();
+                return head.ToArray();
+            }
+        }
+
+        // An entry's prefabs and swaps loaded, and where its placements' count is in its bytes; false when one is missing
+        private static bool Decode(Entry entry, out Prefab?[] prefabs, out MaterialSwap?[] swaps, out int at)
+        {
+            at = 0;
+            using var reader = new BinaryReader(new MemoryStream(entry.Data, entry.Offset, entry.Length, writable: false));
+            prefabs = new Prefab?[reader.ReadInt32()];
+            for (int i = 0; i < prefabs.Length; i++)
+            {
+                var guid = reader.ReadString();
+                prefabs[i] = Engine.Assets.LoadByGuid<Prefab>(guid);
+                if (prefabs[i] == null) { swaps = Array.Empty<MaterialSwap?>(); return false; }
+            }
+            swaps = new MaterialSwap?[reader.ReadInt32()];
+            for (int i = 0; i < swaps.Length; i++)
+            {
+                int n = reader.ReadInt32();
+                var pairs = new List<(Material?, Material?)>(n);
+                for (int k = 0; k < n; k++)
+                {
+                    var from = Engine.Assets.LoadByGuid<Material>(reader.ReadString());
+                    var to = Engine.Assets.LoadByGuid<Material>(reader.ReadString());
+                    if (from == null || to == null) return false;
+                    pairs.Add((from, to));
+                }
+                swaps[i] = MaterialSwap.Of(pairs);
+            }
+            at = entry.Offset + (int)reader.BaseStream.Position;
+            return true;
+        }
+
+        // ── The file: magic, format, the stamp, then the entries ──
+
+        // What this load's keys were made from (written with its entries)
+        private static Stamp StampOfLoad()
+        {
+            var stamp = new Stamp { Scene = s_sceneHash };
+            if (s_env != null)
+                foreach (var (guid, version) in s_env.Assets.Known)
+                    stamp.Assets.Add((guid, version));
+            foreach (var (type, version) in s_codeUsed)
+                stamp.Code.Add((type.FullName ?? type.Name, version));
+            stamp.Assets.Sort((a, b) => string.CompareOrdinal(a.Guid, b.Guid));
+            stamp.Code.Sort((a, b) => string.CompareOrdinal(a.Type, b.Type));
+            return stamp;
+        }
+
+        private static Stamp ReadStamp(BinaryReader r)
+        {
+            var stamp = new Stamp { Scene = r.ReadUInt64() };
+            int assets = r.ReadInt32();
+            for (int i = 0; i < assets; i++) stamp.Assets.Add((r.ReadString(), r.ReadUInt64()));
+            int code = r.ReadInt32();
+            for (int i = 0; i < code; i++) stamp.Code.Add((r.ReadString(), r.ReadString()));
+            return stamp;
+        }
+
+        /// <summary>A cache file's stamp alone (its head), or null when there is none or it is of another format.</summary>
+        public static Stamp? ReadStamp(string path)
+        {
+            if (!Artifacts.Exists(path)) return null;
+            using var stream = Artifacts.Open(path);
+            using var r = new BinaryReader(stream);
+            if (stream.Length < 12 || r.ReadUInt32() != Magic || r.ReadInt32() != FileFormat) return null;
+            return ReadStamp(r);
+        }
+
+        private static (Stamp? Stamp, Dictionary<ulong, Entry>? Entries) Read(string path)
+        {
+            if (!Artifacts.Exists(path)) return (null, null);
+            byte[] data;
+            using (var stream = Artifacts.Open(path))
+            {
+                data = new byte[stream.Length];
+                stream.ReadExactly(data);
+            }
+            if (data.Length < 12 || BitConverter.ToUInt32(data, 0) != Magic || BitConverter.ToInt32(data, 4) != FileFormat) return (null, null);
+
+            int at;
+            Stamp stamp;
+            using (var r = new BinaryReader(new MemoryStream(data, writable: false)))
+            {
+                r.BaseStream.Position = 8;
+                stamp = ReadStamp(r);
+                at = (int)r.BaseStream.Position;
+            }
+            int count = BitConverter.ToInt32(data, at);
+            at += 4;
+            const int head = 72;
+            var entries = new Dictionary<ulong, Entry>(count);
+            for (int i = 0; i < count; i++)
+            {
+                if (at + head > data.Length) return (stamp, null);
+                var e = new Entry
+                {
+                    Uid = BitConverter.ToUInt64(data, at),
+                    Key = new Key { A = BitConverter.ToUInt64(data, at + 8), B = BitConverter.ToUInt64(data, at + 16) },
+                    Parts = new Parts
+                    {
+                        Own = BitConverter.ToUInt64(data, at + 24), Code = BitConverter.ToUInt64(data, at + 32),
+                        Env = BitConverter.ToUInt64(data, at + 40), Ground = BitConverter.ToUInt64(data, at + 48),
+                        Reads = BitConverter.ToUInt64(data, at + 56),
+                    },
+                    Placements = BitConverter.ToInt32(data, at + 64),
+                    Length = BitConverter.ToInt32(data, at + 68),
+                    Offset = at + head,
+                    Data = data,
+                };
+                if (e.Length < 0 || e.Offset + e.Length > data.Length) return (stamp, null);
+                entries[e.Uid] = e;
+                at = e.Offset + e.Length;
+            }
+            return (stamp, entries);
+        }
+
+        private static void Write(string path, Stamp stamp, List<Entry> entries)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            entries.Sort((a, b) => a.Uid.CompareTo(b.Uid));
+            var temp = path + ".tmp";
+            using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20))
+            using (var w = new BinaryWriter(stream))
+            {
+                w.Write(Magic);
+                w.Write(FileFormat);
+                w.Write(stamp.Scene);
+                w.Write(stamp.Assets.Count);
+                foreach (var (guid, version) in stamp.Assets) { w.Write(guid); w.Write(version); }
+                w.Write(stamp.Code.Count);
+                foreach (var (type, version) in stamp.Code) { w.Write(type); w.Write(version); }
+                w.Write(entries.Count);
+                foreach (var e in entries)
+                {
+                    w.Write(e.Uid);
+                    w.Write(e.Key.A);
+                    w.Write(e.Key.B);
+                    w.Write(e.Parts.Own); w.Write(e.Parts.Code); w.Write(e.Parts.Env); w.Write(e.Parts.Ground); w.Write(e.Parts.Reads);
+                    w.Write(e.Placements);
+                    w.Write(e.Length);
+                    w.Write(e.Data, e.Offset, e.Length);
+                }
+            }
+            File.Move(temp, path, overwrite: true);
+        }
+
+        // ── Publishing ──
+
+        /// <summary>Finds a project script type by its full name, for <see cref="CheckForBuild"/> (set by the editor).</summary>
+        public static Func<string, Type?>? ScriptType;
+
+        /// <summary>
+        /// Whether a scene's cache file may go into a build: its stamp against the scene's YAML as it will be packed, and every
+        /// asset and code version its keys used, worked out again now. Null when it may; else why not, in words. For the
+        /// editor's publish scan (any thread: it reads metas, text files and types, nothing of the scene that is open).
+        /// </summary>
+        public static string? CheckForBuild(string sceneGuid, byte[] sceneYaml)
+        {
+            var path = PathOf(sceneGuid);
+            Stamp? stamp;
+            try { stamp = ReadStamp(path); }
+            catch (Exception ex) { return $"its file could not be read ({ex.Message})"; }
+            if (stamp == null) return "it has not been loaded in the editor since the cache came (no file)";
+
+            var scene = Hasher.Start();
+            scene.Add(sceneYaml);
+            if (scene.Finish64() != stamp.Scene) return "the scene was saved, or last loaded unsaved (Play, Stop), after its last load";
+
+            var assets = new AssetVersions();
+            foreach (var (guid, version) in stamp.Assets)
+                if (assets.VersionOf(guid) != version)
+                    return $"{AssetDatabase.ResolveFriendlyName(guid) ?? guid} changed after its last load";
+
+            foreach (var (name, version) in stamp.Code)
+            {
+                var type = typeof(PCGCache).Assembly.GetType(name) ?? ScriptType?.Invoke(name);
+                if (type == null) return $"the type {name} is gone";
+                if (Code.VersionOf(type) != version) return $"the code of {name} changed after its last load";
+            }
+            return null;
+        }
+    }
+}

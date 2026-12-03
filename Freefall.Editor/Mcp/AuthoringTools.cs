@@ -62,7 +62,9 @@ namespace Freefall.Editor.Mcp
         }
 
         [McpServerTool(Name = "pcg_pause", Title = "Pause PCG", OpenWorld = false)]
-        [Description("Pause or resume PCG regeneration editor-wide. Pause before bulk terrain or spline work (placing or editing many " +
+        [Description("Pause or resume PCG regeneration and the terrain's bakes editor-wide: one transaction round a bulk edit. While paused the " +
+                     "terrain bakes no heights, paint or decoration (the stamps' changes gather and bake once, for the regions touched, on resume), " +
+                     "so nothing that listens for new heights rebuilds per edit. Pause before bulk terrain or spline work (placing or editing many " +
                      "HeightStamps/SplatStamps, moving splines, deleting stamps): while paused every change only queues the PCG components " +
                      "it touches and nothing regenerates, graph_edit's re-run included. Resume when done: each queued component regenerates once, " +
                      "in the usual order, after the terrain heights have arrived. pcg_execute still runs what it names while paused. A scene load " +

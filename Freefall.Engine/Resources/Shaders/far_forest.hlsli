@@ -5,9 +5,9 @@
 #ifndef FAR_FOREST_HLSLI
 #define FAR_FOREST_HLSLI
 
-// One tree: its world position, and packed: yaw (8 bits, of a turn), scale across (7 bits) and up (7 bits, in
-// FAR_TREE_SCALE_STEP), its kind (10 bits). Turn: for a kind that is turned freely (an impostor of the whole sphere, a
-// rock), its turn in place of the yaw (FarTreeTurn)
+// One tree: its world position, and packed: yaw (8 bits, of a turn), scale across (7 bits) and up (7 bits, by octaves:
+// FarScaleOf), its kind (10 bits). Turn: for a kind that is turned freely (an impostor of the whole sphere, a rock), its
+// turn in place of the yaw (FarTreeTurn)
 struct FarTree
 {
     float3 Position;
@@ -124,7 +124,12 @@ struct FarCell
     uint ByLod;               // 1: it holds trees that hand over by their own distance: no ring decides for the cell
 };
 
-#define FAR_TREE_SCALE_STEP 0.025
+// A scale from its 7 bits: 16 steps an octave, 64 = 1, so 0.066 to 15.1 (FarForest.ScaleBits). Steps of 0.025 until
+// 2026-12-01 ended at 3.175, and rocks placed at 3 to 10 times were drawn a third of their size
+float FarScaleOf(uint bits)
+{
+    return exp2(((float)bits - 64.0) / 16.0);
+}
 
 uint FarTreeKind(FarTree t)
 {
@@ -135,8 +140,8 @@ uint FarTreeKind(FarTree t)
 row_major float4x4 FarTreeWorld(FarTree t)
 {
     float yaw = (float)(t.Packed & 0xFFu) * (6.28318530718 / 256.0);
-    float across = (float)((t.Packed >> 8) & 0x7Fu) * FAR_TREE_SCALE_STEP;
-    float up = (float)((t.Packed >> 15) & 0x7Fu) * FAR_TREE_SCALE_STEP;
+    float across = FarScaleOf((t.Packed >> 8) & 0x7Fu);
+    float up = FarScaleOf((t.Packed >> 15) & 0x7Fu);
     float s, c;
     sincos(yaw, s, c);
     return float4x4(c * across, 0, -s * across, 0,
@@ -162,8 +167,8 @@ float4 FarTreeTurn(uint packed)
 row_major float4x4 FarTreeWorldTurned(FarTree t)
 {
     float4 q = FarTreeTurn(t.Turn);
-    float across = (float)((t.Packed >> 8) & 0x7Fu) * FAR_TREE_SCALE_STEP;
-    float up = (float)((t.Packed >> 15) & 0x7Fu) * FAR_TREE_SCALE_STEP;
+    float across = FarScaleOf((t.Packed >> 8) & 0x7Fu);
+    float up = FarScaleOf((t.Packed >> 15) & 0x7Fu);
     float xx = q.x * q.x, yy = q.y * q.y, zz = q.z * q.z;
     float xy = q.x * q.y, xz = q.x * q.z, yz = q.y * q.z;
     float wx = q.w * q.x, wy = q.w * q.y, wz = q.w * q.z;
@@ -184,7 +189,7 @@ row_major float4x4 FarTreeWorldOf(FarTree t, FarKind k)
 // The larger of the two scales: what the bounding sphere grows by
 float FarTreeScale(FarTree t)
 {
-    return max((float)((t.Packed >> 8) & 0x7Fu), (float)((t.Packed >> 15) & 0x7Fu)) * FAR_TREE_SCALE_STEP;
+    return FarScaleOf(max((t.Packed >> 8) & 0x7Fu, (t.Packed >> 15) & 0x7Fu));
 }
 
 #endif

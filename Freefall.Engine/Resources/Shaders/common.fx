@@ -95,6 +95,12 @@ cbuffer SceneConstants : register(b0)
     uint GrassBendIdx;                 // Texture2D<float2>: the bend round the camera now, world cells wrapped into it; 0 = nothing presses
     uint GrassBendPrevIdx;             // the same as last frame had it, for the motion vectors; 0 = this frame's
     float2 GrassBendCenter;            // world xz the field is centred on (it reaches GRASS_BEND_SPAN / 2 each way)
+
+    // ── The cold by place (Graphics.ClimateMap, set by Camera; climate.hlsli) for any material: a rock's moss where
+    //    summers are mild (LayeredRock CoverCold). The terrain, the decals and the water read their own copies ──
+    uint SceneClimateMap;              // ClimateMap.Srv: winter and summer freezing levels, spell range, standing snow; 0 = no map
+    float4 SceneClimateRect;           // ClimateMap.Rect: the map's corner in world xz and 1 / its size
+    float3 SceneClimateNow;            // ClimateMap.Now: season, spell, shift; without a map the freezing level in z
 }
 
 // ── Motion vectors: an effect with MotionVectors=true writes its surface's own motion into the G-buffer's SV_Target6 ──

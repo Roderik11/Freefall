@@ -7,7 +7,8 @@ using Freefall.Graph;
 namespace Freefall.PCG
 {
     /// <summary>
-    /// The area samplers of the generators about to run, worked out side by side on the workers before their graphs run.
+    /// The area samplers of the generators about to run, and the nodes that work ahead (<see cref="IWorksAhead"/>: the rock
+    /// dresser's RockCover), worked out side by side on the workers before their graphs run.
     ///
     /// A graph's pure nodes run on workers in waves (NodeGraph.Execute), but one generator runs at a time, so a wave
     /// lasts as long as its longest node: in a build's load of TestWorld (2026-12-01) the waves took 11.0 s for 20.4 s
@@ -29,6 +30,9 @@ namespace Freefall.PCG
         {
             public PCGComponent Component;
             public SplineSampler Node;
+            public Node Other;             // a node that works ahead (IWorksAhead) in place of a sampler
+            public object State;           // what its AheadState captured
+            public object Done;            // and what its WorkAhead made of it
             public Spline Spline;
             public int Seed;
             public ulong Stamp;
@@ -39,6 +43,9 @@ namespace Freefall.PCG
         private static Job[] s_jobs = new Job[256];
         private static int s_jobCount;
         private static readonly Dictionary<(PCGComponent, int), (SamplePointSet Set, ulong Stamp)> s_ready = new();
+        private static readonly Dictionary<(PCGComponent, int), object> s_readyNodes = new();
+        // Generators whose ahead nodes were worked out in this flush or load (taken or not): each is worked out once
+        private static readonly HashSet<PCGComponent> s_nodesCovered = new();
         private static readonly HashSet<PCGComponent> s_covered = new();
         private static readonly Action<int> s_work = Work;
         private static readonly List<Node> s_statNodes = new();
@@ -52,9 +59,11 @@ namespace Freefall.PCG
         /// Samples the areas of these generators, the next of the order, side by side. Back when all are done. What
         /// was worked out for an earlier lot and not taken is let go.
         /// </summary>
-        internal static void Prepare(List<PCGComponent> next)
+        internal static void Prepare(List<PCGComponent> next, List<PCGComponent> queued)
         {
-            Clear();
+            // What the samplers worked out for an earlier lot and not taken is let go; the nodes' runs wait for their turn
+            s_ready.Clear();
+            s_covered.Clear();
             foreach (var component in next)
                 s_covered.Add(component);
             if (!(Engine.Settings?.PcgSamplersAhead ?? true)) return;
@@ -85,6 +94,26 @@ namespace Freefall.PCG
                     };
                 }
             }
+            // The nodes that work ahead (IWorksAhead), each asked on this thread what its run will read: for every
+            // generator queued, not only the next lot. In lots of 64 the workers waited at every lot for its longest
+            // tile (TestWorld, 2026-12-01: 184 s of rock dress work took 36 s on the workers, 34.7 s of it the longest
+            // tile of each lot); all at once, a long tile is only one of many going side by side
+            foreach (var component in queued)
+            {
+                if (!s_nodesCovered.Add(component)) continue;
+                var graph = component.Graph;
+                if (component.IsDestroyed || graph == null || component.Entity == null) continue;
+                foreach (var node in graph.Nodes)
+                {
+                    if (node is not IWorksAhead ahead) continue;
+                    object state;
+                    try { state = ahead.AheadState(component, graph.SeedFor(node, component.Seed)); }
+                    catch (Exception) { state = null; }  // left to its graph's run, which reports it as it always did
+                    if (state == null) continue;
+                    if (s_jobCount == s_jobs.Length) Array.Resize(ref s_jobs, s_jobCount * 2);
+                    s_jobs[s_jobCount++] = new Job { Component = component, Other = node, State = state };
+                }
+            }
             // One alone gains nothing here: its node samples it in its graph's wave
             if (s_jobCount < 2)
             {
@@ -104,9 +133,13 @@ namespace Freefall.PCG
             for (int i = 0; i < s_jobCount; i++)
             {
                 ref var job = ref s_jobs[i];
-                s_statNodes.Add(job.Node);
+                s_statNodes.Add(job.Other ?? job.Node);
                 s_statTicks[i] = job.Ticks;
-                if (job.Result != null)
+                if (job.Other != null)
+                {
+                    if (job.Done != null) s_readyNodes[(job.Component, job.Other.ID)] = job.Done;
+                }
+                else if (job.Result != null)
                     s_ready[(job.Component, job.Node.ID)] = (job.Result, job.Stamp);
             }
             NodeGraph.WorkerStats.Wave(s_statNodes, s_statTicks, wall);
@@ -119,9 +152,17 @@ namespace Freefall.PCG
         {
             ref var job = ref s_jobs[index];
             long start = System.Diagnostics.Stopwatch.GetTimestamp();
-            // A sampler that throws is left to its graph's run, which reports it as it always did
-            try { job.Result = job.Node.Sample(job.Spline, job.Seed); }
-            catch (Exception) { job.Result = null; }
+            // A sampler or a node that throws is left to its graph's run, which reports it as it always did
+            if (job.Other != null)
+            {
+                try { job.Done = ((IWorksAhead)job.Other).WorkAhead(job.State); }
+                catch (Exception) { job.Done = null; }
+            }
+            else
+            {
+                try { job.Result = job.Node.Sample(job.Spline, job.Seed); }
+                catch (Exception) { job.Result = null; }
+            }
             job.Ticks = System.Diagnostics.Stopwatch.GetTimestamp() - start;
         }
 
@@ -136,10 +177,23 @@ namespace Freefall.PCG
             return entry.Stamp == StampOf(node, spline, seed) ? entry.Set : null;
         }
 
+        /// <summary>
+        /// What a node that works ahead (IWorksAhead) worked out for this generator's run, or null: the node works it out
+        /// itself. Handed out once. Nothing it reads changes between the look ahead and the run: both are in one flush,
+        /// or in the slices of a load with the world paused.
+        /// </summary>
+        internal static object TakeNode(PCGComponent component, Node node)
+        {
+            if (s_readyNodes.Count == 0) return null;
+            return s_readyNodes.Remove((component, node.ID), out var done) ? done : null;
+        }
+
         /// <summary>Lets go of what was worked out and not taken.</summary>
         internal static void Clear()
         {
             s_ready.Clear();
+            s_readyNodes.Clear();
+            s_nodesCovered.Clear();
             s_covered.Clear();
         }
 

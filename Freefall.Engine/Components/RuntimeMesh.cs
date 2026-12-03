@@ -10,6 +10,18 @@ using Description = System.ComponentModel.DescriptionAttribute;
 
 namespace Freefall.Components
 {
+    /// <summary>Where an open RuntimeMesh's drain channel runs.</summary>
+    public enum RuntimeMeshGutter
+    {
+        None,
+        /// <summary>Down the middle of the street.</summary>
+        Middle,
+        /// <summary>Beside the left kerb row (left of the spline's direction).</summary>
+        Left,
+        /// <summary>Beside the right kerb row.</summary>
+        Right
+    }
+
     public enum RuntimeMeshHeightMode
     {
         /// <summary>Use Y values from the spline control points.</summary>
@@ -87,6 +99,47 @@ namespace Freefall.Components
         [DefaultValue(0f)]
         [ValueRange(0f, 20f)]
         public float EndRamp = 0f;
+
+        /// <summary>
+        /// Open spline with Height, no curbs: an end that lies on another open slab (a side street meeting a main
+        /// street) is cut at that slab's edge and its end seated on that slab's surface, corner by corner, so the
+        /// other slab wins cleanly whatever its slope and curve. Its ramp and end face are left out there.
+        /// </summary>
+        [DefaultValue(true)]
+        [Description("An end lying on another open slab (a side street meeting a main street) is cut at that slab's edge and seated on its surface corner by corner, so the other slab wins cleanly whatever its slope or curve; no ramp or end face there. Off = the end runs on into the other slab.")]
+        public bool JoinSlabs = true;
+
+        /// <summary>With JoinSlabs: the radius (m) the corners of a joined end are rounded to, the street flaring out to
+        /// meet the other one's edge in a quarter circle each side. 0 = square corners.</summary>
+        [DefaultValue(3f)]
+        [ValueRange(0f, 12f)]
+        [Description("With Join Slabs: the radius (m) the corners of a joined end are rounded to; the street flares out to meet the other street's edge in a quarter circle on each side. 0 = square corners.")]
+        public float JoinRadius = 3f;
+
+        /// <summary>Open spline: a row of larger stones this wide (m) along each edge, flush with the paving, in the
+        /// curb material (slot 1). 0 = none.</summary>
+        [Category("Edges")]
+        [DefaultValue(0f)]
+        [ValueRange(0f, 2f)]
+        [Description("Open spline: a row of kerb stones this wide (m) along each edge, flush with the paving, in the curb material (slot 1). It follows a joined end's rounded corners. 0 = none.")]
+        public float EdgeBand = 0f;
+
+        /// <summary>Open spline: a drain channel along the street, in the curb material (slot 1).</summary>
+        [DefaultValue(RuntimeMeshGutter.None)]
+        [Description("Open spline: a shallow drain channel along the street (in the middle, or beside the left or right kerb row), in the curb material (slot 1).")]
+        public RuntimeMeshGutter Gutter = RuntimeMeshGutter.None;
+
+        /// <summary>Width of the drain channel (m).</summary>
+        [DefaultValue(0.6f)]
+        [ValueRange(0.1f, 2f)]
+        [Description("Width of the drain channel (m).")]
+        public float GutterWidth = 0.6f;
+
+        /// <summary>Depth of the drain channel's middle below the paving (m).</summary>
+        [DefaultValue(0.06f)]
+        [ValueRange(0f, 0.3f)]
+        [Description("Depth of the drain channel's middle below the paving (m).")]
+        public float GutterDepth = 0.06f;
 
         /// <summary>Enable raised curbs along the sides (open spline only).</summary>
         [Category("Curbs")]
@@ -173,8 +226,95 @@ namespace Freefall.Components
         private void OnSplineChanged(Message msg)
         {
             if (msg.Data is not Spline spline) return;
-            if (spline != Spline && !IsHoleSpline(spline)) return;
+            if (spline != Spline && !IsHoleSpline(spline) && !MayJoin(spline)) return;
             Generate();
+        }
+
+        // Another slab's spline changed: an end of this one may lie on it (JoinSlabs)
+        private bool MayJoin(Spline other)
+        {
+            if (!JoinSlabs || Spline == null || Spline.Closed || Spline.Points.Count < 2 || Height <= 0.001f) return false;
+            if (other.Closed || other.Entity?.GetComponent<RuntimeMesh>() is not { } mesh || mesh == this) return false;
+            if (!other.TryGetWorldBoundsXZ(mesh.Width + 2f, out var min, out var max)) return false;
+            var m = Transform?.WorldMatrix ?? Matrix4x4.Identity;
+            foreach (var p in new[] { Spline.Points[0], Spline.Points[^1] })
+            {
+                var w = Vector3.Transform(p, m);
+                if (w.X >= min.X && w.X <= max.X && w.Z >= min.Y && w.Z <= max.Y) return true;
+            }
+            return false;
+        }
+
+        /// <summary>Another open slab, sampled in world space, to seat an end on (JoinSlabs).</summary>
+        private sealed class SlabSurface
+        {
+            public Vector3[] Centre, Right;
+            public float[] Left, RightHalf, Top;
+
+            public static SlabSurface Of(RuntimeMesh mesh)
+            {
+                var spline = mesh.Entity?.GetComponent<Spline>();
+                if (spline == null || spline.Closed || spline.Points.Count < 2 || mesh.Height <= 0.001f) return null;
+                var strip = SplineStrip.Sample(spline, mesh.Smoothness, mesh.Width);
+                mesh.ApplyHeightMode(strip.Points);
+                strip.RecomputeArcLengths();
+                var m = mesh.Transform?.WorldMatrix ?? Matrix4x4.Identity;
+                int n = strip.Count;
+                var s = new SlabSurface { Centre = new Vector3[n], Right = new Vector3[n], Left = new float[n], RightHalf = new float[n], Top = new float[n] };
+                float total = strip.ArcLengths[n - 1];
+                for (int i = 0; i < n; i++)
+                {
+                    s.Centre[i] = Vector3.Transform(strip.Points[i], m);
+                    var r = Vector3.TransformNormal(strip.Rights[i], m);
+                    s.Right[i] = Vector3.Normalize(new Vector3(r.X, 0f, r.Z));
+                    s.Left[i] = strip.LeftHalfWidths[i];
+                    s.RightHalf[i] = strip.RightHalfWidths[i];
+                    s.Top[i] = s.Centre[i].Y + mesh.SlabHeightAt(strip.ArcLengths[i], total);
+                }
+                return s;
+            }
+
+            /// <summary>Whether a world point lies on the slab, more than <paramref name="margin"/> inside its edges
+            /// (negative: beyond them), and the slab's top there.</summary>
+            public bool On(Vector3 p, float margin, out float top)
+            {
+                top = 0f;
+                int best = -1; float bd = float.MaxValue;
+                for (int i = 0; i < Centre.Length; i++)
+                {
+                    float dx = p.X - Centre[i].X, dz = p.Z - Centre[i].Z, d = dx * dx + dz * dz;
+                    if (d < bd) { bd = d; best = i; }
+                }
+                if (best < 0) return false;
+                var c = Centre[best]; var r = Right[best];
+                float lateral = (p.X - c.X) * r.X + (p.Z - c.Z) * r.Z;
+                float along = MathF.Abs((p.X - c.X) * r.Z - (p.Z - c.Z) * r.X);
+                // beyond the slab's own ends
+                float spacing = best + 1 < Centre.Length ? Vector2.Distance(new Vector2(c.X, c.Z), new Vector2(Centre[best + 1].X, Centre[best + 1].Z))
+                                                         : Vector2.Distance(new Vector2(c.X, c.Z), new Vector2(Centre[best - 1].X, Centre[best - 1].Z));
+                if (along > spacing * 0.75f + 0.05f) return false;
+                if (lateral < -Left[best] + margin || lateral > RightHalf[best] - margin) return false;
+                top = Top[best];
+                return true;
+            }
+        }
+
+        /// <summary>The other open slabs an end of this one may lie on.</summary>
+        private List<SlabSurface> SlabsAt(Vector3 a, Vector3 b)
+        {
+            var list = new List<SlabSurface>();
+            foreach (var other in ComponentCache<RuntimeMesh>.All)
+            {
+                if (other == this || other.Entity == null || !other.Enabled || other.Height <= 0.001f) continue;
+                var spline = other.Entity.GetComponent<Spline>();
+                if (spline == null || spline.Closed || spline.Points.Count < 2) continue;
+                if (!spline.TryGetWorldBoundsXZ(other.Width + 1f, out var min, out var max)) continue;
+                bool near = false;
+                foreach (var p in new[] { a, b })
+                    near |= p.X >= min.X && p.X <= max.X && p.Z >= min.Y && p.Z <= max.Y;
+                if (near && SlabSurface.Of(other) is { } s) list.Add(s);
+            }
+            return list;
         }
 
         // A child's closed spline cut out of this closed mesh (RuntimeMeshHole)
@@ -254,20 +394,79 @@ namespace Freefall.Components
             // Apply height mode
             ApplyHeightMode(points);
 
+            // Center-line arc length for UV mapping
+            // Using center-line for both edges avoids shearing on curves.
+            strip.RecomputeArcLengths();
+            var arcLengths = strip.ArcLengths;
+
+            // The other slabs an end may lie on (JoinSlabs), and the half-widths flared out to round a joined end's corners
+            bool joining = JoinSlabs && Height > 0.001f && !EnableCurbs && samples > 3;
+            var joinToWorld = Transform?.WorldMatrix ?? Matrix4x4.Identity;
+            var slabs = joining ? SlabsAt(Vector3.Transform(points[0], joinToWorld), Vector3.Transform(points[samples - 1], joinToWorld))
+                                : new List<SlabSurface>();
+            var leftHW = (float[])strip.LeftHalfWidths.Clone();
+            var rightHW = (float[])strip.RightHalfWidths.Clone();
+            if (slabs.Count > 0 && JoinRadius > 0.05f)
+            {
+                Flare(0, +1);
+                Flare(samples - 1, -1);
+
+                // Each edge on its own: from where that edge leaves the other slab, its half-width grows towards the end in
+                // a quarter circle of JoinRadius, so it sweeps round into the other street's edge. (Grown round where the
+                // centre line leaves it, the edge on the slanted side of a fork ran on along the other street for metres
+                // and the cut went in that far: Lower Street ended 10 m short of the main street, 2026-12-02)
+                void Flare(int end, int step)
+                {
+                    var c0 = Vector3.Transform(points[end], joinToWorld);
+                    SlabSurface on = null;
+                    foreach (var s in slabs) if (s.On(c0, 0.05f, out _)) { on = s; break; }
+                    if (on == null) return;
+                    float r = JoinRadius;
+                    Side(-1, strip.LeftHalfWidths, leftHW);
+                    Side(+1, strip.RightHalfWidths, rightHW);
+
+                    void Side(int sign, float[] hw0, float[] hw)
+                    {
+                        Vector3 Edge(int i) => Vector3.Transform(points[i] + rights[i] * (sign * hw0[i]), joinToWorld);
+                        // the arc at which the unflared edge leaves the other slab; at the end itself when it never lies on
+                        // it there (it meets the other street beyond the end)
+                        float sEdge = arcLengths[end];
+                        if (on.On(Edge(end), 0f, out _))
+                        {
+                            int k = end;
+                            while (k + step >= 0 && k + step < samples && on.On(Edge(k + step), 0f, out _)) k += step;
+                            int kOff = k + step;
+                            if (kOff < 0 || kOff >= samples) return;
+                            Vector3 a = Edge(k), b = Edge(kOff);
+                            float fa = 0f, fb = 1f;
+                            for (int it = 0; it < 14; it++)
+                            {
+                                float fm = (fa + fb) * 0.5f;
+                                if (on.On(Vector3.Lerp(a, b, fm), 0f, out _)) fa = fm; else fb = fm;
+                            }
+                            sEdge = arcLengths[k] + (arcLengths[kOff] - arcLengths[k]) * fa;
+                        }
+                        for (int i = 0; i < samples; i++)
+                        {
+                            float d = step > 0 ? arcLengths[i] - sEdge : sEdge - arcLengths[i];
+                            if (d >= r) continue;
+                            float x = r - MathF.Max(d, 0f);
+                            float grow = r - MathF.Sqrt(MathF.Max(0f, r * r - x * x));
+                            hw[i] = MathF.Max(hw[i], hw0[i] + grow);
+                        }
+                    }
+                }
+            }
+
             // Compute per-edge positions
             var leftPositions = new Vector3[samples];
             var rightPositions = new Vector3[samples];
 
             for (int i = 0; i < samples; i++)
             {
-                leftPositions[i] = strip.Left(i);
-                rightPositions[i] = strip.Right(i);
+                leftPositions[i] = points[i] - rights[i] * leftHW[i];
+                rightPositions[i] = points[i] + rights[i] * rightHW[i];
             }
-
-            // Center-line arc length for UV mapping
-            // Using center-line for both edges avoids shearing on curves.
-            strip.RecomputeArcLengths();
-            var arcLengths = strip.ArcLengths;
 
             // ── Per-sample slab height (Height, tapered by Start/EndRamp) ──
             bool extruded = Height > 0.001f;
@@ -276,17 +475,159 @@ namespace Freefall.Components
             for (int i = 0; i < samples; i++)
                 heights[i] = extruded ? SlabHeightAt(arcLengths[i], totalArc) : 0f;
 
+            // ── Ends on another slab (JoinSlabs): cut at its edge, seated on its surface ──
+            bool joinedStart = false, joinedEnd = false;
+            SlabSurface onStart = null, onEnd = null;                // the slab each joined end is seated on
+            var baseL = (float[])strip.LeftHalfWidths.Clone();       // the half-widths before the corners were rounded
+            var baseR = (float[])strip.RightHalfWidths.Clone();
+            if (joining)
+            {
+                int first = 0, last = samples - 1;
+                var toWorld = joinToWorld;
+                Matrix4x4.Invert(toWorld, out var toLocal);
+                if (slabs.Count > 0)
+                {
+                    joinedStart = Join(0, +1, ref first, ref onStart);
+                    joinedEnd = Join(samples - 1, -1, ref last, ref onEnd);
+                }
+                if (joinedStart || joinedEnd)
+                {
+                    // the samples beyond a cut go; a joined end keeps its full height (no ramp)
+                    int n = last - first + 1;
+                    leftPositions = leftPositions[first..(last + 1)];
+                    rightPositions = rightPositions[first..(last + 1)];
+                    tangents = tangents[first..(last + 1)];
+                    rights = rights[first..(last + 1)];
+                    halfWidths = halfWidths[first..(last + 1)];
+                    leftHW = leftHW[first..(last + 1)];
+                    rightHW = rightHW[first..(last + 1)];
+                    baseL = baseL[first..(last + 1)];
+                    baseR = baseR[first..(last + 1)];
+                    var centre = new Vector3[n];
+                    for (int i = 0; i < n; i++) centre[i] = (leftPositions[i] + rightPositions[i]) * 0.5f;
+                    arcLengths = new float[n];
+                    for (int i = 1; i < n; i++) arcLengths[i] = arcLengths[i - 1] + Vector3.Distance(centre[i], centre[i - 1]);
+                    var cutHeights = heights[first..(last + 1)];
+                    samples = n;
+                    totalArc = arcLengths[n - 1];
+                    for (int i = 0; i < n; i++)
+                    {
+                        float f = 1f, s = arcLengths[i];
+                        if (StartRamp > 0.001f && !joinedStart) f = Math.Min(f, Smooth(s / StartRamp));
+                        if (EndRamp > 0.001f && !joinedEnd) f = Math.Min(f, Smooth((totalArc - s) / EndRamp));
+                        float h = RampTipHeight + (Height - RampTipHeight) * f;
+                        // a seated end sample keeps the height its corners were seated with
+                        if ((i == 0 && joinedStart) || (i == n - 1 && joinedEnd)) h = Height;
+                        cutHeights[i] = h;
+                    }
+                    heights = cutHeights;
+                }
+
+                // Walks in from an end while an edge of the strip lies on another slab; the last sample with an edge on
+                // it becomes the end, its corners moved onto that slab's edge and seated on its surface
+                bool Join(int end, int step, ref int keep, ref SlabSurface seatedOn)
+                {
+                    var c0 = Vector3.Transform(points[end], toWorld);
+                    SlabSurface on = null;
+                    foreach (var s in slabs) if (s.On(c0, 0.05f, out _)) { on = s; break; }
+                    if (on == null) return false;
+                    seatedOn = on;
+                    // For each corner the last sample in from the end where it lies on the other slab (-1: none there, a
+                    // side street leaving at a slant: that corner's edge only meets the other slab beyond the end)
+                    int LastOn(Vector3[] edge)
+                    {
+                        int last = -1;
+                        for (int i = end; i >= 0 && i < samples; i += step)
+                        {
+                            if (on.On(Vector3.Transform(edge[i], toWorld), 0f, out _)) last = i;
+                            else if (last >= 0 || Math.Abs(i - end) > samples / 2) break;
+                        }
+                        return last;
+                    }
+                    int lastL = LastOn(leftPositions), lastR = LastOn(rightPositions);
+                    if (lastL < 0 && lastR < 0) return false;
+                    // the new end: the innermost sample with a corner on the other slab
+                    int k = step > 0 ? Math.Max(lastL, lastR) : Math.Min(lastL < 0 ? int.MaxValue : lastL, lastR < 0 ? int.MaxValue : lastR);
+                    if (k + step < 0 || k + step >= samples || Math.Abs(k - (samples - 1 - end)) < 2) return false;   // all on it
+                    // A corner where its own edge meets the other slab's edge: between its last sample on it and the next,
+                    // or out beyond the end along the edge's own line when no sample of it is on it
+                    Vector3 Corner(Vector3[] edge, int lastOn)
+                    {
+                        Vector3 a, b;                                // a on the slab, b off it
+                        if (lastOn >= 0) { a = Vector3.Transform(edge[lastOn], toWorld); b = Vector3.Transform(edge[lastOn + step], toWorld); }
+                        else
+                        {
+                            var e0 = Vector3.Transform(edge[end], toWorld);
+                            var dir = e0 - Vector3.Transform(edge[end + step], toWorld);
+                            dir.Y = 0f;
+                            dir = dir.LengthSquared() > 1e-8f ? Vector3.Normalize(dir) : Vector3.UnitX;
+                            b = e0; a = e0;
+                            bool found = false;
+                            for (float t = 0.25f; t <= 12f; t += 0.25f)
+                            {
+                                var p = e0 + dir * t;
+                                if (on.On(p, 0f, out _)) { a = p; found = true; break; }
+                                b = p;
+                            }
+                            if (!found) return edge[k];
+                        }
+                        for (int it = 0; it < 16; it++)
+                        {
+                            var mid = (a + b) * 0.5f;
+                            if (on.On(mid, 0f, out _)) a = mid; else b = mid;
+                        }
+                        // seated: its top on the other slab's top there (read a hair beyond its edge, where it lies)
+                        float top = a.Y + Height;
+                        if (on.On(a, -0.25f, out float t2)) top = t2;
+                        a.Y = top - Height;
+                        return Vector3.Transform(a, toLocal);
+                    }
+                    var newL = Corner(leftPositions, lastL);
+                    var newR = Corner(rightPositions, lastR);
+                    leftPositions[k] = newL;
+                    rightPositions[k] = newR;
+                    keep = k;
+                    return true;
+                }
+            }
+
+            static float Smooth(float x)
+            {
+                x = Math.Clamp(x, 0f, 1f);
+                return x * x * (3f - 2f * x);
+            }
+
+            // The texture along each edge: the centre line's arc, except at a seated end, whose corners moved along their
+            // own edges onto the other slab: there each corner's own distance to the next sample, or the last strip's
+            // paving is stretched on one side and squashed back over itself on the other (a smeared band, 2026-12-02)
+            var uLeft = (float[])arcLengths.Clone();
+            var uRight = (float[])arcLengths.Clone();
+            if (joinedStart && samples > 1)
+            {
+                uLeft[0] = arcLengths[1] - Vector3.Distance(leftPositions[0], leftPositions[1]);
+                uRight[0] = arcLengths[1] - Vector3.Distance(rightPositions[0], rightPositions[1]);
+            }
+            if (joinedEnd && samples > 1)
+            {
+                int e = samples - 1;
+                uLeft[e] = arcLengths[e - 1] + Vector3.Distance(leftPositions[e], leftPositions[e - 1]);
+                uRight[e] = arcLengths[e - 1] + Vector3.Distance(rightPositions[e], rightPositions[e - 1]);
+            }
+
             var verts = new List<Vector3>();
             var norms = new List<Vector3>();
             var uvs = new List<Vector2>();
             var indices = new List<uint>();
 
-            // ── Main surface: 2 verts per sample (MeshPart 0) ──
-            // Extruded: the slab top (the only visible upward face). Flat: the strip itself.
+            // ── Main surface (MeshPart 0), kerb rows and drain (slot 1) ──
+            // Extruded: the slab top (the only visible upward face). Flat: the strip itself. Across the street it is cut
+            // into lanes at stops measured from the left edge as a share of the width: kerb row, paving, drain, paving,
+            // kerb row. Each lane is its own strip, so the drain's two halves shade as the slopes they are.
+            var up = new Vector3[samples];
             for (int i = 0; i < samples; i++)
             {
                 // Tilt the normal with the ramp slope so ramps shade correctly
-                var up = Vector3.UnitY;
+                up[i] = Vector3.UnitY;
                 if (extruded)
                 {
                     int a = Math.Max(0, i - 1), b = Math.Min(samples - 1, i + 1);
@@ -294,31 +635,201 @@ namespace Freefall.Components
                     if (ds > 1e-4f)
                     {
                         var fwd = Vector3.Normalize(new Vector3(tangents[i].X, 0, tangents[i].Z));
-                        up = Vector3.Normalize(Vector3.UnitY - fwd * ((heights[b] - heights[a]) / ds));
+                        up[i] = Vector3.Normalize(Vector3.UnitY - fwd * ((heights[b] - heights[a]) / ds));
                     }
                 }
-
-                var lift = Vector3.UnitY * heights[i];
-                verts.Add(leftPositions[i] + lift);
-                verts.Add(rightPositions[i] + lift);
-                norms.Add(up);
-                norms.Add(up);
-
-                float u = arcLengths[i] * UVScale;
-                uvs.Add(new Vector2(u, 0));
-                uvs.Add(new Vector2(u, halfWidths[i] * 2f * UVScale));
             }
 
-            // Triangulate strip
-            for (int i = 0; i < samples - 1; i++)
+            // the lanes: each stop measured from the edge or the middle it belongs to (Anchor -1 left edge, 0 middle, +1 right
+            // edge), so a kerb row keeps its width round a joined end's rounded corner while the paving between takes up
+            // the flare
+            float full = Width;
+            float band = Math.Clamp(EdgeBand, 0f, full * 0.25f);
+            float gw = Gutter == RuntimeMeshGutter.None ? 0f : Math.Clamp(GutterWidth, 0.05f, MathF.Max(0.05f, full - 2f * band - 0.5f));
+            var stops = new List<(int Anchor, float Off, float Dip)>();
+            var lane = new List<bool>();                             // lane i (between stop i and i + 1) in slot 1
+            stops.Add((-1, 0f, 0f));
+            if (band > 0.01f) { stops.Add((-1, band, 0f)); lane.Add(true); }
+            if (gw > 0.01f)
             {
-                uint bl = (uint)(i * 2);
-                uint br = bl + 1;
-                uint tl = (uint)((i + 1) * 2);
-                uint tr = tl + 1;
+                var g = Gutter switch
+                {
+                    RuntimeMeshGutter.Left => new[] { (-1, band, 0f), (-1, band + gw * 0.5f, 1f), (-1, band + gw, 0f) },
+                    RuntimeMeshGutter.Right => new[] { (1, band + gw, 0f), (1, band + gw * 0.5f, 1f), (1, band, 0f) },
+                    _ => new[] { (0, -gw * 0.5f, 0f), (0, 0f, 1f), (0, gw * 0.5f, 0f) },
+                };
+                // the drain against a kerb row starts where the row ends: no paving lane between them
+                bool against = Gutter == RuntimeMeshGutter.Left && band > 0.01f;
+                if (!against) { stops.Add(g[0]); lane.Add(false); }
+                stops.Add(g[1]); lane.Add(true);
+                stops.Add(g[2]); lane.Add(true);
+                if (Gutter == RuntimeMeshGutter.Right && band > 0.01f) { stops.Add((1, 0f, 0f)); lane.Add(true); }
+            }
+            if (!(Gutter == RuntimeMeshGutter.Right && band > 0.01f))
+            {
+                if (band > 0.01f) { stops.Add((1, band, 0f)); lane.Add(false); }
+                stops.Add((1, 0f, 0f)); lane.Add(band > 0.01f);
+            }
+            // a stop's share of the way from the left edge to the right at a sample
+            float At(int i, (int Anchor, float Off, float Dip) st)
+            {
+                float l = leftHW[i], r = rightHW[i], w = MathF.Max(l + r, 1e-3f);
+                float x = st.Anchor < 0 ? -l + st.Off : st.Anchor > 0 ? r - st.Off : st.Off;
+                return Math.Clamp((x + l) / w, 0f, 1f);
+            }
 
-                indices.Add(bl); indices.Add(br); indices.Add(tl);
-                indices.Add(br); indices.Add(tr); indices.Add(tl);
+            // A joined end follows the other street's edge stop by stop: each point of its last cross-section slides along the
+            // street onto that edge and is seated on that street's top there. (Its corners alone were moved there; the
+            // straight line between them left a dark slit where the other street's edge curved away from it and lay over
+            // its kerb row where the edge curved in, 2026-12-02)
+            Vector3 SeatOnEdge(Vector3 p, int i, SlabSurface on, float dir, float dipDepth)
+            {
+                var toW = joinToWorld;
+                Matrix4x4.Invert(toW, out var toL);
+                var t = Vector3.TransformNormal(new Vector3(tangents[i].X, 0f, tangents[i].Z), toW);
+                t.Y = 0f;
+                if (t.LengthSquared() < 1e-8f) return p;
+                t = Vector3.Normalize(t) * dir;                          // outward: towards the other street
+                var q = Vector3.Transform(p, toW);
+                Vector3 a, b;                                            // a on the other slab, b off it
+                if (on.On(q, 0f, out _))
+                {
+                    a = q; b = q;
+                    for (float s = 0.1f; s <= 8f; s += 0.1f) { b = q - t * s; if (!on.On(b, 0f, out _)) break; a = b; }
+                }
+                else
+                {
+                    b = q; a = q;
+                    bool found = false;
+                    for (float s = 0.1f; s <= 8f; s += 0.1f) { a = q + t * s; if (on.On(a, 0f, out _)) { found = true; break; } b = a; }
+                    if (!found) return p;
+                }
+                for (int it = 0; it < 14; it++)
+                {
+                    var mid = (a + b) * 0.5f;
+                    if (on.On(mid, 0f, out _)) a = mid; else b = mid;
+                }
+                if (on.On(a, -0.25f, out float top)) a.Y = top - dipDepth;
+                return Vector3.Transform(a, toL);
+            }
+
+            // Flat paving in a rounded corner: from the cross-section where the rounding begins, the paving is laid on as a
+            // plane in the street's own direction there, so its rows run straight on into the flare instead of fanning
+            // out along the swinging edges (the warped setts of 2026-12-02)
+            int flareFromStart = -1, flareFromEnd = -1;
+            if (joinedStart && JoinRadius > 0.05f)
+                for (int i = 0; i < samples; i++)
+                    if (leftHW[i] <= baseL[i] + 1e-3f && rightHW[i] <= baseR[i] + 1e-3f) { flareFromStart = i; break; }
+            if (joinedEnd && JoinRadius > 0.05f)
+                for (int i = samples - 1; i >= 0; i--)
+                    if (leftHW[i] <= baseL[i] + 1e-3f && rightHW[i] <= baseR[i] + 1e-3f) { flareFromEnd = i; break; }
+            bool Planar(int i, out int f) { f = flareFromStart >= 0 && i < flareFromStart ? flareFromStart : flareFromEnd >= 0 && i > flareFromEnd ? flareFromEnd : -1; return f >= 0; }
+            Vector2 PlanarUV(Vector3 p, int f)
+            {
+                var o = (leftPositions[f] + rightPositions[f]) * 0.5f;
+                var t = new Vector3(tangents[f].X, 0f, tangents[f].Z);
+                t = t.LengthSquared() > 1e-8f ? Vector3.Normalize(t) : Vector3.UnitZ;
+                var r = new Vector3(rights[f].X, 0f, rights[f].Z);
+                var d = new Vector3(p.X - o.X, 0f, p.Z - o.Z);
+                return new Vector2((arcLengths[f] + Vector3.Dot(d, t)) * UVScale, (Vector3.Dot(d, r) + leftHW[f]) * UVScale);
+            }
+
+            // Kerb rows and the drain: textured along their own length, in sections of 1.5 to 2.5 m that each take another
+            // part of the texture, so a narrow lane does not repeat one thin slice of the paving texture every 2 m (the
+            // regular rhythm along the kerbs and drains, 2026-12-02). The drain's two halves share their sections.
+            uint seed = (uint)(Entity?.UID ?? 0UL) * 2654435761u;
+            static float Hash01(uint h)
+            {
+                h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
+                return (h & 0xFFFFFF) / 16777216f;
+            }
+
+            var edgeIdx = new List<uint>();                          // kerb rows and drain: appended as slot 1 below
+            for (int l = 0; l + 1 < stops.Count; l++)
+            {
+                float dip0 = stops[l].Dip, dip1 = stops[l + 1].Dip;
+                var P0 = new Vector3[samples]; var P1 = new Vector3[samples]; var N = new Vector3[samples];
+                for (int i = 0; i < samples; i++)
+                {
+                    var lift = Vector3.UnitY * heights[i];
+                    float depth = extruded ? GutterDepth * Math.Clamp(heights[i] / MathF.Max(Height, 1e-3f), 0f, 1f) : GutterDepth;
+                    float t0 = At(i, stops[l]), t1 = MathF.Max(t0, At(i, stops[l + 1]));
+                    var p0 = Vector3.Lerp(leftPositions[i], rightPositions[i], t0) + lift - Vector3.UnitY * depth * dip0;
+                    var p1 = Vector3.Lerp(leftPositions[i], rightPositions[i], t1) + lift - Vector3.UnitY * depth * dip1;
+                    if (i == 0 && joinedStart && onStart != null)
+                    { p0 = SeatOnEdge(p0, i, onStart, -1f, depth * dip0); p1 = SeatOnEdge(p1, i, onStart, -1f, depth * dip1); }
+                    if (i == samples - 1 && joinedEnd && onEnd != null)
+                    { p0 = SeatOnEdge(p0, i, onEnd, 1f, depth * dip0); p1 = SeatOnEdge(p1, i, onEnd, 1f, depth * dip1); }
+                    // a drain half's own slope across the street
+                    var n = up[i];
+                    if (dip0 != dip1)
+                    {
+                        float across = MathF.Max(Vector3.Distance(new Vector3(p0.X, 0, p0.Z), new Vector3(p1.X, 0, p1.Z)), 1e-3f);
+                        n = Vector3.Normalize(n + rights[i] * ((dip1 - dip0) * depth / across));
+                    }
+                    P0[i] = p0; P1[i] = p1; N[i] = n;
+                }
+
+                if (!lane[l])
+                {
+                    // paving: 2 verts a sample; along each edge's own run, across metres from the left edge, so the paving
+                    // runs on unbroken from lane to lane; flat in a rounded corner
+                    uint baseVert = (uint)verts.Count;
+                    for (int i = 0; i < samples; i++)
+                    {
+                        verts.Add(P0[i]); verts.Add(P1[i]);
+                        norms.Add(N[i]); norms.Add(N[i]);
+                        if (Planar(i, out int f)) { uvs.Add(PlanarUV(P0[i], f)); uvs.Add(PlanarUV(P1[i], f)); continue; }
+                        float t0 = At(i, stops[l]), t1 = MathF.Max(t0, At(i, stops[l + 1]));
+                        float u0 = uLeft[i] + (uRight[i] - uLeft[i]) * t0, u1 = uLeft[i] + (uRight[i] - uLeft[i]) * t1;
+                        float wReal = Vector3.Distance(leftPositions[i], rightPositions[i]);
+                        uvs.Add(new Vector2(u0 * UVScale, t0 * wReal * UVScale));
+                        uvs.Add(new Vector2(u1 * UVScale, t1 * wReal * UVScale));
+                    }
+                    for (int i = 0; i < samples - 1; i++)
+                    {
+                        uint bl = baseVert + (uint)(i * 2), br = bl + 1, tl = baseVert + (uint)((i + 1) * 2), tr = tl + 1;
+                        indices.Add(bl); indices.Add(br); indices.Add(tl);
+                        indices.Add(br); indices.Add(tr); indices.Add(tl);
+                    }
+                    continue;
+                }
+
+                // a kerb row or a drain half: its own run along its middle, 4 verts a quad so each section keeps its own
+                // offsets; which row it is (left kerb, right kerb, the drain) picks its sections' offsets
+                bool drain = dip0 != dip1;
+                uint group = drain ? 3u : (stops[l].Anchor < 0 ? 1u : 2u);
+                float acrossBase = drain && dip0 > dip1 ? 0f : 0f;
+                var run = new float[samples];
+                for (int i = 1; i < samples; i++)
+                {
+                    var m0 = (P0[i - 1] + P1[i - 1]) * 0.5f; var m1 = (P0[i] + P1[i]) * 0.5f;
+                    run[i] = run[i - 1] + Vector2.Distance(new Vector2(m0.X, m0.Z), new Vector2(m1.X, m1.Z));
+                }
+                // the drain's second half continues across from the first: its across coordinate starts at the first half's width
+                for (int i = 0; i < samples - 1; i++)
+                {
+                    float mid = (run[i] + run[i + 1]) * 0.5f;
+                    // sections of 1.5-2.5 m: the section a point falls in, from a walk of drawn lengths
+                    int section = (int)MathF.Floor(mid / 2f);
+                    float jitter = Hash01(seed ^ (group * 0x9E3779B9u) ^ (uint)section * 0x85EBCA6Bu);
+                    if (mid - section * 2f < (jitter - 0.5f) * 1f) section--;   // shift each boundary by up to half a metre
+                    uint h = seed ^ (group * 0x9E3779B9u) ^ ((uint)section * 0xC2B2AE35u);
+                    float uOff = Hash01(h), vOff = Hash01(h ^ 0x27D4EB2Fu);
+                    uint q = (uint)verts.Count;
+                    for (int k = 0; k < 2; k++)
+                    {
+                        int j = i + k;
+                        float w = Vector2.Distance(new Vector2(P0[j].X, P0[j].Z), new Vector2(P1[j].X, P1[j].Z));
+                        float a0 = drain && dip0 > dip1 ? w : 0f;           // a drain's second half: across from its middle on
+                        verts.Add(P0[j]); verts.Add(P1[j]);
+                        norms.Add(N[j]); norms.Add(N[j]);
+                        uvs.Add(new Vector2(run[j] * UVScale + uOff, vOff + (acrossBase + a0) * UVScale));
+                        uvs.Add(new Vector2(run[j] * UVScale + uOff, vOff + (acrossBase + a0 + w) * UVScale));
+                    }
+                    edgeIdx.Add(q); edgeIdx.Add(q + 1); edgeIdx.Add(q + 2);
+                    edgeIdx.Add(q + 1); edgeIdx.Add(q + 3); edgeIdx.Add(q + 2);
+                }
             }
 
             int surfaceIndexCount = indices.Count;
@@ -333,13 +844,13 @@ namespace Freefall.Components
                     var lift = Vector3.UnitY * heights[i];
 
                     // Left wall: faces outward (-right)
-                    float wu = arcLengths[i] * UVScale;
-                    verts.Add(leftPositions[i]); norms.Add(-right); uvs.Add(new Vector2(wu, 0));
-                    verts.Add(leftPositions[i] + lift); norms.Add(-right); uvs.Add(new Vector2(wu, heights[i] * UVScale));
+                    float wl = uLeft[i] * UVScale, wr = uRight[i] * UVScale;
+                    verts.Add(leftPositions[i]); norms.Add(-right); uvs.Add(new Vector2(wl, 0));
+                    verts.Add(leftPositions[i] + lift); norms.Add(-right); uvs.Add(new Vector2(wl, heights[i] * UVScale));
 
                     // Right wall: faces outward (+right)
-                    verts.Add(rightPositions[i]); norms.Add(right); uvs.Add(new Vector2(wu, 0));
-                    verts.Add(rightPositions[i] + lift); norms.Add(right); uvs.Add(new Vector2(wu, heights[i] * UVScale));
+                    verts.Add(rightPositions[i]); norms.Add(right); uvs.Add(new Vector2(wr, 0));
+                    verts.Add(rightPositions[i] + lift); norms.Add(right); uvs.Add(new Vector2(wr, heights[i] * UVScale));
                 }
 
                 // Left wall tris
@@ -364,9 +875,10 @@ namespace Freefall.Components
                     indices.Add(rb0); indices.Add(rt1); indices.Add(rb1);
                 }
 
-                // End caps close the slab at both ends (with a ramp they shrink to a sliver)
-                AddEndCap(0, -1f);
-                AddEndCap(samples - 1, 1f);
+                // End caps close the slab at both ends (with a ramp they shrink to a sliver); none where an end is seated
+                // on another slab (JoinSlabs): it stands against that slab's side
+                if (!joinedStart) AddEndCap(0, -1f);
+                if (!joinedEnd) AddEndCap(samples - 1, 1f);
 
                 void AddEndCap(int i, float dir)
                 {
@@ -410,6 +922,20 @@ namespace Freefall.Components
                     BaseIndex = surfaceIndexCount,
                     NumIndices = indices.Count - surfaceIndexCount,
                     MaterialSlot = 0
+                });
+            }
+
+            // ── Kerb rows and drain (slot 1, the curb material) ──
+            if (edgeIdx.Count > 0)
+            {
+                int edgeStart = indices.Count;
+                indices.AddRange(edgeIdx);
+                parts.Add(new MeshPart
+                {
+                    Name = "Edges",
+                    BaseIndex = edgeStart,
+                    NumIndices = edgeIdx.Count,
+                    MaterialSlot = 1
                 });
             }
 
@@ -462,17 +988,19 @@ namespace Freefall.Components
                     var outerBot = innerBot + right * (CurbWidth * s);
 
                     float u = arcLengths[i] * UVScale;
+                    // the walls' v by their height times UVScale, as the closed outline's curbs and foundation
+                    float vBot = innerBot.Y * UVScale, vTop = innerTop.Y * UVScale;
 
                     // 6 verts per sample — duplicated at hard edges for flat shading
                     // Inner wall (0, 1)
-                    verts.Add(innerBot); norms.Add(-outward); uvs.Add(new Vector2(u, 0));
-                    verts.Add(innerTop); norms.Add(-outward); uvs.Add(new Vector2(u, CurbHeight));
+                    verts.Add(innerBot); norms.Add(-outward); uvs.Add(new Vector2(u, vBot));
+                    verts.Add(innerTop); norms.Add(-outward); uvs.Add(new Vector2(u, vTop));
                     // Top ledge (2, 3) — duplicates innerTop and outerTop with +Y normal
                     verts.Add(innerTop); norms.Add(Vector3.UnitY); uvs.Add(new Vector2(u, 0));
-                    verts.Add(outerTop); norms.Add(Vector3.UnitY); uvs.Add(new Vector2(u, CurbWidth));
+                    verts.Add(outerTop); norms.Add(Vector3.UnitY); uvs.Add(new Vector2(u, CurbWidth * UVScale));
                     // Outer wall (4, 5)
-                    verts.Add(outerTop); norms.Add(outward); uvs.Add(new Vector2(u, CurbHeight));
-                    verts.Add(outerBot); norms.Add(outward); uvs.Add(new Vector2(u, 0));
+                    verts.Add(outerTop); norms.Add(outward); uvs.Add(new Vector2(u, vTop));
+                    verts.Add(outerBot); norms.Add(outward); uvs.Add(new Vector2(u, vBot));
                 }
 
                 // Triangulate — 6 verts per sample
@@ -798,17 +1326,22 @@ namespace Freefall.Components
                         var outerBot = innerBot + outward * width;
 
                         float u = perimArc[k] * UVScale;
+                        // the walls' v as the Foundation's: their height (this entity's Y) times UVScale, so the courses
+                        // run on from the foundation under the curb at its size; in metres unscaled and from 0 at the
+                        // curb's foot, a curb's stones were UVScale times as short as the foundation's with a seam
+                        // between ("fix the texture mapping on curbs to match the foundation", user, 2026-12-02)
+                        float vBot = innerBot.Y * UVScale, vTop = innerTop.Y * UVScale;
 
                         // 6 verts per sample — duplicated at hard edges for flat shading
                         // Inner wall (0, 1)
-                        verts.Add(innerBot); norms.Add(-outward); uvs.Add(new Vector2(u, 0));
-                        verts.Add(innerTop); norms.Add(-outward); uvs.Add(new Vector2(u, height));
+                        verts.Add(innerBot); norms.Add(-outward); uvs.Add(new Vector2(u, vBot));
+                        verts.Add(innerTop); norms.Add(-outward); uvs.Add(new Vector2(u, vTop));
                         // Top ledge (2, 3)
                         verts.Add(innerTop); norms.Add(Vector3.UnitY); uvs.Add(new Vector2(u, 0));
-                        verts.Add(outerTop); norms.Add(Vector3.UnitY); uvs.Add(new Vector2(u, width));
+                        verts.Add(outerTop); norms.Add(Vector3.UnitY); uvs.Add(new Vector2(u, width * UVScale));
                         // Outer wall (4, 5)
-                        verts.Add(outerTop); norms.Add(outward); uvs.Add(new Vector2(u, height));
-                        verts.Add(outerBot); norms.Add(outward); uvs.Add(new Vector2(u, 0));
+                        verts.Add(outerTop); norms.Add(outward); uvs.Add(new Vector2(u, vTop));
+                        verts.Add(outerBot); norms.Add(outward); uvs.Add(new Vector2(u, vBot));
                     }
 
                     // Triangulate — wraps around, 6 verts per sample

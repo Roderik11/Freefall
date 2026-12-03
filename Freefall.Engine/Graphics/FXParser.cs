@@ -320,6 +320,9 @@ namespace Freefall.Graphics
                             case "MotionVectors":
                                 state.MotionVectors = bool.Parse(value);
                                 break;
+                            case "Far":
+                                state.Far = value;   // "Shell", "Cards", "Foliage"
+                                break;
                         }
                     }
                 }
@@ -423,5 +426,15 @@ namespace Freefall.Graphics
         /// which is right for everything that stands still. Depth-only passes (Blend=NoColor) never write it.
         /// </summary>
         public bool MotionVectors { get; set; }
+
+        /// <summary>
+        /// What the effect's surfaces are to the far forms (the world cells' FarForm.Auto, the impostors), declared as
+        /// Far=... in its render state: "Shell" a closed shell turned any way, a rock (Auto gives it an impostor seen
+        /// from every side); "Cards" a tree's crossed cards (a far form of their own, never part of an impostor; a prefab
+        /// with them stands upright); "Foliage" a plant's leaves (Auto gives a bush an impostor seen from above). None:
+        /// neither, and Auto gives nothing. Until 2026-12-01 these were read from the effects' names ("CliffRock",
+        /// "crossmesh", "foliage"), and a rock drawn with any other effect (Highpoly Forehead's LayeredRock) was not one.
+        /// </summary>
+        public string? Far { get; set; }
     }
 }

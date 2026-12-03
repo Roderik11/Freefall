@@ -16,7 +16,7 @@ namespace Freefall.Assets.Loaders
     [AssetLoader(typeof(Mesh))]
     public class MeshLoader : IAssetLoader
     {
-        private readonly MeshPacker _packer = new();
+
 
         public Asset Load(string name, AssetManager manager)
         {
@@ -32,7 +32,7 @@ namespace Freefall.Assets.Loaders
 
         public Asset LoadFromCache(string cachePath, string name, AssetManager manager, string sourceGuid = null)
         {
-            var mesh = Mesh.CreateAsync(Engine.Device, ReadMeshData(cachePath));
+            var mesh = Mesh.CreateAsync(Engine.Device, AssetPrefetch.Take<MeshData>(cachePath) ?? ReadMeshData(cachePath));
             mesh.Name = name;
 
             // Resolve sibling Skeleton BEFORE registering mesh parts,
@@ -80,11 +80,13 @@ namespace Freefall.Assets.Loaders
                 mesh.LODBias = config.LODBias;
         }
 
-        private MeshData ReadMeshData(string cachePath)
+        /// <summary>A mesh file read and unpacked, its parts in name order: nothing shared is touched, so <see cref="AssetPrefetch"/>
+        /// runs it on workers ahead of a load.</summary>
+        internal static MeshData ReadMeshData(string cachePath)
         {
             MeshData meshData;
             using (var stream = Artifacts.Open(cachePath))
-                meshData = _packer.Read(stream);
+                meshData = new MeshPacker().Read(stream);
 
             // Match Apex MeshReader: sort parts alphabetically by name
             // Build remap table so LOD indices stay correct after reorder

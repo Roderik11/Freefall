@@ -47,6 +47,12 @@ namespace Freefall.Serialization
             public readonly Dictionary<string, (Type Type, object Value)> Direct = new();
             public readonly HashSet<string> Applied = new();  // Direct members actually set on New
             public Component New;
+
+            // Kept across the reload ([KeepOnReload], code unchanged: ScriptReload.Keeps): no Destroy(), no Awake()
+            public bool Keep;
+            public List<(string Type, MethodInfo Method)>? Listeners;                          // taken off the old instance
+            public readonly Dictionary<string, (string TypeName, object? Value)> Fields = new(); // "Declaring::name" -> value
+            public readonly Dictionary<string, Component> Links = new();                       // fields holding script components
         }
 
         private sealed class Orphan
@@ -66,6 +72,9 @@ namespace Freefall.Serialization
         private readonly YAMLSerializer _yaml = new();
 
         public int Count => _entries.Count;
+
+        /// <summary>How many components the last <see cref="Restore"/> kept ([KeepOnReload], their code unchanged).</summary>
+        public int Kept { get; private set; }
 
         private ScriptComponentMigrator(IEnumerable<Assembly> assemblies)
         {
@@ -140,7 +149,47 @@ namespace Freefall.Serialization
                 catch { /* throwing getter: the YAML (if any) still has it */ }
             }
 
+            entry.Keep = ScriptReload.Keeps(type);
+            if (entry.Keep) CaptureFields(entry, component, type);
+
             _entries.Add(entry);
+        }
+
+        private const BindingFlags InstanceFields = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+
+        /// <summary>A kept component's fields that are not serialized members' business: those of engine types are carried
+        /// as they are (the new type is the same code, so the same fields); those holding another script component are
+        /// pointed at its new instance in Restore; delegates and other script types are left to their defaults.</summary>
+        private void CaptureFields(Entry entry, Component component, Type type)
+        {
+            for (var t = type; t != null && _assemblies.Contains(t.Assembly); t = t.BaseType)
+            {
+                foreach (var f in t.GetFields(InstanceFields))
+                {
+                    if (typeof(Delegate).IsAssignableFrom(f.FieldType)) continue;
+                    object? value;
+                    try { value = f.GetValue(component); }
+                    catch { continue; }
+                    string key = t.FullName + "::" + f.Name;
+                    if (value is Component linked && _assemblies.Contains(linked.GetType().Assembly))
+                    {
+                        entry.Links[key] = linked;
+                        continue;
+                    }
+                    if (Reflector.ReferencesAssembly(f.FieldType, _assemblies)) continue;
+                    if (value != null && Reflector.ReferencesAssembly(value.GetType(), _assemblies)) continue;
+                    entry.Fields[key] = (f.FieldType.FullName ?? f.FieldType.Name, value);
+                }
+            }
+        }
+
+        private static FieldInfo? FindField(Type type, string key)
+        {
+            int at = key.IndexOf("::", StringComparison.Ordinal);
+            string declaring = key.Substring(0, at), name = key.Substring(at + 2);
+            for (var t = type; t != null; t = t.BaseType)
+                if (t.FullName == declaring) return t.GetField(name, InstanceFields);
+            return null;
         }
 
         // ── 2. Detach ─────────────────────────────────────────────
@@ -155,6 +204,14 @@ namespace Freefall.Serialization
             {
                 try
                 {
+                    if (entry.Keep)
+                    {
+                        // kept: its output stays, only what points at this instance is let go
+                        entry.Listeners = MessageDispatcher.TakeListenersOf(entry.Old);
+                        entry.Entity.DetachComponent(entry.Old);
+                        entry.Old.IsDestroyed = true;
+                        continue;
+                    }
                     entry.Entity.RemoveComponent(entry.Old);
                 }
                 catch (Exception ex)
@@ -259,6 +316,17 @@ namespace Freefall.Serialization
                     CollectDropped(entry.TypeName, mapping, dropped);
 
                     component.UID = entry.UID;
+                    if (entry.Keep)
+                    {
+                        foreach (var (key, (typeName, value)) in entry.Fields)
+                        {
+                            var field = FindField(type, key);
+                            if (field == null || (field.FieldType.FullName ?? field.FieldType.Name) != typeName) continue;
+                            try { field.SetValue(component, value); }
+                            catch (Exception ex) { Debug.LogWarning("ScriptReload", $"{type.Name}.{field.Name} on '{entry.Entity.Name}' not kept: {ex.Message}"); }
+                        }
+                        component.MarkAwake();
+                    }
                     entry.Entity.InsertComponent(entry.Index, component);
                     entry.New = component;
                     newToEntry[component] = entry;
@@ -286,6 +354,37 @@ namespace Freefall.Serialization
                     if (Freefall.World.WorldState.Read(entry.RecordState) is { } kept) state.Load(kept);
                 }
                 catch (Exception ex) { Debug.LogWarning("ScriptReload", $"{entry.TypeName} on '{entry.Entity.Name}': its state could not be put back ({ex.Message})"); }
+            }
+
+            // Kept components: links to other script components, listeners and their own Rehook, now that every new
+            // instance exists
+            Kept = 0;
+            foreach (var entry in _entries)
+            {
+                if (!entry.Keep || entry.New == null) continue;
+                var type = entry.New.GetType();
+                foreach (var (key, linked) in entry.Links)
+                {
+                    if (!oldToNew.TryGetValue(linked, out var now) || FindField(type, key) is not { } field) continue;
+                    try { if (field.FieldType.IsInstanceOfType(now)) field.SetValue(entry.New, now); } catch { }
+                }
+                if (entry.Listeners != null)
+                    foreach (var (message, method) in entry.Listeners)
+                    {
+                        var parameters = method.GetParameters().Select(p => p.ParameterType).ToArray();
+                        MethodInfo? found = null;
+                        for (var t = type; t != null && found == null; t = t.BaseType)
+                            found = t.GetMethod(method.Name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, parameters, null);
+                        if (found == null) continue;
+                        try { MessageDispatcher.AddListener(message, (Action<Message>)Delegate.CreateDelegate(typeof(Action<Message>), entry.New, found)); }
+                        catch (Exception ex) { Debug.LogWarning("ScriptReload", $"{type.Name}.{method.Name} on '{entry.Entity.Name}' no longer hears '{message}': {ex.Message}"); }
+                    }
+                if (entry.New is IKeepOnReload keep)
+                {
+                    try { keep.Rehook(); }
+                    catch (Exception ex) { CallbackErrors.Report(entry.New, nameof(IKeepOnReload.Rehook), ex); }
+                }
+                Kept++;
             }
 
             foreach (var (typeName, members) in dropped)

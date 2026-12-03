@@ -71,6 +71,43 @@ namespace Freefall.Components
 
         public float AnkleTwist = 15f;
 
+        [Description("How firmly a joint is held at its limits, in 1/s² (a turn's acceleration per radian past the limit, whatever the part weighs). 0 = a hard stop. Above 0 a limit gives like a stiff spring, so a limb comes to a stop there without a knock; too little and it goes visibly past.")]
+        public float LimitStiffness = 0f;
+
+        [Description("How quickly a limb's swing past a soft limit dies down, in 1/s.")]
+        public float LimitDamping = 40f;
+
+        [Category("Neutral")]
+        [Description("How hard each joint is pulled towards the neutral body posture below, in 1/s² (a turn's acceleration per radian away from it, whatever the part weighs). Weak, so that gravity still lays a body down; it slows a limb well before its limit and lets a body come to rest bent as a body does, not jammed at the ends of its joints. 0 = no pull.")]
+        public float NeutralPull = 20f;
+
+        [Description("How quickly the swing that pull starts dies down, in 1/s.")]
+        public float NeutralDamping = 4f;
+
+        [Description("The neutral body posture is the pose a body takes with no effort in weightlessness, where the pull of its muscles and tissue balances (NASA's MSIS, from Skylab). Degrees a thigh is raised forwards in it.")]
+        public float NeutralHipFlexion = 50f;
+
+        [Description("Degrees a thigh is spread outwards in the neutral body posture.")]
+        public float NeutralHipAbduction = 18.5f;
+
+        [Description("Degrees a knee is bent in the neutral body posture.")]
+        public float NeutralKnee = 50f;
+
+        [Description("Degrees a foot points down at the ankle in the neutral body posture.")]
+        public float NeutralAnkle = 21f;
+
+        [Description("Degrees the head is bent forwards on the neck in the neutral body posture.")]
+        public float NeutralNeck = 24f;
+
+        [Description("Degrees an upper arm is raised forwards in the neutral body posture.")]
+        public float NeutralShoulderFlexion = 36f;
+
+        [Description("Degrees an upper arm is raised outwards in the neutral body posture.")]
+        public float NeutralShoulderAbduction = 50f;
+
+        [Description("Degrees an elbow is bent in the neutral body posture.")]
+        public float NeutralElbow = 90f;
+
         private enum State { Off, Falling, Lying, Rising }
         private State _state;
 
@@ -208,6 +245,7 @@ namespace Freefall.Components
             var linear = new Vector3[count];
             var angular = new Vector3[count];
             bool moving = _animator.TryGetBodyMotion(body, linear, angular);
+            var inertia = new float[count];
 
             for (int i = 0; i < count; i++)
             {
@@ -232,7 +270,9 @@ namespace Freefall.Components
                                 * Matrix4x4.CreateTranslation((part.From + part.To) * 0.5f);
                 shape.SimulationFilterData = new FilterData(PhysXFilterShader.RagdollPart, id, 0, 0);
 
-                actor.SetMassAndUpdateInertia(Mass * part.Volume / volume);
+                float mass = Mass * part.Volume / volume;
+                actor.SetMassAndUpdateInertia(mass);
+                inertia[i] = mass * (length * length / 3f + radius * radius * 0.5f);   // about its joint, at one end
                 actor.LinearDamping = 0.05f;
                 actor.AngularDamping = AngularDamping;
                 actor.SolverIterationCounts = new SolverIterationCounts(12, 4);
@@ -250,7 +290,7 @@ namespace Freefall.Components
             {
                 var part = parts[i];
                 if (part.Parent < 0) continue;
-                _joints[i] = Join(part, parts[part.Parent], _actors[part.Parent], _actors[i]);
+                _joints[i] = Join(part, parts[part.Parent], _actors[part.Parent], _actors[i], inertia[i]);
             }
         }
 
@@ -272,9 +312,12 @@ namespace Freefall.Components
         /// the axis across the way it bends; anything else bends any way within a cone round the part's own axis and
         /// twists about it. All of it from the rig's rest pose (BodyPart.Bind): a bend is measured from how the parts lie
         /// there, not from the pose the character died in. From that pose a knee bent mid-stride could bend as far
-        /// again backwards, and every cone stood round whatever the limb was doing.
+        /// again backwards, and every cone stood round whatever the limb was doing. Within its limits a drive pulls it
+        /// softly towards the neutral body posture (<see cref="Neutral"/>); the limits are springs when
+        /// <see cref="LimitStiffness"/> is above 0. <paramref name="inertia"/>: the part's about its joint, which turns the
+        /// limits' stiffness (an acceleration) into a torque.
         /// </summary>
-        private D6Joint Join(BodyPart part, BodyPart parent, RigidDynamic parentActor, RigidDynamic actor)
+        private D6Joint Join(BodyPart part, BodyPart parent, RigidDynamic parentActor, RigidDynamic actor, float inertia)
         {
             var kind = KindOf(part.Bone);
             var bind = part.Bind;
@@ -315,7 +358,9 @@ namespace Freefall.Components
             Matrix4x4.Invert(bind, out var toPart);
             var d6 = PhysicsWorld.Physics.CreateJoint<D6Joint>(parentActor, onParent * toParent, actor, joint * toPart);
 
-            const float Degree = MathF.PI / 180f;
+            // Soft limits: a spring past the limit, its stiffness an acceleration whatever the part weighs
+            float give = MathF.Max(0f, LimitStiffness) * inertia, giveDamping = MathF.Max(0f, LimitDamping) * inertia;
+
             float twist, swing;
             switch (kind)
             {
@@ -323,7 +368,10 @@ namespace Freefall.Components
                 case Kind.Knee:
                     float most = (kind == Kind.Elbow ? ElbowBend : KneeBend) * Degree;
                     d6.SetMotion(D6Axis.Twist, D6Motion.Limited);
-                    d6.TwistLimit = new JointAngularLimitPair(-5f * Degree, Math.Clamp(most, 0.1f, 3f));
+                    var bendLimit = new JointAngularLimitPair(-5f * Degree, Math.Clamp(most, 0.1f, 3f));
+                    if (give > 0f) { bendLimit.Stiffness = give; bendLimit.Damping = giveDamping; }
+                    d6.TwistLimit = bendLimit;
+                    Drive(d6, D6Drive.Twist, Quaternion.CreateFromAxisAngle(Vector3.UnitX, (kind == Kind.Elbow ? NeutralElbow : NeutralKnee) * Degree));
                     return d6;
                 case Kind.Neck: swing = NeckBend; twist = NeckTwist; break;
                 case Kind.Shoulder: swing = ShoulderSwing; twist = ShoulderTwist; break;
@@ -337,9 +385,76 @@ namespace Freefall.Components
             d6.SetMotion(D6Axis.Twist, D6Motion.Limited);
             d6.SetMotion(D6Axis.Swing1, D6Motion.Limited);
             d6.SetMotion(D6Axis.Swing2, D6Motion.Limited);
-            d6.TwistLimit = new JointAngularLimitPair(-twist, twist);
-            d6.SwingLimit = new JointLimitCone(swing, swing);
+            var twistLimit = new JointAngularLimitPair(-twist, twist);
+            var swingLimit = new JointLimitCone(swing, swing);
+            if (give > 0f)
+            {
+                twistLimit.Stiffness = swingLimit.Stiffness = give;
+                twistLimit.Damping = swingLimit.Damping = giveDamping;
+            }
+            d6.TwistLimit = twistLimit;
+            d6.SwingLimit = swingLimit;
+
+            // The child's joint frame as the neutral posture turns it, in the parent's joint frame: the turn in the rig's
+            // model space between the rest pose and the posture, carried into the joint's frames
+            var turn = Neutral(kind, parent, along, anchor, forward);
+            var restOnParent = Quaternion.CreateFromRotationMatrix(onParent);
+            var restJoint = Quaternion.CreateFromRotationMatrix(joint);
+            Drive(d6, D6Drive.Slerp, Quaternion.Normalize(Quaternion.Inverse(restOnParent) * turn * restJoint));
             return d6;
+        }
+
+        private const float Degree = MathF.PI / 180f;
+
+        // A soft pull of the joint towards a turn of the child's frame in the parent's (NeutralPull)
+        private void Drive(D6Joint d6, D6Drive drive, Quaternion target)
+        {
+            if (NeutralPull <= 0f) return;
+            d6.SetDrive(drive, new D6JointDrive(NeutralPull, MathF.Max(0f, NeutralDamping), float.MaxValue, true));
+            d6.DrivePosition = Matrix4x4.CreateFromQuaternion(target);
+        }
+
+        /// <summary>
+        /// The turn, in the rig's model space, that takes a part from how it lies in the rest pose to the neutral body
+        /// posture, as against its parent (<see cref="NeutralHipFlexion"/> and the rest). The rest pose stands upright
+        /// along +Y facing <paramref name="forward"/>, legs and spine straight, arms out in a T or an A: a thigh's and an
+        /// upper arm's posture are directions of their own from hanging straight down, the head's and a foot's are
+        /// bends of their rest axis. The spine stays straight. The twist about a limb's own axis is left as the rest pose
+        /// has it.
+        /// </summary>
+        private Quaternion Neutral(Kind kind, BodyPart parent, Vector3 along, Vector3 anchor, Vector3 forward)
+        {
+            var up = Vector3.UnitY;
+            switch (kind)
+            {
+                case Kind.Hip:
+                case Kind.Shoulder:
+                {
+                    // Outwards: the side of the parent's middle the joint is on
+                    var across = Vector3.Normalize(Vector3.Cross(up, forward));
+                    float side = Vector3.Dot(anchor - parent.Bind.Translation, across);
+                    var outwards = side < 0f ? -across : across;
+                    bool hip = kind == Kind.Hip;
+                    float raised = (hip ? NeutralHipFlexion : NeutralShoulderFlexion) * Degree;
+                    float spread = (hip ? NeutralHipAbduction : NeutralShoulderAbduction) * Degree;
+                    var towards = outwards * MathF.Sin(spread)
+                                + (forward * MathF.Sin(raised) - up * MathF.Cos(raised)) * MathF.Cos(spread);
+                    return FromTo(along, Vector3.Normalize(towards));
+                }
+                case Kind.Neck:
+                    return Bent(along, forward, NeutralNeck * Degree);
+                case Kind.Ankle:
+                    return Bent(along, -up, NeutralAnkle * Degree);
+                default:
+                    return Quaternion.Identity;
+            }
+        }
+
+        // A turn of an axis by an angle towards a direction (none where they are in line)
+        private static Quaternion Bent(Vector3 axis, Vector3 towards, float angle)
+        {
+            var about = Vector3.Cross(axis, towards);
+            return about.LengthSquared() < 1e-8f ? Quaternion.Identity : Quaternion.CreateFromAxisAngle(Vector3.Normalize(about), angle);
         }
 
         // A joint's frame: X along the given unit axis, at the anchor

@@ -41,6 +41,9 @@ namespace Freefall.PCG
 
         private static readonly ProfilerMarker _flushMarker = ProfilerMarker.Get("PCG");
 
+        /// <summary>The components queued (a load's PCGCache works out their keys).</summary>
+        internal static IReadOnlyCollection<PCGComponent> Pending => _dirty;
+
         /// <summary>Components waiting to regenerate.</summary>
         public static int PendingCount => _dirty.Count;
 
@@ -89,6 +92,7 @@ namespace Freefall.PCG
             // A pause belongs to the edits in one scene: the next scene (or play mode, or Stop) generates as usual
             SceneManager.LoadStarted += _ =>
             {
+                Freefall.Components.TerrainRenderer.ReleaseBakeHolds();     // a load's bakes are never held either
                 if (_paused)
                 {
                     Debug.LogAlways("[PCG] Scene load: regeneration resumed.");
@@ -196,7 +200,7 @@ namespace Freefall.PCG
                     _dirty.Remove(next);
                     if (!next.IsDestroyed)
                     {
-                        if (!PCGAhead.Covers(next)) PCGAhead.Prepare(Upcoming(next, _ranThisFlush));
+                        if (!PCGAhead.Covers(next)) PCGAhead.Prepare(Upcoming(next, _ranThisFlush), Queued(next, _ranThisFlush));
                         next.Execute();
                     }
                 }
@@ -210,6 +214,19 @@ namespace Freefall.PCG
         }
 
         private static readonly List<PCGComponent> _upcoming = new();
+        private static readonly List<PCGComponent> _queued = new();
+
+        // Every generator still to run in this flush or load, `first` among them, in no order: the nodes that work ahead
+        // are worked out for all of them at once (PCGAhead)
+        private static List<PCGComponent> Queued(PCGComponent first, HashSet<PCGComponent> ran)
+        {
+            _queued.Clear();
+            _queued.Add(first);
+            foreach (var component in _dirty)
+                if (!component.IsDestroyed && !ran.Contains(component) && component != first && !PCGCache.WillRestore(component))
+                    _queued.Add(component);
+            return _queued;
+        }
 
         // The generators about to run: `first`, whose turn it is, and those queued behind it in the order, a PCGAhead
         // chunk in all. Their area samplers are worked out side by side before the first of them runs.
@@ -217,7 +234,7 @@ namespace Freefall.PCG
         {
             _upcoming.Clear();
             foreach (var component in _dirty)
-                if (!component.IsDestroyed && !ran.Contains(component))
+                if (!component.IsDestroyed && !ran.Contains(component) && component != first && !PCGCache.WillRestore(component))
                     _upcoming.Add(component);
             _upcoming.Sort(PCGComponent.CompareOrder);
             int most = PCGAhead.Chunk - 1;
@@ -260,11 +277,31 @@ namespace Freefall.PCG
                     ran.Add(next);
                     _dirty.Remove(next);
                     LastRun = next;
-                    if (!next.IsDestroyed)
+                    if (!next.IsDestroyed && PCGCache.IsHit(next))
+                    {
+                        // Its placements from an earlier load (nothing it reads changed), with those of the generators right
+                        // after it in the order that are put back as well, together: their cells worked out on the workers
+                        var batch = HitsFrom(next, ran);
+                        foreach (var c in batch)
+                        {
+                            ran.Add(c);
+                            _dirty.Remove(c);
+                        }
+                        LastRun = batch[^1];
+                        foreach (var c in PCGCache.RestoreBatch(batch))
+                        {
+                            // What could not be put back runs, in the order
+                            if (!PCGAhead.Covers(c)) PCGAhead.Prepare(Upcoming(c, ran), Queued(c, ran));
+                            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+                            c.Execute();
+                            executed?.Invoke(c, System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+                        }
+                    }
+                    else if (!next.IsDestroyed && !PCGCache.TryRestore(next))   // a reader's reads checked in its turn
                     {
                         // What is sampled ahead waits over the slices of a load: each result is checked against its
                         // outline when it is taken
-                        if (!PCGAhead.Covers(next)) PCGAhead.Prepare(Upcoming(next, ran));
+                        if (!PCGAhead.Covers(next)) PCGAhead.Prepare(Upcoming(next, ran), Queued(next, ran));
                         long start = System.Diagnostics.Stopwatch.GetTimestamp();
                         next.Execute();
                         executed?.Invoke(next, System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds);
@@ -281,6 +318,24 @@ namespace Freefall.PCG
         }
 
         private static bool _loadRunning;
+
+        // `first` (put back from the cache) and the queued generators right after it in the order that are put back too, up
+        // to PCGCache.BatchMax: none of them reads another's output (a first-stage reader reads only the stage before)
+        private static List<PCGComponent> HitsFrom(PCGComponent first, HashSet<PCGComponent> ran)
+        {
+            _upcoming.Clear();
+            foreach (var component in _dirty)
+                if (!component.IsDestroyed && !ran.Contains(component) && component != first)
+                    _upcoming.Add(component);
+            _upcoming.Sort(PCGComponent.CompareOrder);
+            var batch = new List<PCGComponent> { first };
+            foreach (var c in _upcoming)
+            {
+                if (batch.Count >= PCGCache.BatchMax || c.ReadStage != first.ReadStage || !PCGCache.IsHit(c)) break;
+                batch.Add(c);
+            }
+            return batch;
+        }
 
         /// <summary>
         /// A scene load is in progress and this is not its Generating step: PCGComponent.Execute() queues instead of
@@ -322,7 +377,9 @@ namespace Freefall.PCG
                     {
                         _upcoming.Clear();
                         for (int j = i; j < components.Count && j < i + PCGAhead.Chunk; j++) _upcoming.Add(components[j]);
-                        PCGAhead.Prepare(_upcoming);
+                        _queued.Clear();
+                        for (int j = i; j < components.Count; j++) _queued.Add(components[j]);
+                        PCGAhead.Prepare(_upcoming, _queued);
                     }
                     double start = sw.Elapsed.TotalMilliseconds;
                     component.Execute();

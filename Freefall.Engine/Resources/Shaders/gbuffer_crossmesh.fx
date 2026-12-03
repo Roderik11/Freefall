@@ -32,7 +32,7 @@ cbuffer PushConstants : register(b3)
 
 #include "common.fx"
 #include "far_forest.hlsli"
-// @RenderState(RenderTargets=6, CullMode=None, LodFade=true, MotionVectors=true)
+// @RenderState(RenderTargets=6, CullMode=None, LodFade=true, MotionVectors=true, Far=Cards)
 
 // Crossmesh/Far-LOD Tree GBuffer shader:
 // - Two-sided rendering (CullMode=None) for cross-planes

@@ -141,6 +141,11 @@ namespace Freefall.Graph
         /// Execute the graph: clear caches, assign deterministic seeds,
         /// topologically sort, then Process() each node in order.
         /// </summary>
+        /// <summary>Nodes that threw in any graph's run since the process started: a run that adds to it is not kept by
+        /// <see cref="Freefall.PCG.PCGCache"/> (what threw may have been passing, an asset not there yet).</summary>
+        public static int Failures => System.Threading.Volatile.Read(ref s_failures);
+        private static int s_failures;
+
         public void Execute(int seedOffset = 0)
         {
             // 1. Clear all caches
@@ -287,6 +292,7 @@ namespace Freefall.Graph
             }
             catch (Exception e)
             {
+                System.Threading.Interlocked.Increment(ref s_failures);
                 Debug.Log($"[Graph] Node {node.GetType().Name} (ID:{node.ID}) failed: {e.Message}");
             }
         }

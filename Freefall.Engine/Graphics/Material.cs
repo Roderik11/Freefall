@@ -135,6 +135,52 @@ namespace Freefall.Graphics
     /// <summary>
     /// Maps a shader pass to a RenderPass enum (Apex pattern)
     /// </summary>
+    /// <summary>A material property that names an asset (saved as its GUID, shown as an asset field).</summary>
+    public class MaterialAssetProperty<T> : MaterialProperty where T : Asset
+    {
+        private T? _value;
+        private readonly Action<Material, T?> _apply;
+
+        public override Type ValueType => typeof(T);
+
+        public T? Value
+        {
+            get => _value;
+            set
+            {
+                if (ReferenceEquals(_value, value)) return;
+                _value = value;
+                _apply?.Invoke(Material, value);
+            }
+        }
+
+        public MaterialAssetProperty(string name, Material mat, Action<Material, T?> apply)
+        {
+            Name = name;
+            Material = mat;
+            _apply = apply;
+        }
+
+        public override bool TryParseAndSet(string text)
+        {
+            text = text?.Trim() ?? "";
+            if (text.Length == 0) { Value = null; return true; }
+            var asset = Engine.Assets.LoadByGuid<T>(text);
+            if (asset == null) return false;
+            Value = asset;
+            return true;
+        }
+
+        public override string FormatValue() => _value != null && !string.IsNullOrEmpty(_value.Guid) ? _value.Guid : null!;
+
+        public override void ResetToDefault() => Value = null;
+
+        public override void CopyFrom(MaterialProperty other)
+        {
+            if (other is MaterialAssetProperty<T> same) Value = same.Value;
+        }
+    }
+
     public class ShaderPass
     {
         /// <summary>A pass whose name is no RenderPass (e.g. the terrain's "DepthPrepass"): selected by name only.</summary>
@@ -465,6 +511,11 @@ namespace Freefall.Graphics
             // Not the effect's: the mesh blending's, which every material has (BlendProperty)
             if (HasOwnSettings && !_effectProperties.Exists(p => p.Name == "BlendRadius"))
                 _effectProperties.Add(BlendProperty);
+            if (HasOwnSettings && !_effectProperties.Exists(p => p.Name == "Decorator"))
+            {
+                _effectProperties.Add(DecoratorProperty);
+                _effectProperties.Add(DecoratorCoverageProperty);
+            }
         }
 
         // ── Effect settings on the GPU ──
@@ -567,6 +618,8 @@ namespace Freefall.Graphics
             _materialProperties.Add(new MaterialProperty<Vector2>("DetailOffset", this, Vector2.Zero,
                 (m, v) => m.UpdateMaterialScalar((ref MaterialData d) => d.DetailOffset = v)));
             _materialProperties.Add(BlendProperty);
+            _materialProperties.Add(DecoratorProperty);
+            _materialProperties.Add(DecoratorCoverageProperty);
         }
 
         private float _blendRadius;
@@ -598,6 +651,108 @@ namespace Freefall.Graphics
             get => _blendRadius;
             set => BlendProperty.Value = value;
         }
+
+        // Decorators on materials (DecoSurfaceMap): every material has the two, whatever its effect, as BlendRadius.
+        private TerrainDecorator? _decorator;
+        private float _decoratorCoverage = 1f;
+        private static int s_decoratedMaterials;
+        private static readonly HashSet<Material> s_decorated = new();
+        private MaterialAssetProperty<TerrainDecorator>? _decoratorProperty;
+        private MaterialProperty<float>? _decoratorCoverageProperty;
+
+        private MaterialAssetProperty<TerrainDecorator> DecoratorProperty => _decoratorProperty ??= new MaterialAssetProperty<TerrainDecorator>("Decorator", this, (m, v) =>
+        {
+            m._decorator = v;
+            lock (s_decorated)
+            {
+                if (v != null) s_decorated.Add(m); else s_decorated.Remove(m);
+                System.Threading.Volatile.Write(ref s_decoratedMaterials, s_decorated.Count);
+            }
+            m.UpdateDecoClass();
+            // the terrains take it into the decorators they render (TerrainRenderer.RefreshDecoratorPalette)
+            DecoratorsChanged?.Invoke();
+        })
+        {
+            Description = "A terrain decorator (grass, flowers, pebbles) that grows on every surface drawn with this material, as it grows on the terrain where a stamp puts it: a lawn that is a mesh. The surface is found from straight above round the camera (25 cm), so it grows on what faces up, one layer deep. Empty = nothing grows",
+        };
+
+        private MaterialProperty<float> DecoratorCoverageProperty => _decoratorCoverageProperty ??= new MaterialProperty<float>("DecoratorCoverage", this, 1f, (m, v) =>
+            { m._decoratorCoverage = Math.Clamp(v, 0f, 1f); if (m._decorator != null) m.UpdateDecoClass(); })
+        {
+            Description = "How densely the Decorator grows on this material's surfaces: 1 = as on terrain a stamp covers in full; density falls with the cube of it, as a stamp's coverage does",
+            Range = new Vector2(0f, 1f),
+        };
+
+        // A decorated material's draws carry one of four bits (DrawBucket.DecoSurfaceBits), a bit per decorator and
+        // coverage: draws are batched by effect, so the decoration surface map cannot pick a material's batches and
+        // has the cull keep a bit's instances instead. A class stays once given (draws already staged carry its bit).
+        private static readonly (TerrainDecorator decorator, uint cover)[] s_decoClasses = new (TerrainDecorator, uint)[4];
+        private static int s_decoClassCount;
+        private uint _decoSurfaceBit;
+
+        /// <summary>The bit this material's draws carry for the decoration surface map (0 = it grows nothing).</summary>
+        public uint DecoSurfaceBit => _decoSurfaceBit;
+
+        /// <summary>The decorator and coverage (0..255) of a class of decorated materials, bit 0x01000000 &lt;&lt; index; null past the last.</summary>
+        public static (TerrainDecorator decorator, uint cover)? DecoClass(int index)
+        {
+            lock (s_decorated) return index < s_decoClassCount ? s_decoClasses[index] : null;
+        }
+
+        private void UpdateDecoClass()
+        {
+            uint bit = 0;
+            if (_decorator != null)
+            {
+                uint cover = (uint)Math.Clamp((int)MathF.Round(_decoratorCoverage * 255f), 0, 255);
+                lock (s_decorated)
+                {
+                    int at = -1;
+                    for (int i = 0; i < s_decoClassCount; i++)
+                        if (ReferenceEquals(s_decoClasses[i].decorator, _decorator) && s_decoClasses[i].cover == cover) at = i;
+                    if (at < 0 && s_decoClassCount < s_decoClasses.Length)
+                    {
+                        at = s_decoClassCount++;
+                        s_decoClasses[at] = (_decorator, cover);
+                    }
+                    if (at >= 0) bit = 0x01000000u << at;
+                    else Debug.LogWarning("Material", $"'{Name}': its Decorator is not grown: {s_decoClasses.Length} different pairs of decorator and coverage are in use already");
+                }
+            }
+            if (bit == _decoSurfaceBit) return;
+            _decoSurfaceBit = bit;
+            EffectChanged?.Invoke(this);        // draws staged with the old bit are staged again
+        }
+
+        /// <summary>The terrain decorator that grows on this material's surfaces (the "Decorator" property), or none.</summary>
+        public TerrainDecorator? Decorator
+        {
+            get => _decorator;
+            set => DecoratorProperty.Value = value;
+        }
+
+        /// <summary>How densely <see cref="Decorator"/> grows (0..1, the "DecoratorCoverage" property).</summary>
+        public float DecoratorCoverage
+        {
+            get => _decoratorCoverage;
+            set => DecoratorCoverageProperty.Value = value;
+        }
+
+        /// <summary>How many materials have a <see cref="Decorator"/>: the decoration surface map is not drawn while none has.</summary>
+        public static int DecoratedMaterials => System.Threading.Volatile.Read(ref s_decoratedMaterials);
+
+        /// <summary>The decorators the materials name (a copy), for the terrains' decorator palettes.</summary>
+        public static List<TerrainDecorator> MaterialDecorators()
+        {
+            var o = new List<TerrainDecorator>();
+            lock (s_decorated)
+                foreach (var m in s_decorated)
+                    if (m._decorator != null && !o.Contains(m._decorator)) o.Add(m._decorator);
+            return o;
+        }
+
+        /// <summary>A material took, changed or dropped its <see cref="Decorator"/>. May come from a loading thread.</summary>
+        public static event Action? DecoratorsChanged;
 
         /// <summary>How many materials have a <see cref="BlendRadius"/>: the mesh blending is skipped while none has.</summary>
         public static int BlendingMaterials => System.Threading.Volatile.Read(ref s_blendingMaterials);
@@ -1659,6 +1814,7 @@ namespace Freefall.Graphics
                 else cb.Dispose();
             }
             _constantBuffers.Clear();
+            if (_decorator != null) Decorator = null;     // out of the decorated materials
         }
         
 

@@ -68,6 +68,13 @@ namespace Freefall.Base
             catch (Exception e) { CallbackErrors.Report(this, nameof(Awake), e); }
         }
 
+        /// <summary>A script reload kept this component ([KeepOnReload]): it is set up already, so no Early() or Awake().</summary>
+        internal void MarkAwake()
+        {
+            _early = true;
+            _awake = true;
+        }
+
         internal void EarlyBird()
         {
             if (_early || IsDestroyed) return;

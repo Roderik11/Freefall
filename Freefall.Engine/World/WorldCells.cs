@@ -335,6 +335,63 @@ namespace Freefall.World
             }
         }
 
+        /// <summary>One placement for <see cref="PlaceMany"/>: its prefab and swap as indices into the arrays given with it
+        /// (-1: no swap), a ring and far form as <see cref="Place(Component, Prefab, Vector3, Quaternion, Vector3, float, SpawnFar, MaterialSwap?, int)"/>
+        /// takes them. 56 bytes, laid out as PCGCache keeps them, so a kept run is read without a copy.</summary>
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        public struct BulkPlacement
+        {
+            public int Prefab, Swap;
+            public float Ring;
+            public SpawnFar Far;
+            public Vector3 Position;
+            public Quaternion Rotation;
+            public Vector3 Scale;
+        }
+
+        /// <summary>
+        /// Many placements at once, each as <see cref="Place(Component, Prefab, Vector3, Quaternion, Vector3, float, SpawnFar, MaterialSwap?, int)"/>
+        /// would take it, in order: a live prefab is instantiated, the rest become records of the same kinds in the same
+        /// order. A kind is looked up once per prefab, swap, ring and far form, not once per placement (a scene load putting
+        /// back a generator's kept placements). Main thread, between <see cref="Begin"/> and <see cref="End"/>.
+        /// </summary>
+        public static void PlaceMany(Component owner, ReadOnlySpan<BulkPlacement> placements, Prefab?[] prefabs, MaterialSwap?[] swaps)
+        {
+            if (!s_owners.TryGetValue(owner.UID, out var o) || !o.Open)
+                throw new InvalidOperationException($"WorldCells.PlaceMany for '{owner.Entity?.Name}' outside Begin/End");
+            var live = new sbyte[prefabs.Length];   // 0 not known yet, 1 live, 2 a record
+            var kindOf = new Dictionary<(int, int, float, SpawnFar), int>();
+            o.Records.EnsureCapacity(o.Records.Count + placements.Length);
+            foreach (ref readonly var p in placements)
+            {
+                var prefab = prefabs[p.Prefab];
+                if (prefab == null) continue;
+                var swap = p.Swap >= 0 ? swaps[p.Swap] : null;
+                if (live[p.Prefab] == 0) live[p.Prefab] = PrefabShapes.LiveBecause(prefab) != null ? (sbyte)1 : (sbyte)2;
+                if (live[p.Prefab] == 1)
+                {
+                    Place(owner, prefab, p.Position, p.Rotation, p.Scale, p.Ring, p.Far, swap);
+                    continue;
+                }
+                if (!kindOf.TryGetValue((p.Prefab, p.Swap, p.Ring, p.Far), out int index))
+                {
+                    float kindRing = p.Ring > 0f ? p.Ring : o.Ring;   // 0 = Auto, resolved at End
+                    var kindFar = p.Far == SpawnFar.Generator ? o.Far : Known((FarForm)((int)p.Far - 1));
+                    var key = (prefab, kindRing, kindFar, swap);
+                    if (!o.KindIndex.TryGetValue(key, out index))
+                    {
+                        index = o.Kinds.Count;
+                        o.Kinds.Add(new Kind { Prefab = prefab, RingSet = kindRing, Far = kindFar, CullTerm = CullTermOf(prefab), Stateful = PrefabShapes.IsStateful(prefab), Swap = swap });
+                        o.KindIndex[key] = index;
+                    }
+                    kindOf[(p.Prefab, p.Swap, p.Ring, p.Far)] = index;
+                }
+                var k = o.Kinds[index];
+                k.MaxScale = MathF.Max(k.MaxScale, MathF.Max(MathF.Abs(p.Scale.X), MathF.Max(MathF.Abs(p.Scale.Y), MathF.Abs(p.Scale.Z))));
+                o.Records.Add(new Record { Kind = index, Position = p.Position, Rotation = p.Rotation, Scale = p.Scale });
+            }
+        }
+
         // Every renderer of a copy draws with a slot its record's owner keeps (PersistentRenderer.ShareInstanceSlot)
         private static void ShareInstanceSlot(Entity copy, int slot) => ShareInstanceSlot(copy.Transform, slot);
 
@@ -472,19 +529,137 @@ namespace Freefall.World
 
         private static float MaxAxisScale(in Matrix4x4 m) => PrefabShapes.MaxAxisScale(m);
 
+        private static readonly ProfilerMarker s_idsMarker = ProfilerMarker.Get("Cells ids");
+        private static readonly ProfilerMarker s_sliceMarker = ProfilerMarker.Get("Cells slices");
+        private static readonly ProfilerMarker s_farMarker = ProfilerMarker.Get("Cells far forms");
+
         /// <summary>The placing is done: the records go into their cells and the far form is made.</summary>
         public static void End(Component owner)
         {
-            if (!s_owners.TryGetValue(owner.UID, out var o) || !o.Open) return;
-            o.Open = false;
-            if (o.Alive) AssignIds(o);
-            if (!o.Alive || o.Records.Count == 0)
+            s_one[0] = owner;
+            try { EndAll(s_one); }
+            finally { s_one[0] = null!; }
+        }
+
+        private static readonly Component[] s_one = new Component[1];
+        private static readonly ProfilerMarker s_workMarker = ProfilerMarker.Get("Cells work");
+        private static readonly ProfilerMarker s_ringsMarker = ProfilerMarker.Get("Cells rings");
+        private static readonly ProfilerMarker s_farPrepMarker = ProfilerMarker.Get("Cells far prep");
+        private static readonly ProfilerMarker s_watchMarker = ProfilerMarker.Get("Cells watch");
+
+        /// <summary>
+        /// <see cref="End"/> for several owners at once (a scene load putting back many generators' kept placements): what
+        /// each one's records come to (ids, slices of the cells, far forest trees) is worked out for all of them side by
+        /// side on the workers, and taken in on this thread owner by owner in the order given, as <see cref="End"/> one after
+        /// another would. Main thread.
+        /// </summary>
+        public static void EndAll(IReadOnlyList<Component> owners)
+        {
+            var work = new List<Built>(owners.Count);
+            foreach (var owner in owners)
             {
-                if (o.Records.Count == 0 && o.Live.Count == 0) s_owners.Remove(o.Uid);
-                return;
+                if (owner == null || !s_owners.TryGetValue(owner.UID, out var o) || !o.Open) continue;
+                o.Open = false;
+                if (!o.Alive || o.Records.Count == 0)
+                {
+                    if (o.Alive)
+                        using (s_idsMarker.Auto()) AssignIds(o);
+                    if (o.Records.Count == 0 && o.Live.Count == 0) s_owners.Remove(o.Uid);
+                    continue;
+                }
+                var b = new Built { O = o, Ids = true, Slices = true, Far = true };
+                PrepareIds(b);
+                using (s_ringsMarker.Auto()) PrepareSlices(b);
+                using (s_farPrepMarker.Auto()) PrepareFar(b);
+                work.Add(b);
             }
-            Build(o);
-            Watch(o);
+            Work(work);
+            foreach (var b in work)
+            {
+                using (s_idsMarker.Auto()) CommitIds(b);
+                using (s_sliceMarker.Auto()) CommitSlices(b);
+                using (s_farMarker.Auto()) CommitFar(b);
+                using (s_watchMarker.Auto()) Watch(b.O);
+            }
+        }
+
+        // ── What an owner's records come to: prepared here, worked out on the workers, taken in here ──
+
+        /// <summary>One owner's End or Build: what the workers work out from its records alone, for the commit.</summary>
+        private sealed class Built
+        {
+            public Owner O = null!;
+            public bool Ids, Slices, Far;       // what to work out
+            public ulong[]? IdOf;               // per record; 0 for one without state
+            public readonly List<PlanSlice> Plan = new();
+            public bool AnyFar;                 // a kind of it has a far form that is trees (else its trees go)
+            public Impostor?[]? Impostors;
+            public PrefabShapes.Part[][]? Shapes;
+            public readonly List<FarForest.Kind> FarKinds = new();
+            public readonly List<FarForest.Tree> Trees = new();
+        }
+
+        private sealed class PlanSlice
+        {
+            public (int, int) Key;
+            public readonly List<int> Records = new();
+            public readonly List<PlanGroup> Groups = new(1);
+            public Vector2 Min = new(float.MaxValue), Max = new(float.MinValue);
+            public float MinY = float.MaxValue, MaxY = float.MinValue;
+        }
+
+        private sealed class PlanGroup
+        {
+            public int Kind;
+            public readonly List<int> Records = new();
+            public float MaxScale;
+        }
+
+        private static void Work(List<Built> work)
+        {
+            if (work.Count == 0) return;
+            using var _ = s_workMarker.Auto();
+            if (work.Count == 1) { Compute(work[0]); return; }
+            ParallelWork.For(work.Count, i => Compute(work[i]));
+        }
+
+        // From the owner's records and what was prepared alone: nothing shared is touched (a worker)
+        private static void Compute(Built b)
+        {
+            var o = b.O;
+            if (b.Ids)
+            {
+                b.IdOf = new ulong[o.Records.Count];
+                for (int i = 0; i < o.Records.Count; i++)
+                    if (o.Kinds[o.Records[i].Kind].Stateful) b.IdOf[i] = IdOf(o, i);
+            }
+            if (b.Slices)
+            {
+                var byKey = new Dictionary<(int, int), PlanSlice>();
+                for (int i = 0; i < o.Records.Count; i++)
+                {
+                    var r = o.Records[i];
+                    var w = Vector3.Transform(r.Position, o.ToWorld);
+                    var key = KeyOf(w.X, w.Z);
+                    if (!byKey.TryGetValue(key, out var slice) || slice.Records.Count >= MaxSliceRecords)
+                    {
+                        byKey[key] = slice = new PlanSlice { Key = key };   // a full slice: the next one of the same cell
+                        b.Plan.Add(slice);
+                    }
+                    slice.Records.Add(i);
+                    slice.Min = Vector2.Min(slice.Min, new Vector2(w.X, w.Z));
+                    slice.Max = Vector2.Max(slice.Max, new Vector2(w.X, w.Z));
+                    slice.MinY = MathF.Min(slice.MinY, w.Y);
+                    slice.MaxY = MathF.Max(slice.MaxY, w.Y);
+
+                    PlanGroup? group = null;
+                    foreach (var g in slice.Groups) if (g.Kind == r.Kind) { group = g; break; }
+                    if (group == null) slice.Groups.Add(group = new PlanGroup { Kind = r.Kind });
+                    group.Records.Add(i);
+                    group.MaxScale = MathF.Max(group.MaxScale, MathF.Max(MathF.Abs(r.Scale.X), MathF.Max(MathF.Abs(r.Scale.Y), MathF.Abs(r.Scale.Z))) * o.FrameScale);
+                }
+            }
+            if (b.Far && b.AnyFar) ComputeTrees(b);
         }
 
         // ── Moving a spawner ──
@@ -556,6 +731,18 @@ namespace Freefall.World
         // The records into their cells where the output stands now, their rings resolved, and the far forms made
         private static void Build(Owner o)
         {
+            var b = new Built { O = o, Slices = true, Far = true };
+            PrepareSlices(b);
+            PrepareFar(b);
+            using (s_workMarker.Auto()) Compute(b);
+            using (s_sliceMarker.Auto()) CommitSlices(b);
+            using (s_farMarker.Auto()) CommitFar(b);
+        }
+
+        // Where the output stands and the kinds' rings: main thread (rings take far tier profiles, impostors are looked up)
+        private static void PrepareSlices(Built b)
+        {
+            var o = b.O;
             o.ToWorld = o.Container!.Transform.WorldMatrix;
             o.FrameScale = MaxAxisScale(o.ToWorld);
             o.MaxRing = 0f;
@@ -564,36 +751,31 @@ namespace Freefall.World
                 ResolveRing(o, k);
                 o.MaxRing = MathF.Max(o.MaxRing, ReachOf(k));
             }
+        }
 
-            var byKey = new Dictionary<(int, int), Slice>();
-            for (int i = 0; i < o.Records.Count; i++)
+        // The worked-out slices into the cells, in the order they were made
+        private static void CommitSlices(Built b)
+        {
+            var o = b.O;
+            foreach (var p in b.Plan)
             {
-                var r = o.Records[i];
-                var w = Vector3.Transform(r.Position, o.ToWorld);
-                var key = KeyOf(w.X, w.Z);
-                if (!byKey.TryGetValue(key, out var slice) || slice.Records.Count >= MaxSliceRecords)
+                var key = p.Key;
+                if (!s_cells.TryGetValue(key, out var cell))
                 {
-                    if (!s_cells.TryGetValue(key, out var cell))
-                    {
-                        s_cells[key] = cell = new Cell { Key = key, Centre = new Vector2((key.Item1 + 0.5f) * CellSize, (key.Item2 + 0.5f) * CellSize) };
-                        KeyMin = (Math.Min(KeyMin.X, key.Item1), Math.Min(KeyMin.Z, key.Item2));
-                        KeyMax = (Math.Max(KeyMax.X, key.Item1), Math.Max(KeyMax.Z, key.Item2));
-                    }
-                    byKey[key] = slice = new Slice { Owner = o, Cell = cell, Centre = cell.Centre };   // a full slice: the next one of the same cell
-                    cell.Slices.Add(slice);
-                    o.Slices.Add(slice);
+                    s_cells[key] = cell = new Cell { Key = key, Centre = new Vector2((key.Item1 + 0.5f) * CellSize, (key.Item2 + 0.5f) * CellSize) };
+                    KeyMin = (Math.Min(KeyMin.X, key.Item1), Math.Min(KeyMin.Z, key.Item2));
+                    KeyMax = (Math.Max(KeyMax.X, key.Item1), Math.Max(KeyMax.Z, key.Item2));
                 }
-                slice.Records.Add(i);
-                slice.Min = Vector2.Min(slice.Min, new Vector2(w.X, w.Z));
-                slice.Max = Vector2.Max(slice.Max, new Vector2(w.X, w.Z));
-                slice.MinY = MathF.Min(slice.MinY, w.Y);
-                slice.MaxY = MathF.Max(slice.MaxY, w.Y);
-
-                Group? group = null;
-                foreach (var g in slice.Groups) if (g.Kind == r.Kind) { group = g; break; }
-                if (group == null) slice.Groups.Add(group = new Group { Slice = slice, Kind = r.Kind });
-                group.Records.Add(i);
-                group.MaxScale = MathF.Max(group.MaxScale, MathF.Max(MathF.Abs(r.Scale.X), MathF.Max(MathF.Abs(r.Scale.Y), MathF.Abs(r.Scale.Z))) * o.FrameScale);
+                var slice = new Slice { Owner = o, Cell = cell, Centre = cell.Centre, Min = p.Min, Max = p.Max, MinY = p.MinY, MaxY = p.MaxY };
+                slice.Records.AddRange(p.Records);
+                foreach (var g in p.Groups)
+                {
+                    var group = new Group { Slice = slice, Kind = g.Kind, MaxScale = g.MaxScale };
+                    group.Records.AddRange(g.Records);
+                    slice.Groups.Add(group);
+                }
+                cell.Slices.Add(slice);
+                o.Slices.Add(slice);
             }
 
             // The slices wanted from further away than the far tier's ring: the system looks at them by distance, not
@@ -614,16 +796,43 @@ namespace Freefall.World
                 s.Long = true;
             }
             LookDue = true;
-
-            MakeFarForms(o);
         }
 
         // Far forms: impostors, and cards where asked for, as trees of the far forest
         private static void MakeFarForms(Owner o)
         {
-            var shapes = o.Kinds.Select(k => k.FarNow == FarForm.Cards ? PrefabShapes.Of(k.Prefab) : Array.Empty<PrefabShapes.Part>()).ToArray();
-            if (o.Kinds.Any(k => k.FarNow is FarForm.Cards or FarForm.Impostor)) BuildForests(o, shapes);
-            else Forest.Remove(o);
+            var b = new Built { O = o, Far = true };
+            PrepareFar(b);
+            using (s_workMarker.Auto()) Compute(b);
+            using (s_farMarker.Auto()) CommitFar(b);
+        }
+
+        // The kinds' cards and impostors (main thread: an impostor may be asked for), and whether one is owed
+        private static void PrepareFar(Built b)
+        {
+            var o = b.O;
+            b.Shapes = o.Kinds.Select(k => k.FarNow == FarForm.Cards ? PrefabShapes.Of(k.Prefab) : Array.Empty<PrefabShapes.Part>()).ToArray();
+            b.AnyFar = o.Kinds.Any(k => k.FarNow is FarForm.Cards or FarForm.Impostor);
+            if (!b.AnyFar) return;
+            b.Impostors = new Impostor?[o.Kinds.Count];
+            bool owed = false;
+            for (int k = 0; k < o.Kinds.Count; k++)
+            {
+                if (o.Kinds[k].FarNow != FarForm.Impostor) continue;
+                b.Impostors[k] = Impostors.Of(o.Kinds[k].Prefab, o.Kinds[k].Swap);
+                if (b.Impostors[k] == null && Impostors.MayYetCome(o.Kinds[k].Prefab, o.Kinds[k].Swap)) owed = true;
+            }
+            o.FarOwed = owed;
+            if (owed && s_owedIn <= 0) s_owedIn = OwedAfterFrames;
+            // The quad every impostor kind draws with is made at its first use: here, never on a worker
+            foreach (var impostor in b.Impostors)
+                if (impostor != null) { _ = Impostors.Quad; break; }
+        }
+
+        private static void CommitFar(Built b)
+        {
+            if (b.AnyFar && b.Trees.Count > 0) Forest.Set(b.O, b.FarKinds, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(b.Trees));
+            else Forest.Remove(b.O);
         }
 
         // Owners a far form is owed to (FarOwed): made again this many frames after the capture that came to nothing
@@ -663,17 +872,34 @@ namespace Freefall.World
         // records that are no longer placed (their placements moved, re-iding them) goes and is counted in the log
         private static void AssignIds(Owner o)
         {
+            var b = new Built { O = o };
+            PrepareIds(b);
+            Compute(b);
+            CommitIds(b);
+        }
+
+        // Whether there are ids to work out (records with state, or states kept for this owner to let go of): main thread
+        private static void PrepareIds(Built b)
+        {
+            var o = b.O;
             o.IdOverrides = null;
             o.StatefulRecords = 0;
             bool any = false;
             foreach (var k in o.Kinds) any |= k.Stateful;
-            if (!any && WorldState.CountOf(o.Uid) == 0) return;
+            b.Ids = any || WorldState.CountOf(o.Uid) > 0;
+        }
+
+        // The worked-out ids taken in, in the records' order: a counter for a twin, and what was kept for ids gone let go of
+        private static void CommitIds(Built b)
+        {
+            if (!b.Ids) return;
+            var o = b.O;
             var ids = new HashSet<ulong>();
             int twins = 0;
             for (int i = 0; i < o.Records.Count; i++)
             {
                 if (!o.Kinds[o.Records[i].Kind].Stateful) continue;
-                ulong id = IdOf(o, i);
+                ulong id = b.IdOf![i];
                 if (!ids.Add(id))
                 {
                     ulong n = 1, other;
@@ -759,6 +985,26 @@ namespace Freefall.World
 
         /// <summary>How many records the owner has.</summary>
         public static int RecordsOf(Component owner) => owner != null && s_owners.TryGetValue(owner.UID, out var o) ? o.Records.Count : 0;
+
+        /// <summary>The owner's placements, or null when it has none.</summary>
+        internal static Owner? OwnerOf(Component c) => c != null && s_owners.TryGetValue(c.UID, out var o) ? o : null;
+
+        /// <summary>How many live prefabs the owner placed (entities under its container).</summary>
+        public static int LiveOf(Component owner) => owner != null && s_owners.TryGetValue(owner.UID, out var o) ? o.Live.Count : 0;
+
+        /// <summary>The world XZ its records stand on (from its slices), or false when it has none.</summary>
+        internal static bool TryGetBoundsXZ(Owner o, out Vector2 min, out Vector2 max)
+        {
+            min = new Vector2(float.MaxValue);
+            max = new Vector2(float.MinValue);
+            foreach (var slice in o.Slices)
+            {
+                if (slice.Gone || slice.Records.Count == 0) continue;
+                min = Vector2.Min(min, slice.Min);
+                max = Vector2.Max(max, slice.Max);
+            }
+            return min.X <= max.X;
+        }
 
         /// <summary>
         /// A <see cref="PCGComponent"/>'s placements into the cells (<see cref="PCGComponent.Cells"/>): the run's output
@@ -1266,22 +1512,17 @@ namespace Freefall.World
 
         /// <summary>Every placement's cards (its coarsest LOD in gbuffer_crossmesh) of the kinds whose far form takes them
         /// (Auto, Cards) as a tree of the far forest, its kind the part, its material and the kind's profile: its world
-        /// position, yaw and scales from the placement's frame and the renderer's place in the prefab.</summary>
-        private static void BuildForests(Owner o, PrefabShapes.Part[][] shapes)
+        /// position, yaw and scales from the placement's frame and the renderer's place in the prefab.
+        /// <para>From what <see cref="PrepareFar"/> looked up and the records alone: a worker. <see cref="CommitFar"/> hands
+        /// them to the far forest.</para></summary>
+        private static void ComputeTrees(Built b)
         {
-            var kinds = new List<FarForest.Kind>();
+            var o = b.O;
+            var shapes = b.Shapes!;
+            var impostors = b.Impostors!;
+            var kinds = b.FarKinds;
+            var trees = b.Trees;
             var kindOf = new Dictionary<FarForest.Kind, int>();
-            var trees = new List<FarForest.Tree>();
-            var impostors = new Impostor?[o.Kinds.Count];
-            bool owed = false;
-            for (int k = 0; k < o.Kinds.Count; k++)
-            {
-                if (o.Kinds[k].FarNow != FarForm.Impostor) continue;
-                impostors[k] = Impostors.Of(o.Kinds[k].Prefab, o.Kinds[k].Swap);
-                if (impostors[k] == null && Impostors.MayYetCome(o.Kinds[k].Prefab, o.Kinds[k].Swap)) owed = true;
-            }
-            o.FarOwed = owed;
-            if (owed && s_owedIn <= 0) s_owedIn = OwedAfterFrames;
             foreach (var r in o.Records)
             {
                 var placed = o.Kinds[r.Kind];
@@ -1323,8 +1564,6 @@ namespace Freefall.World
                     });
                 }
             }
-            if (trees.Count > 0) Forest.Set(o, kinds, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(trees));
-            else Forest.Remove(o);
         }
 
         // ── Counts ──

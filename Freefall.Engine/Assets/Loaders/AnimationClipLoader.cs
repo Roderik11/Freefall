@@ -13,7 +13,13 @@ namespace Freefall.Assets.Loaders
     [AssetLoader(typeof(AnimationClip))]
     public class AnimationClipLoader : IAssetLoader
     {
-        private readonly AnimationClipPacker _packer = new();
+        /// <summary>A clip file read and unpacked: nothing shared is touched, so <see cref="AssetPrefetch"/> runs it on workers
+        /// ahead of a load.</summary>
+        internal static AnimationClip ReadClip(string cachePath)
+        {
+            using var stream = Artifacts.Open(cachePath);
+            return new AnimationClipPacker().Read(stream);
+        }
 
         public Asset Load(string name, AssetManager manager)
         {
@@ -29,9 +35,7 @@ namespace Freefall.Assets.Loaders
 
         public Asset LoadFromCache(string cachePath, string name, AssetManager manager, string sourceGuid = null)
         {
-            AnimationClip clip;
-            using (var stream = Artifacts.Open(cachePath))
-                clip = _packer.Read(stream);
+            var clip = AssetPrefetch.Take<AnimationClip>(cachePath) ?? ReadClip(cachePath);
 
             clip.Name = name;
 

@@ -162,6 +162,12 @@ namespace Freefall.Graphics
         /// </summary>
         public const uint ImpostorCutBit = 0x10000000u;
         /// <summary>
+        /// Bits 24..27 of a staged subbatch ID: the instance's material grows a decorator on its surfaces (Material
+        /// "Decorator"), one bit per decorator and coverage (Material.DecoSurfaceBit; cull_instances.hlsl
+        /// DECO_SURFACE_BITS). The decoration surface map draws each bit's instances alone. Mesh part ids keep 24 bits.
+        /// </summary>
+        public const uint DecoSurfaceBits = 0x0F000000u;
+        /// <summary>
         /// In a cull's skipBits (<see cref="InstanceBatch.CullShadowAll"/>): keep only the instances that have one of the other
         /// bits instead of leaving them out (cull_instances.hlsl SHADOW_ONLY_BITS): a ship's own cover map draws only what
         /// moves, <see cref="NoSkyCaptureBit"/> | this. Bit 0, a mesh part's, never a skip bit.
@@ -208,7 +214,7 @@ namespace Freefall.Graphics
 
             StageCore(DescriptorsHash, 20, descriptor);       // InstanceDescriptor: 20 bytes (5 uints)
             StageCore(SubbatchIdsHash, 4,  (uint)meshPartId | (lodManaged ? LodManagedBit : 0u) | (noPointShadow ? NoPointShadowBit : 0u)
-                                          | (noSkyCapture ? NoSkyCaptureBit : 0u) | (impostorCut ? ImpostorCutBit : 0u)); // uint: 4 bytes
+                                          | (noSkyCapture ? NoSkyCaptureBit : 0u) | (impostorCut ? ImpostorCutBit : 0u) | material.DecoSurfaceBit); // uint: 4 bytes
             UniqueMeshPartIds.Add(meshPartId);
             
             if(block == null) return;

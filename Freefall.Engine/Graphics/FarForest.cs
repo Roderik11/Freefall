@@ -39,7 +39,7 @@ namespace Freefall.Graphics
         {
             public Vector3 Position;
             public float Yaw;            // radians about up
-            public float ScaleAcross;    // 0..3.175, in steps of 0.025
+            public float ScaleAcross;    // kept in 7 bits by octaves (ScaleBits): 0.066 to 15.1, within 2.2 %
             public float ScaleUp;
             public int Kind;             // into the kinds given with it
             public Quaternion Turn;      // a kind turned freely (Impostor.Hemi false): its turn, in place of Yaw
@@ -147,7 +147,19 @@ namespace Freefall.Graphics
         /// crossmesh kinds took 214 of them, and the impostor kinds that came on top found no slot and drew nothing.</summary>
         public const int MaxKinds = 1024;
 
-        private const float ScaleStep = 0.025f;
+        /// <summary>
+        /// A tree's scale in the 7 bits it has across and up: 16 steps an octave, 64 = 1, so 0.066 (1) to 15.1 (127), each
+        /// within 2.2 % (far_forest.hlsli FarScaleOf). Steps of 0.025 until 2026-12-01, which ended at 3.175: Highpoly
+        /// Forehead's rocks placed at 3 to 10 times were drawn by the far forest at 3.175, their impostors a third of
+        /// their size inside the rock they stood for, and the user saw them "never change to impostors and just
+        /// disappear". A larger scale is kept at the largest and said once (<see cref="MaxScale"/>).
+        /// </summary>
+        internal static uint ScaleBits(float scale) => (uint)Math.Clamp((int)MathF.Round(16f * MathF.Log2(MathF.Max(scale, 1e-6f))) + 64, 1, 127);
+
+        /// <summary>The largest scale a far tree keeps (<see cref="ScaleBits"/> 127).</summary>
+        public static readonly float MaxScale = MathF.Pow(2f, 63f / 16f);
+
+        private static readonly HashSet<string> s_warnedScale = new();
         // Room per tree in the shadow lists. A tree is listed only for the cascades whose slice of view depth it stands
         // near (far_forest_cull.hlsl FAR_SHADOW_REACH): one, at a split two, with thin slices three. A list that runs
         // over drops whichever entries came last, which differs from frame to frame: flickering shadows.
@@ -399,8 +411,12 @@ namespace Freefall.Graphics
                     float turns = t.Yaw / (2f * MathF.PI);
                     turns -= MathF.Floor(turns);
                     uint yaw = (uint)(turns * 256f + 0.5f) & 0xFFu;
-                    uint across = (uint)Math.Clamp((int)MathF.Round(t.ScaleAcross / ScaleStep), 1, 127);
-                    uint up = (uint)Math.Clamp((int)MathF.Round(t.ScaleUp / ScaleStep), 1, 127);
+                    uint across = ScaleBits(t.ScaleAcross);
+                    uint up = ScaleBits(t.ScaleUp);
+                    if (scale > MaxScale * 1.011f && kind.Kind.Impostor is { } big)
+                        lock (s_warnedScale)
+                            if (s_warnedScale.Add(big.Name))
+                                Debug.LogWarning("FarForest", $"'{big.Name}' placed at {scale:0.##} times: its impostor is drawn at {MaxScale:0.#}, the most a far tree keeps");
                     tp[n] = new GpuTree
                     {
                         Position = t.Position,

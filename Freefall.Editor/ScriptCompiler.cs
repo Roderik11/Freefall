@@ -112,6 +112,14 @@ namespace Freefall.Editor
             }
         }
 
+        /// <summary>A script or plugin type of the current build by its full name, or null (any thread).</summary>
+        public static Type? FindScriptType(string fullName)
+        {
+            foreach (var assembly in LoadedAssemblies)
+                if (assembly.GetType(fullName, false) is { } type) return type;
+            return null;
+        }
+
         /// <summary>
         /// True for a script/plugin assembly from an earlier build: unloaded but possibly not collected yet, so it
         /// still shows up in AppDomain.GetAssemblies(). Type scans must skip it (and caches must not keep it).
@@ -261,6 +269,7 @@ namespace Freefall.Editor
             public byte[]? Pe;
             public byte[]? Pdb;
             public int ScriptCount;
+            public Dictionary<string, ScriptChanges.TypeFacts>? Facts;   // each top-level type's source, to compare reloads
         }
 
         private static string[] FindPlugins(string assetsDirectory)
@@ -299,6 +308,10 @@ namespace Freefall.Editor
         private static void Swap(BuildResult build)
         {
             var oldAssemblies = LoadedAssemblies.ToList();
+
+            // 0. What this build changed: [KeepOnReload] components of unchanged types are kept, graphs of unchanged node
+            //    types are not run again (ScriptReload)
+            ScriptReload.SetChanged(ScriptChanges.Compare(build.Facts, oldAssemblies));
 
             // 1. Snapshot + remove the old instances while their code is still loaded (Destroy() runs old code)
             var migrator = ScriptComponentMigrator.Capture(oldAssemblies);
@@ -377,16 +390,20 @@ namespace Freefall.Editor
             AssetDragData.ResetTypeMap();
             Commands.CreateAssetCommand.ResetTypeCache();
             Commands.AuthoringHelpers.ResetTypeCache();
+            Debug.LogAlways($"[ScriptCompiler] Changed: {ScriptChanges.Summary}");
             if (migrator.Count > 0)
             {
                 int restored = migrator.Restore();
-                Debug.LogAlways($"[ScriptCompiler] Scripts reloaded: migrated {restored} of {migrator.Count} live script component(s)");
+                Debug.LogAlways($"[ScriptCompiler] Scripts reloaded: migrated {restored} of {migrator.Count} live script component(s), {migrator.Kept} kept as built");
             }
             if (graphs.Count > 0)
             {
                 int count = graphs.Count, back = graphs.Restore();
-                Debug.LogAlways($"[ScriptCompiler] Graphs with script nodes read back: {back} of {count}");
+                Debug.LogAlways($"[ScriptCompiler] Graphs with script nodes read back: {back} of {count}, {graphs.Rerun} run again");
             }
+            ScriptChanges.Commit(build.Facts);
+            Freefall.PCG.PCGCache.ScriptVersion = ScriptChanges.VersionOf;
+            Freefall.PCG.PCGCache.ScriptType = FindScriptType;
 
             MessageDispatcher.Send(Msg.ScriptsReloaded);
             MessageDispatcher.Send(Msg.RefreshInspector);
@@ -529,6 +546,7 @@ namespace Freefall.Editor
 
             build.Pe = peStream.ToArray();
             build.Pdb = pdbStream.ToArray();
+            if (!release) build.Facts = ScriptChanges.FactsOf(syntaxTrees);
             return true;
         }
 

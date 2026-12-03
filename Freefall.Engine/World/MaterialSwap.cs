@@ -64,6 +64,9 @@ namespace Freefall.World
             return Of(pairs);
         }
 
+        /// <summary>Its pairs (a material → the one drawn in its place), for a record of the placements (PCGCache).</summary>
+        internal IEnumerable<KeyValuePair<Material, Material>> Pairs => _map;
+
         /// <summary>The material drawn in place of <paramref name="material"/>: its swap, or itself.</summary>
         public Material Map(Material material) => material != null && _map.TryGetValue(material, out var to) ? to : material!;
 

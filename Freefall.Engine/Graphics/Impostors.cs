@@ -369,12 +369,12 @@ namespace Freefall.Graphics
                 if (!meshPart.Enabled || meshPart.NumIndices <= 0) continue;
                 var material = materialOf(meshPart.MaterialSlot);
                 if (material == null || material.MaterialID < 0) continue;
-                string effect = material.Effect?.Name ?? "";
-                if (effect.Contains("crossmesh", StringComparison.OrdinalIgnoreCase) || !HasPass(material, "Opaque")) continue;
+                string? far = World.PrefabShapes.FarOf(material);
+                if (far == "Cards" || !HasPass(material, "Opaque")) continue;
                 int slot = materials.IndexOf(material);
                 if (slot < 0) { slot = materials.Count; materials.Add(material); }
                 draws.Add(new Piece(mesh, part, material, Matrix4x4.Identity, slot));
-                if (effect.Contains("foliage", StringComparison.OrdinalIgnoreCase))
+                if (far == "Foliage")
                 {
                     vegetation = true;
                     if (SnowByLevels(mesh, part, material)) shadeLevels = true;
@@ -382,7 +382,7 @@ namespace Freefall.Graphics
             }
             // A tree (a chain of it is cards): it stands upright, and its cards never show: where they would start (as
             // PrefabShapes.Renderer.CoarseTerm)
-            static bool IsCards(Material? m) => (m?.Effect?.Name ?? "").Contains("crossmesh", StringComparison.OrdinalIgnoreCase);
+            static bool IsCards(Material? m) => World.PrefabShapes.FarOf(m) == "Cards";
             foreach (int head in mesh.DrawPartIndices)
                 if (head < mesh.MeshParts.Count && IsCards(materialOf(mesh.MeshParts[head].MaterialSlot))) upright = true;
             float cardsTerm = 0f;
@@ -647,7 +647,7 @@ namespace Freefall.Graphics
                     var material = swap?.Map(own) ?? own;
                     if (material == null || material.MaterialID < 0) continue;
                     // Cards are a far form of their own, never part of what an impostor shows
-                    if ((material.Effect?.Name ?? "").Contains("crossmesh", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (World.PrefabShapes.FarOf(material) == "Cards") continue;
                     if (!HasPass(material, "Opaque"))
                     {
                         if (!s_warnedPass) Debug.LogWarning("Impostors", $"'{prefab.Name}': a part's material '{material.Effect?.Name}' has no Opaque pass and is left out of impostors");
@@ -657,8 +657,7 @@ namespace Freefall.Graphics
                     int slot = materials.IndexOf(material);
                     if (slot < 0) { slot = materials.Count; materials.Add(material); }
                     draws.Add(new Piece(rd.Mesh, part, material, rd.ToRoot, slot));
-                    string effect = material.Effect?.Name ?? "";
-                    if (effect.Contains("foliage", StringComparison.OrdinalIgnoreCase))
+                    if (World.PrefabShapes.FarOf(material) == "Foliage")
                     {
                         vegetation = true;
                         if (SnowByLevels(rd.Mesh, part, material)) shadeLevels = true;
@@ -666,7 +665,7 @@ namespace Freefall.Graphics
                 }
                 // A tree, in leaf or bare (a snag): it has a crossmesh, so it stands upright and only turns about up
                 foreach (var (_, chainMaterial) in rd.Chains)
-                    if ((chainMaterial.Effect?.Name ?? "").Contains("crossmesh", StringComparison.OrdinalIgnoreCase)) upright = true;
+                    if (World.PrefabShapes.FarOf(chainMaterial) == "Cards") upright = true;
                 // Where its last LOD, the cards, would start: the impostor takes over no later than there
                 if (rd.CoarseCards) cardsTerm = MathF.Max(cardsTerm, rd.CoarseTerm);
             }

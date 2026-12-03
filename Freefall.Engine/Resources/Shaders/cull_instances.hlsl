@@ -240,7 +240,10 @@ struct MeshPartLod
 // kind with an impostor): from where its mesh's impostor is as sharp as the mesh would be (MeshPartLod.HandK, the
 // same distance the far forest shows the impostor from) it draws nothing, whatever LODs the chain has left
 #define IMPOSTOR_CUT_BIT 0x10000000u
-#define SUBBATCH_PART_MASK (~(LOD_MANAGED_BIT | NO_POINT_SHADOW_BIT | NO_SKY_CAPTURE_BIT | IMPOSTOR_CUT_BIT))
+// The instance's material grows a decorator (DrawBucket.DecoSurfaceBits, one bit per decorator and coverage: Material
+// "Decorator"): the decoration surface map draws each bit's instances alone (ShadowSkipBits with SHADOW_ONLY_BITS)
+#define DECO_SURFACE_BITS 0x0F000000u
+#define SUBBATCH_PART_MASK (~(LOD_MANAGED_BIT | NO_POINT_SHADOW_BIT | NO_SKY_CAPTURE_BIT | IMPOSTOR_CUT_BIT | DECO_SURFACE_BITS))
 #define INVALID_PART    0xFFFFFFFFu
 
 //-----------------------------------------------------------------------------

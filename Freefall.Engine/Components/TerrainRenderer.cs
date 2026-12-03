@@ -406,6 +406,7 @@ namespace Freefall.Components
             ComputeReady = _computeInitialized;
 
             MessageDispatcher.AddListener(EngineMsg.StampChanged, OnStampChanged);
+            Material.DecoratorsChanged += OnMaterialDecoratorsChanged;
             MessageDispatcher.AddListener(EngineMsg.SplineChanged, OnSplineChanged);
             MessageDispatcher.AddListener("AssetDirty", OnAssetDirty);
             MessageDispatcher.AddListener("AssetReloaded", OnAssetReloaded);
@@ -546,6 +547,7 @@ namespace Freefall.Components
             _baker = null;
 
             MessageDispatcher.RemoveListener(EngineMsg.StampChanged, OnStampChanged);
+            Material.DecoratorsChanged -= OnMaterialDecoratorsChanged;
             MessageDispatcher.RemoveListener(EngineMsg.SplineChanged, OnSplineChanged);
             MessageDispatcher.RemoveListener("AssetDirty", OnAssetDirty);
             MessageDispatcher.RemoveListener("AssetReloaded", OnAssetReloaded);
@@ -696,7 +698,10 @@ namespace Freefall.Components
             }
 
             // ── Height: lay out the bake from the height stamps in scope ──
-            bool heightBake = Terrain.NeedsUpdate(TerrainDirtyFlags.HeightBake);
+            // While a batch of edits holds the bakes (HoldBakes), what the stamps asked for stays asked and their regions
+            // keep gathering: one height, paint and decoration bake of all of it when the batch lets go
+            bool held = BakesHeld;
+            bool heightBake = !held && Terrain.NeedsUpdate(TerrainDirtyFlags.HeightBake);
 
             // A published game that kept its published heights bakes none after them: its stamps' brushes are not in it,
             // so a bake would lose their relief where it went (a stamp moved or removed by game code)
@@ -761,16 +766,17 @@ namespace Freefall.Components
             // ── Palette: the layers and decorators this terrain renders are whatever its stamps reference ──
             // Resolved before anything built from it (texture arrays, layer params, decorator buffers).
             // New heights change what the stamps' height/slope filters let through, so they rebake both.
-            bool splatAsked = Terrain.ConsumeFlags(TerrainDirtyFlags.SplatPack);
+            bool splatAsked = !held && Terrain.ConsumeFlags(TerrainDirtyFlags.SplatPack);
             bool splatDirty = splatAsked || hasHeightWork;
-            bool decoAsked = Terrain.ConsumeFlags(TerrainDirtyFlags.DecoPrepass);
+            bool decoAsked = !held && Terrain.ConsumeFlags(TerrainDirtyFlags.DecoPrepass);
             bool decoDirty = decoAsked || splatDirty;
             // Where the decoration pages bake again: the regions local stamps' edits gave (Terrain.MarkDecoRegion), or
             // everywhere
-            bool decoLocal = Terrain.TakeDecoRegion(out var decoRegionMin, out var decoRegionMax) && decoAsked;
+            Vector2 decoRegionMin = default, decoRegionMax = default, splatRegionMin = default, splatRegionMax = default;
+            bool decoLocal = !held && Terrain.TakeDecoRegion(out decoRegionMin, out decoRegionMax) && decoAsked;
             // Where the splat bake composites again: the regions local stamps' edits gave, or everywhere. New heights
             // that no stamp asked for (terrain settings) may have moved any stamp's height or slope filter.
-            bool splatLocal = Terrain.TakeSplatRegion(out var splatRegionMin, out var splatRegionMax) && splatAsked;
+            bool splatLocal = !held && Terrain.TakeSplatRegion(out splatRegionMin, out splatRegionMax) && splatAsked;
 
             bool decoEverywhere = false;
             if (splatDirty || decoDirty)
@@ -1030,6 +1036,14 @@ namespace Freefall.Components
                 var decorator = entry.Decorator;
                 if (decorator == null || entry.Op != DecoOp.Add || palette.Contains(decorator)) continue;
 
+                if (palette.Count >= TerrainBaker.MaxDecorators) dropped.Add(decorator);
+                else palette.Add(decorator);
+            }
+            // ... and each decorator a material grows on its surfaces (Material.Decorator, DecoSurfaceMap), after the
+            // stamps' so their slots stay where the decoration pages have them
+            foreach (var decorator in Material.MaterialDecorators())
+            {
+                if (palette.Contains(decorator)) continue;
                 if (palette.Count >= TerrainBaker.MaxDecorators) dropped.Add(decorator);
                 else palette.Add(decorator);
             }
@@ -3168,6 +3182,12 @@ namespace Freefall.Components
                 cs.SetParam("ShelterMap0", shelter.L0.Map);
                 cs.SetParam("ShelterLevel1", new Vector3(shelter.L1.Left, shelter.L1.Top, shelter.L1.Size));
                 cs.SetParam("ShelterMap1", shelter.L1.Map);
+                // Decorators on materials: the surfaces round the camera that grow one (DecoSurfaceMap), 0 = none
+                var surfaces = DecoSurfaceMap.Current;
+                cs.SetParam("SurfaceMapIdx", surfaces.Map);
+                cs.SetParam("SurfaceRect", new Vector3(surfaces.Left, surfaces.Top, surfaces.Size));
+                cs.SetParam("SurfaceMinY", surfaces.MinY);
+                cs.SetParam("SurfaceRangeY", surfaces.RangeY);
 
                 // ── Per-kernel push constants (resource indices only) ──
                 cs.SetBuffer(_kSpawnInstances, "DecoInstanceUAV", _decoInstanceBuffer);
@@ -3600,13 +3620,17 @@ namespace Freefall.Components
         /// outstanding. Whatever samples heights now (PCG graphs) gets flat ground or values that change in
         /// a frame or two; TerrainHeightsChanged follows once they are in. Not at a load that keeps the saved heights
         /// (<see cref="KeepHeights"/>: nothing changed): there the load's <see cref="SceneLoad.HeightsIn"/> says so.
+        /// A published game that kept its published heights has them for good: a bake a stamp asks for there is let go
+        /// (Draw), so the asking is nothing to wait for. Counted as pending, it left Brook Crag's wall flat at its low
+        /// end in every build (2026-12-03): the town's pads laid their ground stamps at HeightsIn, the wall built right
+        /// after them, found the heights "pending", stood itself on no ground, and no TerrainHeightsChanged ever came.
         /// </summary>
         [System.ComponentModel.Browsable(false)]
         public bool HeightsPending
             => Enabled && Terrain != null
             && (Terrain.Pages is not { HasHeights: true } || !_heightsReadBack || _needHeightFieldReadback
                 || System.Threading.Volatile.Read(ref _heightBakesPending) > 0
-                || Terrain.NeedsUpdate(TerrainDirtyFlags.HeightBake));
+                || (!_keepsPublishedHeights && Terrain.NeedsUpdate(TerrainDirtyFlags.HeightBake)));
 
         // This renderer has read heights back at least once. Until then a Terrain asset still cached from the
         // scene before a reload looks ready, although this renderer's first readback is yet to come.
@@ -3925,6 +3949,46 @@ namespace Freefall.Components
             _stampRegions.Remove(stamp);
             Terrain?.MarkForUpdate(TerrainDirtyFlags.DecoPrepass);
         }
+
+        // ── Holding the bakes over a batch of edits ──
+
+        static int _bakeHolds;
+
+        /// <summary>True while a batch of edits holds the terrain's bakes back (<see cref="HoldBakes"/>).</summary>
+        public static bool BakesHeld => _bakeHolds > 0;
+
+        /// <summary>
+        /// Holds every terrain's height, paint and decoration bakes until the returned hold is disposed: a batch of
+        /// edits to many stamps, over as many frames as it takes, is then one bake of the regions it touched, one
+        /// heights-changed message, and one rebuild of what listens for it (the sea mask, the shore, walls that stand
+        /// on the ground). Without it each frame's edits bake on their own. Holds nest. A scene load lets go of all of
+        /// them (<see cref="ReleaseBakeHolds"/>), as it resumes PCG. Main thread.
+        /// ("think in transactions so things dont trigger constantly", user, 2026-12-03, after a town build that
+        /// replaced its stamps one call at a time rebaked the sea mask and the shore for each.)
+        /// </summary>
+        public static IDisposable HoldBakes()
+        {
+            _bakeHolds++;
+            return new BakeHold();
+        }
+
+        /// <summary>Lets go of every hold: a scene load's bakes are never held.</summary>
+        public static void ReleaseBakeHolds() => _bakeHolds = 0;
+
+        sealed class BakeHold : IDisposable
+        {
+            bool _done;
+            public void Dispose()
+            {
+                if (_done) return;
+                _done = true;
+                if (_bakeHolds > 0) _bakeHolds--;
+            }
+        }
+
+        // A material took or dropped a decorator: the palette is made again with the next frame's bakes (the flag is
+        // atomic: this may come from a thread loading the material)
+        private void OnMaterialDecoratorsChanged() => Terrain?.MarkForUpdate(TerrainDirtyFlags.DecoPrepass);
 
         private void OnStampChanged(Message msg)
         {

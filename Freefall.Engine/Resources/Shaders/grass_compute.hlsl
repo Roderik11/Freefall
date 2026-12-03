@@ -166,7 +166,29 @@ cbuffer DecoParams : register(b4)
     uint   ClimateMapIdx;
     uint   SnowUniform;
     uint   SnowAnywhere;
+    // Decorators on materials (Graphics/DecoSurfaceMap.cs): the meshes round the camera whose material names a
+    // decorator, from straight above. Texture2D<uint>, (height << 16) | ((slot + 1) << 8) | coverage; 0 = no map.
+    // SurfaceRect: left, top, size (world x at u 0, world z at v 0, metres across)
+    uint   SurfaceMapIdx;
+    float  SurfaceMinY;
+    float  SurfaceRangeY;
+    float3 SurfaceRect;
 };
+
+// The decorated surface over a place (world x, z): its code (((slot + 1) << 8) | coverage, 0 = none) and its height.
+uint SurfaceAt(float2 xz, out float y)
+{
+    y = 0;
+    if (SurfaceMapIdx == 0) return 0;
+    float2 uv = float2(xz.x - SurfaceRect.x, SurfaceRect.y - xz.y) / SurfaceRect.z;
+    if (any(uv < 0.0) || any(uv >= 1.0)) return 0;
+    Texture2D<uint> map = ResourceDescriptorHeap[SurfaceMapIdx];
+    uint w, h;
+    map.GetDimensions(w, h);
+    uint v = map.Load(int3(uv * float2(w, h), 0));
+    y = SurfaceMinY + float(v >> 16) / 65535.0 * SurfaceRangeY;
+    return v & 0xFFFFu;
+}
 
 #define BLADE_CLUMPS_PER_AS 32  // grass_blades.fx: one AS group launches this many clump MS groups
 #define BLADE_COLOR_BANDS 4     // grass_blades.fx: blade colour bands, root to tip
@@ -444,6 +466,8 @@ groupshared uint  gs_cellValid;
 groupshared uint  gs_groupMask;                      // bit N: decorator N covers one of the 3x3 texels
 groupshared float gs_cov[MAX_DECORATORS][9];         // coverage 0..1 per decorator at the 3x3 texel centres, row = z offset
 groupshared uint  gs_row[9];                         // per texel: 1 + the DecoRow it holds, 0 = no rows (the spawn reads [4])
+groupshared uint  gs_surfMask;                       // bit N: a decorated surface in the cell grows decorator N (SurfaceAt)
+groupshared uint  gs_surfCover[MAX_DECORATORS];      // ... with this coverage (0..255)
 
 // The heights round the cell (normalized), for the plants' normals: samples from a metre before the cell to a metre past it
 // (a plant moved onto a crop row may leave its cell), and one more each side for the central differences. At most 10 a side
@@ -544,6 +568,7 @@ void CS_SpawnInstances(uint3 gid : SV_GroupID, uint3 gtid3 : SV_GroupThreadID)
         }
         gs_cellValid = tileValid ? 1u : 0u;
         gs_groupMask = 0;
+        gs_surfMask = 0;
     }
     GroupMemoryBarrierWithGroupSync();
     if (gs_cellValid == 0) return;      // the same for the whole group: culled cells skip the two barriers below
@@ -569,6 +594,22 @@ void CS_SpawnInstances(uint3 gid : SV_GroupID, uint3 gtid3 : SV_GroupThreadID)
             if (groupIdx >= MAX_DECORATORS || coverage == 0) continue;
             gs_cov[groupIdx][flatThread] = float(coverage) / 255.0;
             InterlockedOr(gs_groupMask, 1u << groupIdx);
+        }
+    }
+    // Decorated surfaces in the cell (decorators on materials): 4 x 4 places of it, one thread each. What one grows is
+    // present in the cell as what the terrain's texels hold is; where each plant stands is asked again below.
+    if (flatThread < 16 && SurfaceMapIdx != 0)
+    {
+        float2 at = float2(TerrainOrigin.x + float(cellX) * ts, TerrainOrigin.y + float(cellZ) * ts)
+                  + (float2(flatThread % 4, flatThread / 4) + 0.5) * (ts * 0.25);
+        float surfaceY;
+        uint code = SurfaceAt(at, surfaceY);
+        uint slot = (code >> 8) - 1;
+        if (code != 0 && slot < MAX_DECORATORS)
+        {
+            gs_surfCover[slot] = code & 0xFFu;      // the same from every thread that finds this decorator, nearly always
+            InterlockedOr(gs_surfMask, 1u << slot);
+            InterlockedOr(gs_groupMask, 1u << slot);
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -598,6 +639,12 @@ void CS_SpawnInstances(uint3 gid : SV_GroupID, uint3 gtid3 : SV_GroupThreadID)
                 coverMax = max(coverMax, gs_cov[gk][gt]);
                 coverMin = min(coverMin, gs_cov[gk][gt]);
             }
+            // A decorated surface in the cell: its decorator may grow as densely as the surface says, and no plant
+            // of the cell takes the even-coverage shortcut (each asks where it stands)
+            if ((gs_surfMask >> gk) & 1u)
+                coverMax = max(coverMax, float(gs_surfCover[gk]) / 255.0);
+            if (gs_surfMask != 0)
+                coverMin = min(coverMin, coverMax - 0.1);
 
             DecoratorGroup group = groups[gk];
             uint variantCount = min(group.VariantCount, (uint)MAX_VARIANTS);
@@ -759,8 +806,14 @@ void CS_SpawnInstances(uint3 gid : SV_GroupID, uint3 gtid3 : SV_GroupThreadID)
             // highest weight, which (with the first half above) makes the density weight-cubed x Density everywhere,
             // down to a ragged, thinning edge.
             float2 localXZ = float2(wx - TerrainOrigin.x, wz - TerrainOrigin.y);
+            // On a decorated surface (decorators on materials): what the surface grows, as densely as it says, and
+            // nothing of the terrain's own cover under it
+            float surfaceY = 0;
+            uint surface = gs_surfMask != 0 ? SurfaceAt(float2(wx, wz), surfaceY) : 0u;
             float w = evenCover;
-            if (w < 0)
+            if (surface != 0)
+                w = ((surface >> 8) - 1 == coverGroup) ? float(surface & 0xFFu) / 255.0 : 0.0;
+            else if (w < 0)
             {
                 float2 offset = evenCover < -1.5 ? DecoEdgeWarp(localXZ) / ts : 0.0.xx;
                 float2 g = clamp(float2(rngX, rngY) + offset + 0.5, 0.0, 2.0);
@@ -776,11 +829,11 @@ void CS_SpawnInstances(uint3 gid : SV_GroupID, uint3 gtid3 : SV_GroupThreadID)
             if (float(pcg(instSeed + 6211u)) / 4294967295.0 >= weight * invMaxWeight) continue;
 
             // Nothing grows where a hole opens the terrain (the edge the terrain is cut at)
-            if (TerrainHoleAt(HoleTexIdx, ClampSampler, localXZ, TerrainSize)) continue;
+            if (surface == 0 && TerrainHoleAt(HoleTexIdx, ClampSampler, localXZ, TerrainSize)) continue;
 
-            // ── Heightmap sample ──
+            // ── Heightmap sample (or the surface's height) ──
             float h = TerrainHeight01AtSample(pages, texelUV * (float)pages.Cells);
-            float3 instancePos = float3(wx, TerrainOrigin.z + h * MaxHeight, wz);
+            float3 instancePos = float3(wx, surface != 0 ? surfaceY : TerrainOrigin.z + h * MaxHeight, wz);
 
             // Distance cull (squared — avoids sqrt for rejected instances)
             float3 toCam = instancePos - camPos;
@@ -839,6 +892,7 @@ void CS_SpawnInstances(uint3 gid : SV_GroupID, uint3 gtid3 : SV_GroupThreadID)
                 nxz += sn.xz * ((o.x ? sf.x : 1.0 - sf.x) * (o.y ? sf.y : 1.0 - sf.y));
             }            float ny = sqrt(max(0.0, 1.0 - nxz.x * nxz.x - nxz.y * nxz.y));
             float3 terrainNormal = normalize(float3(nxz.x, ny, nxz.y));
+            if (surface != 0) terrainNormal = float3(0, 1, 0);      // the map keeps no normal: upright on a surface
 
             float thin = thins ? saturate(thinFacing * max(abs(dot(toCam, terrainNormal)) / camDist, THIN_MIN_COS)) : 1.0;
             float keep = thin * endKeep;
@@ -877,12 +931,15 @@ void CS_SpawnInstances(uint3 gid : SV_GroupID, uint3 gtid3 : SV_GroupThreadID)
             // on it), then the shape of the land as the terrain's own colour takes it (ground_shape.hlsli), so the
             // pattern of the bare ground past the decoration radius runs on through the sward
             float3 groundTint = 1.0.xxx;
-            if (SplatLayerCount > 0 && LayerPlantTintIdx != 0)
-                groundTint = LayerPlantTint(texelUV);
-            float shape;    // as the paint's page bake left it, the same the ground under the plant reads
-            if (!PaintShape(LoadPaint(pages), texelUV, ClampSampler, shape))
-                shape = GroundShape(pages, pages.Origin.xz + texelUV * pages.Size, ClampSampler);
-            groundTint *= GroundShapeTint(shape, smoothstep(0.7, 0.9, terrainNormal.y));
+            if (surface == 0)       // (a plant on a surface takes nothing from the terrain's paint or shape under it)
+            {
+                if (SplatLayerCount > 0 && LayerPlantTintIdx != 0)
+                    groundTint = LayerPlantTint(texelUV);
+                float shape;    // as the paint's page bake left it, the same the ground under the plant reads
+                if (!PaintShape(LoadPaint(pages), texelUV, ClampSampler, shape))
+                    shape = GroundShape(pages, pages.Origin.xz + texelUV * pages.Size, ClampSampler);
+                groundTint *= GroundShapeTint(shape, smoothstep(0.7, 0.9, terrainNormal.y));
+            }
             groundTint *= SwardGrain(localXZ);       // the sward's grain, as the ground under it from afar
 
             float instanceRot = float(pcg(instSeed + 731u)) / 4294967295.0 * 6.2831853;

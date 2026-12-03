@@ -434,6 +434,8 @@ namespace Freefall.Editor.Commands
     [CommandRoute("POST", "/api/pcg/pause")]
     public class PcgPauseCommand : EditorCommand
     {
+        static IDisposable? s_bakes;
+
         public override CommandResult Execute(CommandContext context)
         {
             bool wasPaused = Freefall.PCG.PCGScheduler.Paused;
@@ -444,6 +446,11 @@ namespace Freefall.Editor.Commands
                 {
                     if (p.GetBoolean() && SceneManager.IsLoading)
                         return CommandResult.Error(409, "A scene is loading; pause PCG once it is done (a load resumes it anyway)");
+                    // A bulk edit is one transaction: the terrain's height, paint and decoration bakes are held with it and
+                    // run once for everything the edit touched when it resumes (TerrainRenderer.HoldBakes). The bakes are
+                    // let go before PCG, which waits for the heights they bring.
+                    if (p.GetBoolean()) s_bakes ??= Freefall.Components.TerrainRenderer.HoldBakes();
+                    else { s_bakes?.Dispose(); s_bakes = null; }
                     Freefall.PCG.PCGScheduler.Paused = p.GetBoolean();
                 }
             }

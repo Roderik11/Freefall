@@ -357,6 +357,38 @@ namespace Freefall.Editor.Publishing
                                   $". Load {scene.Name} in the editor and wait for its atlases to be compressed; the game captures what is missing at its start, uncompressed.");
             }
 
+            // PCG output kept by the editor's loads (PCG.PCGCache): a scene's file goes in while everything its keys were
+            // made from (the scene's YAML as packed, each asset and code version they used) is still what the build holds,
+            // and the game then puts its generators' placements back instead of running them. Else the game generates the
+            // scene at its load, as it would without one.
+            foreach (var scene in scan.Scenes.ToList())
+            {
+                byte[] yaml;
+                try
+                {
+                    using var stream = File.OpenRead(scene.CachePath);
+                    yaml = new Freefall.Assets.Packers.ScenePacker().Read(stream).Yaml;
+                }
+                catch (Exception ex)
+                {
+                    scan.Warnings.Add($"PCG cache: {scene.Name} could not be read to check its cache ({ex.Message})");
+                    continue;
+                }
+                string? why;
+                try { why = Freefall.PCG.PCGCache.CheckForBuild(scene.Guid, yaml); }
+                catch (Exception ex) { why = $"checking it failed ({ex.Message})"; }
+                if (why != null)
+                {
+                    scan.Warnings.Add($"PCG cache: {scene.Name}'s is not packed: {why}. The game generates the scene at its load " +
+                                      $"(slower); load {scene.Name} in the editor once and publish again to pack it.");
+                    continue;
+                }
+                var cacheGuid = Freefall.PCG.PCGCache.CacheGuidOf(scene.Guid);
+                Reach(cacheGuid, scene, null, Freefall.PCG.PCGCache.PathOf(scene.Guid), "PCGCache");
+                if (reached.TryGetValue(cacheGuid, out var packedCache)) packedCache.Name = scene.Name + " PCG cache";
+            }
+            queue.Clear();   // nothing to follow from them
+
             // What [NotInBuild] members alone named: unless something else reached it, it stays out
             foreach (var token in left)
             {

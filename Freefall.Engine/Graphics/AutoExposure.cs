@@ -152,7 +152,18 @@ namespace Freefall.Graphics
 
             // The meter at the camera decides; the screen moves it by up to ExposureScreenRange EV, softly
             // (tanh: one for one near the meter, never past the range). 8 or more: the screen alone.
-            if (_meterWritten[slot])
+            // A reading that is not a number is dropped, never followed: the meter's readings are pre-exposed, so one NaN
+            // taken into the exposure made every later reading NaN with it and the picture stayed black and white for good,
+            // off and on again included (2026-12-01, a hot reload of 12 rock materials; the scene itself drew fine)
+            bool meterOk = _meterWritten[slot];
+            if (meterOk)
+            {
+                Vector4* rows = _meterReadback[slot]!.ReadPtr<Vector4>();
+                for (int i = 0; i < MeterRows && meterOk; i++)
+                    meterOk = float.IsFinite(rows[i].X) && float.IsFinite(rows[i].Y) && float.IsFinite(rows[i].Z) && float.IsFinite(rows[i].W);
+                if (!meterOk) WarnNotANumber("the meter at the camera");
+            }
+            if (meterOk)
             {
                 Vector4* rows = _meterReadback[slot]!.ReadPtr<Vector4>();
                 for (int i = 0; i < MeterRows; i++)
@@ -192,7 +203,9 @@ namespace Freefall.Graphics
             if (metered < settings.ExposureDimLightEV)
                 metered += settings.ExposureDimLightDarkening * (settings.ExposureDimLightEV - metered);
             float target = metered - settings.ExposureCompensation - PresetCompensation;
+            if (!float.IsFinite(target)) { WarnNotANumber("the exposure's target"); return; }
             TargetEV = Math.Clamp(target, settings.ExposureMinEV, settings.ExposureMaxEV);
+            if (!float.IsFinite(_current)) _current = TargetEV;
 
             if (_snapSeconds > 0f)
             {
@@ -210,6 +223,14 @@ namespace Freefall.Graphics
             float delta = TargetEV - _current;
             float rate = delta > 0f ? settings.ExposureSpeedUp : settings.ExposureSpeedDown;
             _current += delta * (1f - MathF.Exp(-dt * rate));
+        }
+
+        private static int _notANumber;
+        // Said once a session, with how often since, so the cause can be looked for while the exposure holds
+        private static void WarnNotANumber(string what)
+        {
+            if (_notANumber++ == 0)
+                Debug.LogWarning("AutoExposure", $"{what} read NaN or infinity: the reading is dropped and the exposure holds at EV {_current:0.0}");
         }
 
         /// <summary>

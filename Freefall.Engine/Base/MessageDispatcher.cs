@@ -24,6 +24,21 @@ namespace Freefall.Base
                 list.Remove(action);
         }
 
+        /// <summary>Take off every listener that is a method of <paramref name="target"/>: the message and the method,
+        /// each. A script reload keeping a component ([KeepOnReload]) binds them to its new instance.</summary>
+        internal static List<(string Type, System.Reflection.MethodInfo Method)> TakeListenersOf(object target)
+        {
+            var taken = new List<(string, System.Reflection.MethodInfo)>();
+            foreach (var (type, list) in callbacks)
+                for (int i = list.Count - 1; i >= 0; i--)
+                    if (ReferenceEquals(list[i].Target, target))
+                    {
+                        taken.Add((type, list[i].Method));
+                        list.RemoveAt(i);
+                    }
+            return taken;
+        }
+
         public static void Send(string message)
         {
             if (!callbacks.TryGetValue(message, out var list))

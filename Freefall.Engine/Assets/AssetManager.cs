@@ -368,6 +368,12 @@ namespace Freefall.Assets
             public LoadTiming(long start, long outerNested, ProfilerScope scope) { Start = start; OuterNested = outerNested; Scope = scope; }
         }
 
+        private static readonly ConcurrentDictionary<string, (int Count, long Ticks)> _ownTotals = new();
+
+        /// <summary>Every load since the process started, by asset type: how many and their own time (what they load in turn
+        /// left out), in Stopwatch ticks, on whatever thread they ran. A scene load's report takes the difference.</summary>
+        public static Dictionary<string, (int Count, long Ticks)> LoadTotals() => new(_ownTotals);
+
         private static LoadTiming BeginTimed(Type assetType)
         {
             var marker = _loadMarkers.GetOrAdd(assetType, t => ProfilerMarker.Get("Load " + t.Name));
@@ -383,6 +389,7 @@ namespace Freefall.Assets
             long own = total - t_nestedTicks;
             t_nestedTicks = timing.OuterNested + total;
             double ownMs = own * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            _ownTotals.AddOrUpdate(assetType.Name, (1, own), (_, t) => (t.Count + 1, t.Ticks + own));
             if (ownMs >= SlowLoadMs)
                 Debug.LogAlways($"[Assets] slow load: {assetType.Name} '{name}' {ownMs:0} ms of its own " +
                                 $"({total * 1000.0 / System.Diagnostics.Stopwatch.Frequency:0} ms with what it loads)");

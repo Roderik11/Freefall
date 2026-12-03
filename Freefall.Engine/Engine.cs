@@ -1428,12 +1428,33 @@ namespace Freefall
 
         /// <summary>
         /// The area samplers of the PCG generators about to run are worked out side by side on the workers before
-        /// their graphs run (PCG.PCGAhead), 64 generators at a time. Off: each graph samples in its own run, one
-        /// generator after another, as before 2026-12-01; the same scene, kept for comparing the two.
+        /// their graphs run (PCG.PCGAhead), 64 generators at a time, and the runs of nodes that work ahead
+        /// (IWorksAhead: the rock dresser's RockCover) for every generator queued, all at once. Off: each graph does
+        /// its own in its run, one generator after another, as before 2026-12-01; the same scene, kept for comparing.
         /// </summary>
         [Category("PCG")]
-        [System.ComponentModel.Description("PCG area samplers of the next 64 generators are worked out together on all cores before their graphs run. Off samples them one generator at a time, as before; the scene is the same either way.")]
+        [System.ComponentModel.Description("PCG work ahead: the area samplers of the next 64 generators, and the runs of nodes that can work ahead (the rock dresser's tiles) for every generator queued, are worked out together on all cores before their graphs run. Off does each in its own generator's run, one after another, as before; the scene is the same either way.")]
         public bool PcgSamplersAhead { get; set; } = true;
+
+        /// <summary>
+        /// A scene load takes each PCG generator's placements from the project's Cache/PCG file when nothing its graph
+        /// reads has changed since the load that wrote them (PCG.PCGCache: a key from its own settings and spline, the
+        /// assets they reference, its node types' code, the terrain heights and the saved entities round its area, and
+        /// the keys of the generators it reads), and writes the file again after every load. Off: every generator runs,
+        /// nothing is read or written.
+        /// </summary>
+        [Category("PCG")]
+        [System.ComponentModel.Description("Scene loads take each PCG generator's placements from the project's cache when nothing its graph reads has changed since (its settings, spline, graph and assets, its nodes' code, the terrain heights and saved entities round it, the generators it reads), and run only the rest. Off runs every generator and leaves the cache alone.")]
+        public bool PcgCache { get; set; } = true;
+
+        /// <summary>
+        /// A scene load walks what its scene references on a worker, as the publish scan does, and the meshes and animation
+        /// clips it reaches are read and unpacked on all cores while the main thread reads the scene (Assets.AssetPrefetch);
+        /// their loads then only make their GPU buffers. Off: each load reads its own file on the main thread, as before.
+        /// </summary>
+        [Category("Loading")]
+        [System.ComponentModel.Description("Scene loads read and unpack the meshes and animation clips their scene references on all cores ahead of the main thread, which then only makes their GPU buffers. Off reads each one on the main thread when it is loaded, as before.")]
+        public bool AssetPrefetch { get; set; } = true;
 
         /// <summary>
         /// Characters are posed less often the smaller they are on screen and when out of view, and not at all

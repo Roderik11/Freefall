@@ -136,16 +136,21 @@ namespace Freefall.Components
             // own keeps it. Nothing in the editor, and no actor at all when nothing spawned has a collider.
             OutputEntity.AddComponent<RigidBody>();
 
-            // 3. Inject context into nodes that need it
+            // 3. Inject context into nodes that need it (in a scene load, the placements are taken down for the next load)
             var sink = PlacementSink();
+            var recorder = PCGCache.Record(this, sink);
+            if (recorder != null) sink = recorder;
             InjectContext(sink);
 
             // 4. Execute graph (a placement sink takes the prefabs it places instead of instances)
+            int failures = Freefall.Graph.NodeGraph.Failures;
             sink?.PlacementsBegin(OutputEntity);
             using (_graphMarker.Auto())
                 Graph.Execute(Seed);
             using (_placementsEndMarker.Auto())
                 sink?.PlacementsEnd();
+            if (recorder != null)
+                PCGCache.Ran(this, recorder, Freefall.Graph.NodeGraph.Failures != failures, OutputEntity);
 
             int childCount = OutputEntity.Transform.GetChildCount();
             Debug.Log($"[PCG] '{Entity?.Name}' ran '{Graph.Name}' (tick {Engine.TickCount}): {Graph.Nodes.Count} nodes, {childCount} children spawned." +
@@ -163,6 +168,41 @@ namespace Freefall.Components
 
             MessageDispatcher.Send(EngineMsg.PCGExecuted, this);
         }
+
+        /// <summary>
+        /// A scene load's turn of this generator, with the placements a run in an earlier load put out (PCGCache), part one:
+        /// its output made again as <see cref="Execute"/> makes it and its world cells' placing begun. The cache then places
+        /// into the cells in bulk (<see cref="Freefall.World.WorldCells.PlaceMany"/>), ends them, together with others restored
+        /// beside it (<see cref="Freefall.World.WorldCells.EndAll"/>), and calls <see cref="RestoreEnd"/>. False when its
+        /// placements no longer go into the world cells (it runs then). Main thread.
+        /// </summary>
+        internal bool RestoreBegin()
+        {
+            PCGScheduler.Cancel(this);
+            if (PlacementSink() is not Freefall.World.WorldCells.Sink sink) return false;
+
+            using (_destroyMarker.Auto())
+                DestroyOutput();
+            OutputEntity = new Entity("PCG_Output");
+            OutputEntity.Transform.Parent = Transform;
+            OutputEntity.Flags |= EntityFlags.DontSave;
+            _generators[OutputEntity] = this;
+            OutputEntity.AddComponent<RigidBody>();
+            sink.PlacementsBegin(OutputEntity);
+            return true;
+        }
+
+        /// <summary>A restored turn, part two, once its cells are ended: what a run says when it is done. Main thread.</summary>
+        internal void RestoreEnd()
+        {
+            Debug.Log($"[PCG] '{Entity?.Name}' restored '{Graph?.Name}' (tick {Engine.TickCount}): {Freefall.World.WorldCells.RecordsOf(this)} records in the world cells.");
+            using (_outputChangedMarker.Auto())
+                PCGScheduler.OutputChanged(this);
+            MessageDispatcher.Send(EngineMsg.PCGExecuted, this);
+        }
+
+        /// <summary>Whether the entity is a PCG component's output container.</summary>
+        internal static bool IsOutput(Entity? entity) => entity != null && _generators.ContainsKey(entity);
 
         /// <summary>
         /// Diagnostics: add the number of points each node put out to the execution log line, to see which
@@ -453,6 +493,13 @@ namespace Freefall.Components
 
                 if (node is IReadsFirstStage firstStageReader)
                     firstStageReader.Owner = this;
+
+                if (node is IGeneratorNode generatorNode)
+                    generatorNode.Generator = this;
+
+                // Its run, if it was worked out ahead with the generators about to run (PCGAhead)
+                if (node is IWorksAhead worksAhead)
+                    worksAhead.Ahead = Freefall.PCG.PCGAhead.TakeNode(this, node);
 
                 if (node is MeshProjection meshProjection)
                 {

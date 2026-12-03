@@ -31,7 +31,7 @@ cbuffer PushConstants : register(b3)
 };
 
 #include "common.fx"
-// @RenderState(RenderTargets=6, CullMode=None, LodFade=true, MotionVectors=true)
+// @RenderState(RenderTargets=6, CullMode=None, LodFade=true, MotionVectors=true, Far=Foliage)
 
 // 1 = trees take their crown's normal from the mesh, 0 = the old dome out of the tree's base (VS, DomeNormal)
 #define FOLIAGE_MESH_NORMALS 1

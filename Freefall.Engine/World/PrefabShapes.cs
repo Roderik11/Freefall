@@ -29,13 +29,17 @@ namespace Freefall.World
             public Matrix4x4 ToRoot;                         // its renderer under the prefab's root
         }
 
-        /// <summary>What a part's material makes it: CliffRock a shell, gbuffer_crossmesh a tree's cards.</summary>
-        internal static Kind KindOf(Material? m) => m?.Effect?.Name switch
+        /// <summary>What a part's material makes it, as its effect declares (render state Far=): a shell (a rock), a tree's
+        /// cards, or neither.</summary>
+        internal static Kind KindOf(Material? m) => FarOf(m) switch
         {
-            "CliffRock" => Kind.Shell,
-            "gbuffer_crossmesh" => Kind.Card,
+            "Shell" => Kind.Shell,
+            "Cards" => Kind.Card,
             _ => Kind.Skip,
         };
+
+        /// <summary>What a material's effect declares it is to the far forms (ShaderRenderState.Far), or null.</summary>
+        internal static string? FarOf(Material? m) => m?.Effect?.RenderState?.Far;
 
         /// <summary>One MeshRenderer of a prefab: its mesh, where it sits under the root, and its LOD chain heads with their
         /// materials, as MeshRenderer.AddDraws registers them.</summary>
@@ -105,12 +109,8 @@ namespace Freefall.World
             return s_wants.Contains(prefab);
         }
 
-        // A plant's effect (gbuffer_foliage, a project's OpaqueFoliage), as Impostors takes it
-        private static bool IsFoliage(Material? m)
-        {
-            string name = m?.Effect?.Name ?? "";
-            return name.Contains("foliage", StringComparison.OrdinalIgnoreCase);
-        }
+        // A plant's leaves (gbuffer_foliage, a project's OpaqueFoliage: Far=Foliage), as Impostors takes it
+        private static bool IsFoliage(Material? m) => FarOf(m) == "Foliage";
         private static readonly Dictionary<Prefab, Renderer[]> s_renderers = new();
 
         public static Renderer[] RenderersOf(Prefab prefab)

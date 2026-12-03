@@ -39,6 +39,19 @@ struct Settings
     bool Print;                 //= false      -- Footprints: the opacity is the print's depth; what it does depends on the ground: in snow it presses a dent and packs the snow (thin snow scraped off to the ground), on soft wet ground a dark damp dent, on soft dry ground a shallow dent, on dry stone nothing. The colour and the other maps are not used
     float PrintDepth;           //= 0.03 [0, 0.1] -- Footprints: metres a print sinks in snow at its deepest (half on soft ground without snow)
     float PrintFill;            //= 0.15 [0.01, 1] -- Footprints: covers' worth of fresh snow that fills a print in again (0.15: ~1.5 minutes of heavy snow)
+    bool Blood;                 //= false      -- Blood: the opacity is the blood's thickness. It spreads from its thickest part out (SpreadTime), lies on top of the weather (on snow, on wet stone) as a glossy film, level where thick with a meniscus at its edge, the colour (Color) where thick and a stain (ThinColor) where thin, and dries (DryTime): dull, darker, browner, thin parts first
+    float3 ThinColor;           //= 0.55, 0.06, 0.05 -- Blood: what a thin film multiplies the surface under it by (a red stain); Color is the blood's own where it is thick
+    float SpreadTime;           //= 0.15 [0, 120] -- Blood: seconds to spread to its whole shape, quick at first and slower as it thins (a splat: a fraction of a second; a pool under a body: tens of seconds)
+    float ThickAt;              //= 0.35 [0.01, 1] -- Blood: the thickness from which it hides the surface under it
+    float DryTime;              //= 900 [1, 7200] -- Blood: seconds until the thickest of it has dried (thin parts sooner)
+    float3 DryColor;            //= 0.45, 0.3, 0.27 -- Blood: what drying multiplies its colour by (darker and browner)
+    float WetRoughness;         //= 0.06 [0, 1] -- Blood: its roughness while wet
+    float DryRoughness;         //= 0.6 [0, 1] -- Blood: its roughness dried
+    float Meniscus;             //= 1 [0, 8]   -- Blood: how much its edge tilts the light (the film's rounded rim catching highlights)
+    float BloodDepth;           //= 0.002 [0, 0.02] -- Blood: metres it stands at full thickness: the slope of its rim and, with HeightOpacity, the level it fills the ground's relief to
+    float SnowFill;             //= 0.1 [0, 1] -- Blood: covers' worth of fresh snow that buries it (0 = never)
+    float PlacedAge;            //= 0 [0, 100000] -- Blood: seconds old a placed (not spawned) decal's blood is taken to be: 0 fresh, past DryTime dried
+    float SoakedRoughness;      //= 0.45 [0, 1] -- Blood: the least roughness it has on what soaks it up (the terrain, plants): soil does not stay glossy
 };
 
 Settings LoadDecalSettings(uint materialsIdx, uint materialId)

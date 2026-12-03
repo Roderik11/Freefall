@@ -259,6 +259,10 @@ struct Surface
     float Print;            // footprints here (Print decals), 0..1 after the snow that has filled them again
     float PrintDepth;       // metres the deepest of them sinks
     float3 PrintTilt;       // their slope, the tilt toward their floors (the weather applies it as the ground allows)
+    float4 Blood;           // Blood decals here (BloodLayer): how much covers it, how thick, how dry; laid on after the weather
+    float3 BloodTilt;       // the slope of their rims (the meniscus)
+    float3 BloodTint;       // the most covering one's Tint
+    uint BloodMaterial;     // ... and its material (ApplyBlood reads its colours)
 };
 
 // Metres of relief that count as a surface's high spot: the terrain's layers (gputerrain.fx, up to 0.05), a mesh's
@@ -328,9 +332,124 @@ float2 DisplacementFor(float3 rel, float3 axis, float h, out float viewZ)
                                    / max(length(displacement), 1e-6));
 }
 
+// A blood decal (Settings.Blood) at this pixel: how much of it covers the surface (its spread so far, buried by the snow
+// since), how thick and how dry it is there, and the tilt of its rim, kept on the surface for ApplyBlood, which lays it
+// over the weather: blood on snow lies on the snow. Of several overlapping, the most covering one's material and tint;
+// the rest is blended by cover. Its level (HeightOpacity) is the one part applied here, before the weather's relief
+void BloodLayer(DecalRecord r, Settings S, Texture2D albedoTex, float2 uv, float2 uvDx, float2 uvDy, float2 tileSize,
+    float3 invLen2, float3 tangent, float3 bitangent, float3 axis, float fade, float3 rel, float now, float snowFallen,
+    inout Surface s)
+{
+    // Its age: a spawned one's since it was made; a placed one is spread out and as old as the material says
+    bool spawned = (r.Flags & DECAL_SPAWNED) != 0u;
+    float age = spawned ? max(now - r.SpawnTime, 0.0) : S.PlacedAge;
+    float spread = spawned && S.SpreadTime > 0.0 ? saturate(age / S.SpreadTime) : 1.0;
+
+    // The thickness's gradient (a mip as the screen needs, at least the first: the texels' steps are no slope): the
+    // rim's slope, and how much the thickness changes from one pixel to the next
+    uint tw, th;
+    albedoTex.GetDimensions(tw, th);
+    float2 size = float2(tw, th);
+    float footprint = max(length(uvDx * size), length(uvDy * size));
+    float mip = max(log2(max(footprint, 1e-6)), 1.0);
+    float2 e = 1.5 * exp2(mip) / size;
+    float2 grad = float2(albedoTex.SampleLevel(Sampler, uv + float2(e.x, 0), mip).a - albedoTex.SampleLevel(Sampler, uv - float2(e.x, 0), mip).a,
+                         albedoTex.SampleLevel(Sampler, uv + float2(0, e.y), mip).a - albedoTex.SampleLevel(Sampler, uv - float2(0, e.y), mip).a)
+                  / (2.0 * e);
+    float perPixel = length(grad) * max(length(uvDx), length(uvDy));
+
+    // The thickness, and the level its edge has reached: from the thickest part out, quick at first and slower as it
+    // thins (the opacity's 1 at once, its 0 at SpreadTime). Read a mip and a half sharper than the screen asks: the edge
+    // is a level of a smooth field, and drawn from a coarse mip it came out a polygon. A liquid's edge is sharp: 3 % of
+    // the thickness wide, or a pixel where that is less
+    float thick = albedoTex.SampleGrad(Sampler, uv, uvDx * 0.35, uvDy * 0.35).a;
+    float level = 1.0 - sqrt(spread);
+    float cover = smoothstep(level - 0.5 * perPixel, level + max(0.03, 0.5 * perPixel), thick) * fade;
+    if (spawned && S.SnowFill > 0.0)
+        cover *= 1.0 - saturate((snowFallen - r.SpawnSnow) / S.SnowFill);
+    if (cover <= 0.001)
+        return;
+
+    // Dry: the thin parts first (a film a tenth as thick dries in half the time)
+    float dry = saturate(age / max(S.DryTime, 1.0) * lerp(2.0, 0.75, thick));
+
+    // The rim's slope per metre across the surface, × the depth of blood it stands for
+    float2 slope = grad * tileSize * sqrt(float2(invLen2.x, invLen2.z));
+    // Out of the blood, down its rim (the gradient points in, toward the thick)
+    float3 tilt = -(tangent * slope.x + bitangent * slope.y) * (S.BloodDepth * S.Meniscus * (1.0 - 0.7 * dry));
+
+    // Over what lies here already: the most covering one names the material
+    if (cover >= s.Blood.x)
+    {
+        s.BloodMaterial = r.MaterialId;
+        s.BloodTint = r.Tint;
+    }
+    float before = s.Blood.x;
+    float total = cover + before * (1.0 - cover);
+    float share = cover / max(total, 1e-4);
+    s.Blood = float4(total, lerp(s.Blood.y, thick, share), lerp(s.Blood.z, dry, share), 0.0);
+    s.BloodTilt = lerp(s.BloodTilt, tilt, share);
+
+    // Its level: where it is thick it fills the ground's relief (HeightOpacity), its surface standing BloodDepth × the
+    // thickness over the decal's plane (the screen-space displacement, as a puddle's water)
+    float aH = cover * smoothstep(0.0, S.ThickAt, thick) * S.HeightOpacity;
+    if (aH > 0.0)
+    {
+        float viewZ, h = S.BloodDepth * thick;
+        float2 surface = DisplacementFor(rel, axis, h, viewZ);
+        s.Displacement = lerp(s.Displacement, surface, aH);
+        s.Depth = lerp(s.Depth, viewZ - h, aH);
+    }
+}
+
+// The blood the decals left here (BloodLayer), laid over the surface after the weather: a red stain where thin, the
+// blood's own colour where thick, darker and browner as it dries; level and glossy where it is wet and thick (the
+// surface's own relief gone under it, a meniscus round its rim), dull once dried
+void ApplyBlood(float3 geo, uint surfaceClass, inout Surface s)
+{
+    Settings S = LoadDecalSettings(MaterialsIdx, s.BloodMaterial);
+    float cover = s.Blood.x, thick = s.Blood.y, dry = s.Blood.z;
+    float body = smoothstep(0.0, max(S.ThickAt, 0.01), thick);
+    // Soil and plants soak it up (the terrain, vegetation): it lies level only where it is thick, dull sooner, and never
+    // glossier than SoakedRoughness. Glossy as on stone, its 4 % sheen of the sky outshone so dark a red at a glance and
+    // splats on grass went mauve
+    bool soaks = surfaceClass == 1u || surfaceClass == 2u;
+    if (soaks)
+    {
+        body *= body;
+        dry = max(dry, 0.5 * (1.0 - body));
+    }
+
+    float3 stain = s.Albedo.rgb * S.ThinColor;
+    float3 colour = lerp(stain, S.Color * s.BloodTint, body);
+    // Drying, darker and browner; its thin edge darkest (the ring a drying stain leaves)
+    float ring = dry * (1.0 - smoothstep(0.0, 0.2, thick));
+    colour *= lerp(1.0, S.DryColor, dry) * (1.0 - 0.35 * ring);
+    s.Albedo.rgb = lerp(s.Albedo.rgb, colour, cover * S.AlbedoOpacity);
+
+    // The film's surface: level where thick and wet (the depth's normal: the surface without its normal map), its rim.
+    // Soaked into soil it keeps the ground's relief until it lies thick and fresh: flattened, an old splat on grass was
+    // one smooth plate catching the sky
+    float flat = cover * body * (soaks ? 1.0 - dry : 1.0 - 0.6 * dry);
+    s.Normal.xyz = normalize(lerp(s.Normal.xyz, geo, flat) + s.BloodTilt * cover);
+    // Soaked soil darkens as damp soil does, its sheen of the sky too (the ambient's occlusion): a dark red under the
+    // sky's sheen at a glance read as pale pink
+    if (soaks)
+        s.Data.b *= 1.0 - 0.5 * cover;
+
+    // Glossy while wet (a thin stain less so: the surface's own grain shows through), not metal
+    float rough = lerp(S.WetRoughness, S.DryRoughness, dry);
+    // Soaked in, thin or dried it is as rough as the soil it is in (any glossier, and its sheen at a glance washed so
+    // dark a red out to pale pink); thick and fresh no glossier than SoakedRoughness
+    if (soaks)
+        rough = lerp(max(s.Data.r, S.SoakedRoughness), max(rough, S.SoakedRoughness), body * (1.0 - dry));
+    s.Data.r = lerp(s.Data.r, rough, cover * lerp(0.6, 1.0, body));
+    s.Data.g *= 1.0 - cover * body;
+}
+
 // One decal at this pixel: into its box, its receivers, its fades, its material, then its modes on the surface
 void ApplyDecal(uint i, float3 rel, float3 geo, float3 dx, float3 dy, uint surfaceClass, float rain, float puddleFill,
-    float snowFallen, inout Surface s)
+    float snowFallen, float now, inout Surface s)
 {
     StructuredBuffer<uint2> sorted = ResourceDescriptorHeap[SortedIdx];
     uint2 entry = sorted[i];
@@ -390,6 +509,13 @@ void ApplyDecal(uint i, float3 rel, float3 geo, float3 dx, float3 dy, uint surfa
         s.Print = max(s.Print, depth * strength);
         s.PrintDepth = max(s.PrintDepth, S.PrintDepth * depth * strength);
         s.PrintTilt += (tangent * pslope.x + bitangent * pslope.y) * (S.PrintDepth * S.NormalStrength * strength);
+        return;
+    }
+
+    if (S.Blood)
+    {
+        BloodLayer(r, S, albedoTex, uv, uvDx, uvDy, tileSize, invLen2, tangent, bitangent, axis, fade, rel, now,
+                   snowFallen, s);
         return;
     }
 
@@ -989,6 +1115,10 @@ void CSDecals(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : S
     s.Print = 0.0;
     s.PrintDepth = 0.0;
     s.PrintTilt = 0.0;
+    s.Blood = 0.0;
+    s.BloodTilt = 0.0;
+    s.BloodTint = 1.0;
+    s.BloodMaterial = 0u;
     Surface before = s;
 
     // A mesh that follows a frame (a ship, a cart): the weather's pattern on it and its cover ride with it. Its transform
@@ -1025,7 +1155,7 @@ void CSDecals(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : S
                 uint b = firstbitlow(bits);
                 bits &= bits - 1u;
                 ApplyDecal(w2 * 32u + b, rel, geo, dx, dy, surfaceClass, f.Rain * open, f.PuddleFill * open,
-                           f.SnowFallen, s);
+                           f.SnowFallen, f.Time, s);
             }
         }
     }
@@ -1062,6 +1192,9 @@ void CSDecals(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : S
         }
         ApplyWeather(f, rel, largeN, surfaceClass, open, snowHere, NormalVariance(gtid.xy, before.Normal.xyz), hull, space, s);
     }
+    // Blood lies on whatever the weather left (snow, wet stone)
+    if (s.Blood.x > 0.0)
+        ApplyBlood(geo, surfaceClass, s);
 
     if (any(s.Albedo != before.Albedo))
         albedoUav[px] = s.Albedo;

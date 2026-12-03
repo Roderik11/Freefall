@@ -45,16 +45,26 @@ namespace Freefall.Graph
             return captured;
         }
 
-        /// <summary>Read each captured graph back with the new build's types. Returns how many came back.</summary>
+        /// <summary>How many graphs the last <see cref="Restore"/> sent to run again: those with a node of a changed type.</summary>
+        public int Rerun { get; private set; }
+
+        /// <summary>Read each captured graph back with the new build's types. Returns how many came back. Only a graph
+        /// with a node whose type changed (<see cref="ScriptReload.Changed"/>) is announced (GraphChanged), so only its
+        /// PCG components run again: announcing every one re-dressed and re-planted the whole world for any script save.</summary>
         public int Restore()
         {
             int restored = 0;
+            Rerun = 0;
             foreach (var (graph, yaml) in _graphs)
             {
                 if (NativeImporter.LoadInto(graph, yaml, Engine.Assets))
                 {
                     restored++;
-                    MessageDispatcher.Send(EngineMsg.GraphChanged, graph);
+                    if (graph.Nodes.Any(n => n != null && ScriptReload.Changed(n.GetType())))
+                    {
+                        Rerun++;
+                        MessageDispatcher.Send(EngineMsg.GraphChanged, graph);
+                    }
                 }
                 else
                     Debug.LogWarning("ScriptReload", $"Graph '{graph.Name}' could not be read back after the reload");
