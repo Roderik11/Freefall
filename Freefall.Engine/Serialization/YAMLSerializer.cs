@@ -457,6 +457,15 @@ namespace Freefall.Serialization
                                 continue;
                             }
 
+                            // Not in this process (a [ClientOnly] component on a dedicated server): skipped before its
+                            // constructor and before any of its asset references is stubbed or loaded. A recording replays
+                            // only what the parse kept, so prefab templates leave it out too.
+                            if (!Engine.RunsHere(type))
+                            {
+                                SkipToDocumentEnd(ref parser);
+                                continue;
+                            }
+
                             var fields = Reflector.GetMapping(type);
                             var instance = Activator.CreateInstance(type);
                             Track(instance);

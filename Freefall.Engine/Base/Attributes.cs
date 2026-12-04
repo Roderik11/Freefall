@@ -6,6 +6,18 @@ namespace Freefall
     public sealed class UpdateInEditorAttribute : Attribute { }
 
     /// <summary>
+    /// Only a client has this: what draws or sounds. A dedicated server (<see cref="Engine.IsClient"/> false) does not
+    /// deserialize a component of this type (its asset references are never loaded) and does not run a system of it
+    /// (the system exists, so others may name it, but it never updates). Inherited by subclasses.
+    /// </summary>
+    [AttributeUsage(AttributeTargets.Class, Inherited = true)]
+    public sealed class ClientOnlyAttribute : Attribute { }
+
+    /// <summary>Only a dedicated server has this: a client neither deserializes the component nor runs the system.</summary>
+    [AttributeUsage(AttributeTargets.Class, Inherited = true)]
+    public sealed class ServerOnlyAttribute : Attribute { }
+
+    /// <summary>
     /// The <see cref="Base.SystemGroup"/> a system is updated by. Without it a system lands in
     /// <see cref="Base.UpdateGroup"/>.
     /// </summary>

@@ -32,8 +32,13 @@ namespace Freefall.Base
 
         internal bool RunsInEditor;
 
-        // Defined in a script assembly (collectible): what its Update throws is reported and the frame goes on
-        // (CallbackErrors). An engine system's is left to crash, since one stopped half-way can leave a frame's GPU work half-made.
+        // False for a [ClientOnly] system on a dedicated server (Engine.RunsHere): it exists, so others can name it in
+        // UpdateBefore/After and Systems.Get, but it never updates
+        internal bool RunsHere = true;
+
+        // Defined outside the engine (the project's scripts, collectible in the editor, loaded as a plain DLL by the player
+        // and the server): what its Update throws is reported and the frame goes on (CallbackErrors). An engine system's is
+        // left to crash, since one stopped half-way can leave a frame's GPU work half-made.
         internal bool FromScript;
 
         /// <summary>Called once on the main thread after every system of the same batch exists.</summary>
@@ -75,7 +80,9 @@ namespace Freefall.Base
         internal void Add(EntitySystem system)
         {
             system.Group = this;
-            system.FromScript = system.GetType().Assembly.IsCollectible;
+            // Not IsCollectible: the player and the server load the scripts with Assembly.LoadFrom, and one exception in a
+            // script system ended the game there while the editor only logged it
+            system.FromScript = system.GetType().Assembly != typeof(EntitySystem).Assembly;
             _systems.Add(system);
             _sortDirty = true;
         }
@@ -95,7 +102,7 @@ namespace Freefall.Base
             for (int i = 0; i < _systems.Count; i++)
             {
                 var system = _systems[i];
-                if (!system.Enabled || (editor && !system.RunsInEditor)) continue;
+                if (!system.Enabled || !system.RunsHere || (editor && !system.RunsInEditor)) continue;
 
                 using var _ = system.Marker.Auto();
                 if (!system.FromScript)

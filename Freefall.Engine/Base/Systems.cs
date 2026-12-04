@@ -88,6 +88,13 @@ namespace Freefall.Base
             Run(UpdateGroup);
         }
 
+        /// <summary>
+        /// Create the systems of every assembly registered so far, now. A client gets them in time through
+        /// <see cref="RunDraw"/> during a load's frames; a dedicated server draws nothing and updates nothing while it
+        /// loads, so it calls this before its first load (systems such as the population's join a load from Initialize).
+        /// </summary>
+        public static void CreatePending() => ProcessPending();
+
         /// <summary>Once per rendered view, from the renderer.</summary>
         public static void RunDraw()
         {
@@ -130,6 +137,7 @@ namespace Freefall.Base
                     {
                         var system = (EntitySystem)Activator.CreateInstance(type)!;
                         system.RunsInEditor = system is SystemGroup || type.IsDefined(typeof(UpdateInEditorAttribute), false);
+                        system.RunsHere = system is SystemGroup || Engine.RunsHere(type);
                         _systems[type] = system;
                         created.Add(system);
                         if (system is ISceneGizmo gizmo) _gizmos.Add(gizmo);

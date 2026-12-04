@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The dedicated server of a published Freefall game: a console exe beside the game's Data/ (packs + manifest) and
+       FreefallScripts.dll, with a GPU device and no window (SERVER_PLAN.md). References the engine only. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <RootNamespace>Freefall.Server</RootNamespace>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\Squid\Squid.csproj" />
+    <ProjectReference Include="..\Freefall.Engine\Freefall.Engine.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="PhysX.Net" Version="5.0.1-release4" GeneratePathProperty="true" />
+  </ItemGroup>
+
+  <!-- PhysX's native DLLs next to the exe, as for the player -->
+  <Import Project="$(PkgPhysX_Net)\lib\RuntimeFiles.targets" Condition="'$(PkgPhysX_Net)' != ''" />
+
+</Project>

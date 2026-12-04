@@ -255,6 +255,65 @@ namespace Freefall
         public static bool DebugKeys { get; set; } = true;
 
         /// <summary>
+        /// This process draws and sounds: the editor and the player. False only in a dedicated server
+        /// (<see cref="InitializeServer"/>), which skips every <see cref="ClientOnlyAttribute"/> type.
+        /// </summary>
+        public static bool IsClient { get; private set; } = true;
+
+        /// <summary>
+        /// This process decides the world: true in a dedicated server and, until there is a network, in the editor and the
+        /// player, which are their own server. False only in a client connected to a server.
+        /// </summary>
+        public static bool IsServer { get; private set; } = true;
+
+        private static readonly ConcurrentDictionary<Type, bool> _runsHere = new();
+
+        /// <summary>
+        /// Whether this process has a component or system of <paramref name="type"/>: false for a
+        /// <see cref="ClientOnlyAttribute"/> type on a server, and a <see cref="ServerOnlyAttribute"/> one on a client.
+        /// </summary>
+        public static bool RunsHere(Type type)
+        {
+            if (IsClient && IsServer) return true;
+            return _runsHere.GetOrAdd(type, static t =>
+                !(!IsClient && t.IsDefined(typeof(ClientOnlyAttribute), true)) &&
+                !(!IsServer && t.IsDefined(typeof(ServerOnlyAttribute), true)));
+        }
+
+        /// <summary>
+        /// A dedicated server: a GPU device for compute work (the sea's FFT that ships float on), assets, physics. No
+        /// window, no view, no input, no audio: nothing draws, so material textures are never read
+        /// (<see cref="Graphics.OnDemandTextures"/>). GPU work recorded for the tick runs in <see cref="Graphics.ComputeFrame"/>.
+        /// </summary>
+        public static void InitializeServer()
+        {
+            MainThreadId = Environment.CurrentManagedThreadId;
+            IsClient = false;
+            IsServer = true;
+            IsEditor = false;
+            HostedByEditor = false;
+            Graphics.ShaderHotReload.Enabled = false;
+            DebugKeys = false;
+
+            Kernel32.timeBeginPeriod(1);
+            RootDirectory = AppContext.BaseDirectory;
+
+            Device = new GraphicsDevice();
+            TransformBuffer.Initialize(Device);
+            PointLightBuffer.Initialize(Device);
+            DecalBuffer.Initialize(Device);
+
+            var streaming = new StreamingManager(Device);
+            Assets = new AssetManager(Device);
+
+            Freefall.Assets.InternalAssets.Initialize(Device);
+            Freefall.Assets.InternalAssets.Register(Assets);
+
+            Debug.LogAlways("[Engine] Initialized (dedicated server)");
+            PhysicsWorld.Initialize();
+        }
+
+        /// <summary>
         /// Initialize the engine with an external window handle. The caller owns the window and is responsible for
         /// resize events. <paramref name="editor"/> false is a published game (the player): game code runs
         /// (<see cref="IsEditor"/> false), no debug keys, shaders only from the build output with nothing watched.
@@ -511,6 +570,10 @@ namespace Freefall
                     }
                 }
             }
+
+            // No view drew this tick (a dedicated server): the GPU work recorded for it runs on a list of its own
+            if (!IsClient)
+                Graphics.ComputeFrame.Run(Device);
 
             CommandBuffer.Clear();
 
