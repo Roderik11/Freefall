@@ -31,6 +31,11 @@ namespace Freefall.Graphics
         public int MaterialSlot;  // Index into MeshRenderer.Materials[]
         public BoundingBox BoundingBox;
         public Vector4 BoundingSphere; // Local-space bounding sphere (center.xyz, radius)
+        /// <summary>
+        /// Geometry for physics only (the model file names it a collision mesh: ModelImporter.IsCollisionPart), never
+        /// drawn. A mesh that has any is cooked from those alone, not from what it draws (MeshPacker v10+).
+        /// </summary>
+        public bool Collision;
 
     }
 
@@ -338,6 +343,8 @@ namespace Freefall.Graphics
         private VertexBufferView _uvView;
         private ID3D12Resource? _tanBuffer;
         private ID3D12Resource? _pushNormBuffer;
+        private ID3D12Resource? _windBuffer;
+        private ID3D12Resource? _windBranchBuffer;
 
         private int _vertexCount;
         private ID3D12Resource _indexBuffer = null!;
@@ -353,8 +360,12 @@ namespace Freefall.Graphics
         /// <summary>The push normals (<see cref="ComputePushNormals"/>): what the screen-space displacement pushes a
         /// vertex's height along (gbuffer.fx). 0 = none: it pushes along the vertex normal.</summary>
         public uint PushNormBufferIndex { get; internal set; }
+        /// <summary>Baked wind per vertex (<see cref="MeshData.Wind"/>, tree_wind.hlsli). 0 = none: the shaders' wind by place.</summary>
+        public uint WindBufferIndex { get; internal set; }
+        /// <summary>The branches the baked wind's vertices ride (<see cref="MeshData.WindBranches"/>). 0 with <see cref="WindBufferIndex"/>.</summary>
+        public uint WindBranchBufferIndex { get; internal set; }
         public uint IndexBufferIndex { get; internal set; }
-        
+
         public BoundingBox BoundingBox { get; set; }
         
         // CPU-side data retained for physics cooking
@@ -503,17 +514,21 @@ namespace Freefall.Graphics
         // Any thread: reads only what it is given
         private static System.IO.MemoryStream Cook(PhysX.Cooking cooking, Vector3[] positions, uint[] indices, MeshPart[] parts, int[]? lodFirst)
         {
-            // Coarser LODs would collide as more surfaces just inside the first: cook LOD 0 and the parts
-            // outside the LOD chain (collision parts too), not the parts that only lower LODs draw.
+            // A mesh with collision parts collides as those alone: what it draws may be far finer than anything should
+            // stop on (a tree's leaf cards and twigs; its collision mesh is the trunk and the thick limbs). Otherwise:
+            // coarser LODs would collide as more surfaces just inside the first, so cook LOD 0 and the parts outside
+            // the LOD chain, not the parts that only lower LODs draw.
+            bool collisionOnly = System.Array.Exists(parts, p => p.Collision);
             int[] triangles;
-            if (lodFirst == null)
+            if (lodFirst == null && !collisionOnly)
                 triangles = System.Array.ConvertAll(indices, i => (int)i);
             else
             {
                 var list = new List<int>(indices.Length);
                 for (int p = 0; p < parts.Length; p++)
                 {
-                    if (p < lodFirst.Length && lodFirst[p] > 0) continue;
+                    if (collisionOnly ? !parts[p].Collision : lodFirst != null && p < lodFirst.Length && lodFirst[p] > 0)
+                        continue;
                     var part = parts[p];
                     int end = Math.Min(part.BaseIndex + part.NumIndices, indices.Length);
                     for (int i = part.BaseIndex; i < end; i++)
@@ -558,6 +573,10 @@ namespace Freefall.Graphics
                 foreach (var part in MeshParts)
                     h = ((h ^ (ulong)(uint)part.BaseIndex) * 1099511628211UL ^ (ulong)(uint)part.NumIndices ^ ((ulong)(uint)part.BaseVertex << 32)) * 1099511628211UL;
             }
+            // Which parts are collision parts (the cook takes those alone)
+            foreach (var part in MeshParts)
+                if (part.Collision)
+                    h = ((h ^ (ulong)(uint)part.BaseIndex) * 1099511628211UL ^ 0xC011u) * 1099511628211UL;
             return h;
         }
 
@@ -581,6 +600,7 @@ namespace Freefall.Graphics
         public Mesh(GraphicsDevice device, MeshData data)
         {
             CreateBuffers(device, data.Positions, data.Normals, data.Tangents, data.UVs, data.Indices, PushNormalsOf(data));
+            CreateWindBuffers(device, data, streamed: false);
             MeshParts.AddRange(data.Parts);
             _partFlags = PartFlagsOf(data);
             BoundingBox = data.BoundingBox;
@@ -623,6 +643,7 @@ namespace Freefall.Graphics
             // So we can reuse CreateBuffers but we need to CHANGE it to NOT do the CopyQueueWait.
             
             mesh.CreateBuffersAsync(device, data.Positions, data.Normals, data.Tangents, data.UVs, data.Indices, PushNormalsOf(data));
+            mesh.CreateWindBuffers(device, data, streamed: true);
 
             // Bone weights?
             if (data.BoneWeights != null && data.BoneWeights.Length > 0)
@@ -692,6 +713,38 @@ namespace Freefall.Graphics
             }
         }
         
+        /// <summary>
+        /// The baked wind's two buffers (<see cref="MeshData.Wind"/>, <see cref="MeshData.WindBranches"/>), when the mesh
+        /// has them and one per vertex: uploaded through the streaming manager as the other buffers of a streamed mesh,
+        /// else at once.
+        /// </summary>
+        private void CreateWindBuffers(GraphicsDevice device, MeshData data, bool streamed)
+        {
+            var wind = data.Wind;
+            var branches = data.WindBranches;
+            if (wind == null || wind.Length != data.Positions.Length || branches is not { Length: > 0 })
+                return;
+
+            if (streamed)
+            {
+                _windBuffer = device.CreateDefaultBuffer(wind.Length * 16, ResourceFlags.None);
+                _windBranchBuffer = device.CreateDefaultBuffer(branches.Length * 32, ResourceFlags.None);
+                StreamingManager.Instance.EnqueueBufferUpload(_windBuffer, wind);
+                StreamingManager.Instance.EnqueueBufferUpload(_windBranchBuffer, branches);
+            }
+            else
+            {
+                using var uploads = new BufferUploads(device);
+                _windBuffer = uploads.Create(wind);
+                _windBranchBuffer = uploads.Create(branches);
+            }
+
+            WindBufferIndex = device.AllocateBindlessIndex();
+            CreateStructuredBufferSRV(device, _windBuffer, (uint)wind.Length, 16, WindBufferIndex);
+            WindBranchBufferIndex = device.AllocateBindlessIndex();
+            CreateStructuredBufferSRV(device, _windBranchBuffer, (uint)branches.Length, 32, WindBranchBufferIndex);
+        }
+
         private static readonly ProfilerMarker _pushNormalsMarker = ProfilerMarker.Get("Push normals");
 
         /// <summary>
@@ -963,6 +1016,8 @@ namespace Freefall.Graphics
             (_uvBuffer, source._uvBuffer) = (source._uvBuffer, _uvBuffer);
             (_tanBuffer, source._tanBuffer) = (source._tanBuffer, _tanBuffer);
             (_pushNormBuffer, source._pushNormBuffer) = (source._pushNormBuffer, _pushNormBuffer);
+            (_windBuffer, source._windBuffer) = (source._windBuffer, _windBuffer);
+            (_windBranchBuffer, source._windBranchBuffer) = (source._windBranchBuffer, _windBranchBuffer);
             (_indexBuffer, source._indexBuffer) = (source._indexBuffer, _indexBuffer);
             (_boneWeightBuffer, source._boneWeightBuffer) = (source._boneWeightBuffer, _boneWeightBuffer);
             (_posView, source._posView) = (source._posView, _posView);
@@ -976,6 +1031,8 @@ namespace Freefall.Graphics
             (UVBufferIndex, source.UVBufferIndex) = (source.UVBufferIndex, UVBufferIndex);
             (TanBufferIndex, source.TanBufferIndex) = (source.TanBufferIndex, TanBufferIndex);
             (PushNormBufferIndex, source.PushNormBufferIndex) = (source.PushNormBufferIndex, PushNormBufferIndex);
+            (WindBufferIndex, source.WindBufferIndex) = (source.WindBufferIndex, WindBufferIndex);
+            (WindBranchBufferIndex, source.WindBranchBufferIndex) = (source.WindBranchBufferIndex, WindBranchBufferIndex);
             (IndexBufferIndex, source.IndexBufferIndex) = (source.IndexBufferIndex, IndexBufferIndex);
             (BoneWeightBufferIndex, source.BoneWeightBufferIndex) = (source.BoneWeightBufferIndex, BoneWeightBufferIndex);
 
@@ -1175,6 +1232,8 @@ namespace Freefall.Graphics
             _boneWeightBuffer?.Dispose();
             _tanBuffer?.Dispose();
             _pushNormBuffer?.Dispose();
+            _windBuffer?.Dispose();
+            _windBranchBuffer?.Dispose();
 
             // Release bindless descriptor slots
             if (device != null)
@@ -1186,6 +1245,8 @@ namespace Freefall.Graphics
                 if (BoneWeightBufferIndex > 0) device.ReleaseBindlessIndex(BoneWeightBufferIndex);
                 if (TanBufferIndex > 0) device.ReleaseBindlessIndex(TanBufferIndex);
                 if (PushNormBufferIndex > 0) device.ReleaseBindlessIndex(PushNormBufferIndex);
+                if (WindBufferIndex > 0) device.ReleaseBindlessIndex(WindBufferIndex);
+                if (WindBranchBufferIndex > 0) device.ReleaseBindlessIndex(WindBranchBufferIndex);
             }
         }
 

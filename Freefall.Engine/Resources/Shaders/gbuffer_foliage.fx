@@ -31,10 +31,18 @@ cbuffer PushConstants : register(b3)
 };
 
 #include "common.fx"
+#include "tree_wind.hlsli"
 // @RenderState(RenderTargets=6, CullMode=None, LodFade=true, MotionVectors=true, Far=Foliage)
 
 // 1 = trees take their crown's normal from the mesh, 0 = the old dome out of the tree's base (VS, DomeNormal)
 #define FOLIAGE_MESH_NORMALS 1
+
+// How hard the leaves' own normals (the atlas's normal map) bend the crown's normal: 0 = not at all (PS). And while
+// trying it: 1 = only on the right half of the screen, so one frame holds both (2026-12-04, the user: "why arent we
+// using normals maps on leaves?")
+#define LEAF_NORMALS 0
+#define LEAF_NORMALS_STRENGTH 1.0
+#define LEAF_NORMALS_SPLIT 0
 
 // A leaf card's shade level (common.fx CROWN_SHADE_*): its light here, and its snow (common.fx SnowShadeFlag, read by
 // decals_cs.hlsl) where its part carries levels (MESH_SHADE_LEVELS)
@@ -105,12 +113,23 @@ float3 WindDisplacement(float3 worldPos, float3 localPos, float3 origin)
     return WindDisplacementIn(worldPos, localPos, origin, WindPush(origin.xz), WindNow());
 }
 
+// A leaf's world position in a frame's wind: its branches and card where the mesh has baked wind (tree_wind.hlsli),
+// else the tree's bend and the clumps' flutter above
+float3 FoliageWindIn(MeshPartEntry part, uint vertexID, float3 pos, row_major matrix World, float push, WindFrame w)
+{
+    if (TREE_WIND_BAKED && part.WindBufferIdx != 0u)
+        return TreeWindWorld(part, vertexID, pos, World, push, w);
+    precise float3 rest = mul(float4(pos, 1.0f), World).xyz;
+    precise float3 world = rest + WindDisplacementIn(rest, pos, float3(World._41, World._42, World._43), push, w);
+    return world;
+}
+
 // World position with the wind, and clip position. Shared by VS and VS_Depth: the depth pre-pass and the Shade pass
 // (Equal depth test) must give bit-identical depth, so the arithmetic is precise.
-void FoliagePosition(float3 pos, row_major matrix World, out float4 worldPos, out float4 clipPos)
+void FoliagePosition(MeshPartEntry part, uint vertexID, float3 pos, row_major matrix World, out float4 worldPos, out float4 clipPos)
 {
-    precise float4 wp = mul(float4(pos, 1.0f), World);
-    wp.xyz += WindDisplacement(wp.xyz, pos, float3(World._41, World._42, World._43));
+    float2 origin = float2(World._41, World._43);
+    precise float4 wp = float4(FoliageWindIn(part, vertexID, pos, World, WindPush(origin), WindNow()), 1.0f);
     precise float4 cp = mul(mul(wp, View), Projection);
     worldPos = wp;
     clipPos = cp;
@@ -144,17 +163,16 @@ VSOutput VS(uint primitiveVertexID : SV_VertexID, uint instanceID : SV_InstanceI
     float3 norm = normals[vertexID];
     float2 uv = uvs[vertexID];
 
-    // Wind: the tree's bend plus the leaves' flutter (identical in VS_Shadow)
+    // Wind: the tree's bend plus the leaves' flutter, or its baked branches (identical in VS_Depth and VS_Shadow)
     float4 worldPos;
-    FoliagePosition(pos, World, worldPos, output.Position);
+    FoliagePosition(part, vertexID, pos, World, worldPos, output.Position);
 
     output.WorldPos = worldPos;
 
     // Where the leaf was last frame: last frame's transform and wind (this frame's push, common.fx GrassSwayIn)
     row_major matrix prevWorld = PrevWorldMatrix(desc.TransformSlot, World);
     float3 prevOrigin = float3(prevWorld._41, prevWorld._42, prevWorld._43);
-    float3 prevRest = mul(float4(pos, 1.0f), prevWorld).xyz;
-    float3 prevPos = prevRest + WindDisplacementIn(prevRest, pos, prevOrigin, WindPush(prevOrigin.xz), WindBefore());
+    float3 prevPos = FoliageWindIn(part, vertexID, pos, prevWorld, WindPush(prevOrigin.xz), WindBefore());
     output.MotionNow = MotionClip(worldPos.xyz);
     output.MotionBefore = PrevMotionClip(prevPos);
 
@@ -238,6 +256,32 @@ PSOutput PS(VSOutput input, bool isFrontFace : SV_IsFrontFace)
     bool fakeVolume = mat.NormalIdx == 0;
     float3 N = normalize(fakeVolume ? input.Normal : input.DomeNormal);
 
+#if LEAF_NORMALS
+    // The leaves' own normals (the atlas's: each leaf and shoot of the spray as rendered from above, in the card's
+    // tangent space, green up the spray) bend the crown's normal by how each leaf leans across its card, so every leaf
+    // catches the light of its own tilt while the crown keeps its lit and shaded sides. The card's frame comes from the
+    // screen derivatives (the mesh carries the crown's normal, not the card's): the gradients of u and of v over its
+    // plane, which stay right through a mirrored cell (flip) and on either side of the card.
+    if (!fakeVolume && (!LEAF_NORMALS_SPLIT || input.Position.x > ViewportSize.x * 0.5))
+    {
+        float3 dp1 = ddx(input.WorldPos.xyz), dp2 = ddy(input.WorldPos.xyz);
+        float2 duv1 = ddx(input.TexCoord), duv2 = ddy(input.TexCoord);
+        float3 plane = cross(dp1, dp2);
+        if (dot(plane, plane) > 1e-20)
+        {
+            plane = normalize(plane);
+            float3 dp2perp = cross(dp2, plane), dp1perp = cross(plane, dp1);
+            float3 T = dp2perp * duv1.x + dp1perp * duv2.x;      // along u
+            float3 B = dp2perp * duv1.y + dp1perp * duv2.y;      // along the texture's v: down the cell
+            Texture2D leafNormals = ResourceDescriptorHeap[NonUniformResourceIndex(mat.NormalIdx)];
+            float2 lean = leafNormals.Sample(Sampler, input.TexCoord).rg * 2.0 - 1.0;
+            lean.y = -lean.y;                                    // green is up the cell, B down it
+            float3 tilt = T * rsqrt(max(dot(T, T), 1e-20)) * lean.x + B * rsqrt(max(dot(B, B), 1e-20)) * lean.y;
+            N = normalize(N + tilt * LEAF_NORMALS_STRENGTH);
+        }
+    }
+#endif
+
     // Subsurface scattering hint: store translucency in albedo alpha
     // The directional light shader can use this for wrap lighting
     float translucency = 0.0;
@@ -307,7 +351,7 @@ DepthVSOutput VS_Depth(uint primitiveVertexID : SV_VertexID, uint instanceID : S
     row_major matrix World = globalTransforms[desc.TransformSlot];
 
     float4 worldPos;
-    FoliagePosition(positions[vertexID], World, worldPos, output.Position);
+    FoliagePosition(part, vertexID, positions[vertexID], World, worldPos, output.Position);
     output.TexCoord = uvs[vertexID];
     output.TexCoord.y = 1 - output.TexCoord.y;
     output.MaterialID = desc.MaterialId;
@@ -364,10 +408,9 @@ ShadowVSOutput ShadowVertex(uint primitiveVertexID, uint instanceID, bool local)
     row_major matrix World = globalTransforms[desc.TransformSlot];
 
     float3 pos = positions[vertexID];
-    float4 worldPos = mul(float4(pos, 1.0f), World);
 
     // Match wind displacement from VS (it used a different weight here once: shadows moved unlike the leaves)
-    worldPos.xyz += WindDisplacement(worldPos.xyz, pos.xyz, float3(World._41, World._42, World._43));
+    float4 worldPos = float4(FoliageWindIn(part, vertexID, pos, World, WindPush(float2(World._41, World._43)), WindNow()), 1.0f);
 
     output.Position = ShadowClipPosition(worldPos, view, local, CascadeBufferSRVIdx, output.RTIndex, output.ClipDistance);
     output.TexCoord = uvs[vertexID];

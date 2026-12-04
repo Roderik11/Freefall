@@ -31,6 +31,7 @@ cbuffer PushConstants : register(b3)
 };
 
 #include "common.fx"
+#include "tree_wind.hlsli"
 // @RenderState(RenderTargets=6, LodFade=true, MotionVectors=true)
 
 // Trunk/Branch GBuffer shader — based on gbuffer.fx with:
@@ -102,16 +103,14 @@ VSOutput VS(uint primitiveVertexID : SV_VertexID, uint instanceID : SV_InstanceI
     float3 norm = normals[vertexID];
     float2 uv = uvs[vertexID];
 
-    float4 worldPos = mul(float4(pos, 1.0f), World);
-    
-    // Trunk sway — stronger at height, zero at base
-    // The whole tree bends about its base in the scene wind (TreeSway, common.fx); foliage rides the same bend
-    worldPos.xyz += TreeSway(worldPos.xyz, float3(World._41, World._42, World._43));
+    // The whole tree bends about its base in the scene wind (TreeSway, common.fx); foliage rides the same bend. Where
+    // the mesh has baked wind its limbs swing on that bend too, as the leaves on them do (tree_wind.hlsli)
+    float4 worldPos = float4(TreeWindWorld(part, vertexID, pos, World, WindPush(float2(World._41, World._43)), WindNow()), 1.0f);
 
     // Where it was last frame: last frame's transform and wind (this frame's push, common.fx TreeSwayedBefore)
     row_major matrix prevWorld = PrevWorldMatrix(desc.TransformSlot, World);
     float3 prevOrigin = float3(prevWorld._41, prevWorld._42, prevWorld._43);
-    float3 prevPos = TreeSwayedBefore(mul(float4(pos, 1.0f), prevWorld).xyz, prevOrigin, WindPush(prevOrigin.xz));
+    float3 prevPos = TreeWindWorld(part, vertexID, pos, prevWorld, WindPush(prevOrigin.xz), WindBefore());
     output.MotionNow = MotionClip(worldPos.xyz);
     output.MotionBefore = PrevMotionClip(prevPos);
 
@@ -279,9 +278,8 @@ ShadowVSOutput ShadowVertex(uint primitiveVertexID, uint instanceID, bool local)
     row_major matrix World = globalTransforms[desc.TransformSlot];
 
     float3 pos = positions[vertexID];
-    float4 worldPos = mul(float4(pos, 1.0f), World);
-    // The whole tree bends about its base in the scene wind (TreeSway, common.fx); foliage rides the same bend
-    worldPos.xyz += TreeSway(worldPos.xyz, float3(World._41, World._42, World._43));
+    // The whole tree bends about its base in the scene wind (TreeSway, common.fx), its limbs swing where it has baked wind
+    float4 worldPos = float4(TreeWindWorld(part, vertexID, pos, World, WindPush(float2(World._41, World._43)), WindNow()), 1.0f);
 
     output.Position = ShadowClipPosition(worldPos, view, local, CascadeBufferSRVIdx, output.RTIndex, output.ClipDistance);
     output.TexCoord = uvs[vertexID];

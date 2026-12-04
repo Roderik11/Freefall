@@ -184,7 +184,7 @@ struct InstanceRange
     uint Reserved;         // Padding for 16-byte alignment
 };
 
-// MeshRegistry entry - matches C# MeshPartEntry exactly (72 bytes = 18 uints)
+// MeshRegistry entry - matches C# MeshPartEntry exactly (80 bytes = 20 uints)
 struct MeshPartEntry
 {
     uint PosBufferIdx;
@@ -204,6 +204,8 @@ struct MeshPartEntry
     uint IndexBufferBytes;
     uint CullBone;              // a skinned part's bone with most of its vertices + 1, 0 = none (SkinnedCentre)
     uint Flags;                 // MESH_* bits (common.fx, MeshRegistry.MeshFlags)
+    uint WindBufferIdx;         // baked wind (tree_wind.hlsli): 0 = none
+    uint WindBranchBufferIdx;
 };
 
 // LOD chain data per mesh part - matches C# MeshRegistry.MeshPartLod exactly (32 bytes).

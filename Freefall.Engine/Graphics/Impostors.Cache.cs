@@ -37,8 +37,10 @@ namespace Freefall.Graphics
         // 4: as 2; 5: a file says what it was captured from (CacheInputs), for a build's scan; 6: a plant's occlusion is
         // its own in full times a part of its sky share (PlantSkyShare), where the draw took half of the product; 7: all
         // captured again after StreamingManager.Flush waited for the batch before the last (a version 6 atlas could
-        // hold a material's pending texture in place of its own: Beech_A had no leaves)
-        private const int CacheVersion = 7;
+        // hold a material's pending texture in place of its own: Beech_A had no leaves); 8: all captured again after the
+        // trees' reimport with a collision part in front of their parts captured them from a stale PrefabShapes (every
+        // part a neighbour's material: whole forests stood bare past their impostors' hand-over, 2026-12-04)
+        private const int CacheVersion = 8;
 
         private const int CacheMagic = 0x31504D49;   // "IMP1"
 

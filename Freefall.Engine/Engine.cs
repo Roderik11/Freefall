@@ -30,7 +30,8 @@ namespace Freefall
         private static IXAudio2MasteringVoice _masteringVoice;
 
         /// <summary>
-        /// The loudness of everything the game plays, 0..1 (its options' master volume): the mastering voice's volume.
+        /// How loud everything the game plays is, as a gain 0..1: the mastering voice's volume. A game's options slider
+        /// maps onto it by loudness, not linearly (the project's PlayerOptions.Gain).
         /// </summary>
         public static float MasterVolume
         {

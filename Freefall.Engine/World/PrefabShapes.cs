@@ -123,6 +123,28 @@ namespace Freefall.World
             return renderers;
         }
 
+        // What was read of a prefab names its meshes' parts by index. Nothing forgot it before 2026-12-04: when a reimport
+        // put a part before the others (a tree's collision part), every part took the material of the one before it, the
+        // impostors captured then drew a tree's wood alone or nothing, and those captures were cached as current. So a
+        // prefab is read again after any reload of it or of a mesh it draws, and its impostor is captured again.
+        static PrefabShapes()
+        {
+            Mesh.DrawPartsChanged += mesh =>
+            {
+                foreach (var prefab in s_renderers.Where(kv => kv.Value.Any(r => r.Mesh == mesh)).Select(kv => kv.Key).ToArray())
+                {
+                    Forget(prefab);
+                    Impostors.Forget(prefab);
+                }
+            };
+            MessageDispatcher.AddListener("AssetReloaded", msg =>
+            {
+                if (msg.Data is not Prefab prefab) return;
+                Forget(prefab);
+                Impostors.Forget(prefab);
+            });
+        }
+
         /// <summary>Forget what was read of a prefab (it was reimported).</summary>
         public static void Forget(Prefab prefab)
         {

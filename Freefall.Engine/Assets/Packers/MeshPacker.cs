@@ -17,7 +17,7 @@ namespace Freefall.Graphics
     [AssetPacker(".mesh")]
     public class MeshPacker : AssetPacker<MeshData>
     {
-        public override int Version => 8;
+        public override int Version => 10;
 
         public override void Pack(BinaryWriter w, MeshData data)
         {
@@ -51,6 +51,7 @@ namespace Freefall.Graphics
                     w.Write(part.BoundingBox.Min);
                     w.Write(part.BoundingBox.Max);
                     w.Write(part.BoundingSphere);
+                    w.Write(part.Collision);                    // v10+
                 }
             }
 
@@ -94,6 +95,20 @@ namespace Freefall.Graphics
             {
                 foreach (var name in data.MaterialNames)
                     w.Write(name ?? string.Empty);
+            }
+
+            // Baked wind (v9+): per vertex, then the branches
+            w.WriteArray(data.Wind);
+            w.Write(data.WindBranches?.Length ?? 0);
+            if (data.WindBranches != null)
+            {
+                foreach (var b in data.WindBranches)
+                {
+                    w.Write(b.Pivot);
+                    w.Write(b.Radius);
+                    w.Write(b.Reach);
+                    w.Write(b.Parent);
+                }
             }
         }
 
@@ -140,6 +155,8 @@ namespace Freefall.Graphics
                     BoundingBox = new BoundingBox(r.ReadVector3(), r.ReadVector3()),
                     BoundingSphere = r.ReadVector4()
                 };
+                if (version >= 10)
+                    part.Collision = r.ReadBoolean();   // a collision part: the physics cook takes those alone
                 data.Parts.Add(part);
             }
 
@@ -200,6 +217,28 @@ namespace Freefall.Graphics
                     data.MaterialNames = new string[matCount];
                     for (int i = 0; i < matCount; i++)
                         data.MaterialNames[i] = r.ReadString();
+                }
+            }
+
+            // Baked wind (v9+)
+            if (version >= 9)
+            {
+                var wind = r.ReadVector4Array();
+                data.Wind = wind.Length > 0 ? wind : null;
+                int branchCount = r.ReadInt32();
+                if (branchCount > 0)
+                {
+                    data.WindBranches = new WindBranch[branchCount];
+                    for (int i = 0; i < branchCount; i++)
+                    {
+                        data.WindBranches[i] = new WindBranch
+                        {
+                            Pivot = r.ReadVector3(),
+                            Radius = r.ReadSingle(),
+                            Reach = r.ReadVector3(),
+                            Parent = r.ReadUInt32(),
+                        };
+                    }
                 }
             }
 

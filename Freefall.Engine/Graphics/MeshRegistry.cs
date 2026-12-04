@@ -15,7 +15,7 @@ namespace Freefall.Graphics
     {
         /// <summary>
         /// Per mesh/part metadata. Must match shader MeshPartEntry exactly (common.fx, cull_instances.hlsl,
-        /// grass_compute.hlsl). 72 bytes = 18 uints.
+        /// grass_compute.hlsl). 80 bytes = 20 uints.
         /// </summary>
         [StructLayout(LayoutKind.Sequential)]
         public struct MeshPartEntry
@@ -44,6 +44,9 @@ namespace Freefall.Graphics
             public uint CullBone;
             // MESH_* bits: how the part is to be drawn (MeshFlags)
             public uint Flags;
+            // Baked wind (Mesh.WindBufferIndex, Mesh.WindBranchBufferIndex; tree_wind.hlsli): 0 = none
+            public uint WindBufferIdx;
+            public uint WindBranchBufferIdx;
         }
 
         /// <summary>MeshPartEntry.Flags bits (common.fx MESH_*), from Mesh.PartFlags.</summary>
@@ -75,7 +78,7 @@ namespace Freefall.Graphics
         }
 
         public const int MaxMeshParts = 65536;
-        public const int EntrySize = 72; // 18 uints
+        public const int EntrySize = 80; // 20 uints
         public const int LodEntrySize = 32;
 
         private static readonly Dictionary<(int meshId, int partIndex), int> _idMap = new();
@@ -198,6 +201,8 @@ namespace Freefall.Graphics
                     IndexBufferBytes = mesh.IndexBufferView.SizeInBytes,
                     CullBone = mesh.CullBoneOf(partIndex),
                     Flags = mesh.PartFlags(partIndex),
+                    WindBufferIdx = mesh.WindBufferIndex,
+                    WindBranchBufferIdx = mesh.WindBranchBufferIndex,
                 };
                 var lodEntry = BuildLodEntry(mesh, partIndex);
 

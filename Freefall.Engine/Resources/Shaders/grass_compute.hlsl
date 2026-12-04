@@ -269,6 +269,7 @@ struct MeshPartEntry
     uint BoneWeightsBufferIdx, NumBones;
     float BoundsCenterX, BoundsCenterY, BoundsCenterZ, BoundsRadius;
     uint Reserved4, Reserved5, Reserved6, Reserved7, Reserved8, Reserved9;
+    uint WindBufferIdx, WindBranchBufferIdx;      // 80 bytes, as C# MeshRegistry.MeshPartEntry
 };
 
 // Per-instance output — consumed by the lean MS in grass.fx

@@ -540,7 +540,7 @@ struct InstanceDescriptor
     uint BoneBufferIdx;   // per-Animator bone buffer SRV (0 = static mesh)
 };
 
-// Per mesh/part metadata (matches C# MeshPartEntry: 72 bytes = 18 uints; also cull_instances.hlsl, grass_compute.hlsl)
+// Per mesh/part metadata (matches C# MeshPartEntry: 80 bytes = 20 uints; also cull_instances.hlsl, grass_compute.hlsl)
 // Single source of truth — VS looks up buffer indices from MeshRegistry using MeshPartId.
 struct MeshPartEntry
 {
@@ -559,6 +559,8 @@ struct MeshPartEntry
     uint IndexBufferBytes;
     uint CullBone;              // a skinned part's bone with most of its vertices + 1, 0 = none (cull_instances.hlsl)
     uint Flags;                 // MESH_* bits (MeshRegistry.MeshFlags)
+    uint WindBufferIdx;         // baked wind per vertex (Mesh.WindBufferIndex, tree_wind.hlsli): 0 = none
+    uint WindBranchBufferIdx;   // its branches (Mesh.WindBranchBufferIndex)
 };
 
 // MeshPartEntry.Flags: the part's leaf cards carry the tree generators' shade levels on u (Mesh.PartFlagsOf)

@@ -146,7 +146,7 @@ namespace Freefall.Assets.Importers
     /// Replaces MeshImporter and AnimationClipImporter for standard model files.
     /// </summary>
     [AssetImporter(".fbx", ".dae", ".obj", ".x", ImportPriority = 2)]
-    public class ModelImporter : IImporter, IPostImporter
+    public partial class ModelImporter : IImporter, IPostImporter
     {
         /// <summary>
         /// When set, newly created ModelImporter instances will use these settings
@@ -984,6 +984,12 @@ namespace Freefall.Assets.Importers
                 nodeMeshCounts[kvp.Value]++;
             }
 
+            // Baked wind: the meshes whose node declares it (WindProperty) carry it in UV channels 1-7
+            var windMeshes = new HashSet<int>();
+            if (!isDAE && _skeleton.Count == 0)
+                CollectWindMeshes(scene.RootNode, false, windMeshes);
+            var wind = windMeshes.Count > 0 ? new WindReader(scale, LeftHanded, FlipUVs) : null;
+
             for (int meshIdx = 0; meshIdx < meshes.Count; meshIdx++)
             {
                 var mesh = meshes[meshIdx];
@@ -1027,6 +1033,13 @@ namespace Freefall.Assets.Importers
 
                     uvs.Add(new Vector2(uv.X, uv.Y));
                     weightMap.Add(new Dictionary<int, float>());
+                    if (wind != null)
+                    {
+                        if (windMeshes.Contains(meshIdx))
+                            wind.Read(mesh, i, positions[^1]);
+                        else
+                            wind.None(positions[^1]);
+                    }
                 }
 
                 foreach (var face in mesh.Faces)
@@ -1141,6 +1154,7 @@ namespace Freefall.Assets.Importers
                     Parts[i].Render = false;
                     parts[i].Enabled = false;
                 }
+                parts[i].Collision = Parts[i].Collision;      // the physics cook takes these alone (Mesh.Cook)
             }
 
             AutoAssignLOD0ToBaseParts(parts, Parts);
@@ -1200,6 +1214,7 @@ namespace Freefall.Assets.Importers
                 var gIdx = new List<uint>();
                 var gWeights = new List<Dictionary<int, float>>();
                 var gMatNames = new List<string>();
+                var gWind = new List<int>();          // the group's vertices as the file's (WindReader)
 
                 foreach (var pi in pIndices)
                 {
@@ -1224,6 +1239,7 @@ namespace Freefall.Assets.Importers
                         gNorm.Add(normArr[v]);
                         gUV.Add(uvArr[v]);
                         gWeights.Add(v < weightMap.Count ? weightMap[v] : new Dictionary<int, float>());
+                        if (wind != null) gWind.Add(v);
                     }
 
                     // Copy and rebase indices
@@ -1244,6 +1260,7 @@ namespace Freefall.Assets.Importers
                     {
                         Name = srcPart.Name,
                         Enabled = srcPart.Enabled,
+                        Collision = srcPart.Collision,
                         BaseIndex = localBaseIdx,
                         NumIndices = srcPart.NumIndices,
                         BaseVertex = 0,
@@ -1315,6 +1332,10 @@ namespace Freefall.Assets.Importers
                     data.Bones = _skeleton.ToArray();
                     data.BoneWeights = BuildBoneWeights(gWeights);
                 }
+
+                if (wind != null && gWind.Count == data.Positions.Length)
+                    (data.Wind, data.WindBranches) = wind.Build(gWind, data.Positions, groupName,
+                        System.IO.Path.GetFileName(_currentFilePath));
 
                // if (lods.Count > 1)
                //     Debug.Log("ModelImporter", $"Group '{groupName}': {lods.Count} LOD levels");
@@ -1693,6 +1714,9 @@ namespace Freefall.Assets.Importers
             // Common suffixes
             if (name.EndsWith("_Coll", StringComparison.OrdinalIgnoreCase)) return true;
             if (name.EndsWith("_Collision", StringComparison.OrdinalIgnoreCase)) return true;
+            // A tag after the node's name, as the tree builders tag their parts ("Beech_A [Collision]"): the part stays
+            // in the mesh the name before " [" groups it into
+            if (name.EndsWith("[Collision]", StringComparison.OrdinalIgnoreCase)) return true;
             return false;
         }
 
