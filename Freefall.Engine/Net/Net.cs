@@ -260,8 +260,9 @@ namespace Freefall.Net
         /// Client: join the server at <paramref name="host"/>:<paramref name="port"/> as <paramref name="name"/>. Call before the
         /// first scene is read: this makes the process a client of a server (<see cref="Engine.SetRoles"/>: IsServer false), and
         /// the engine loads the server's scene itself once the welcome arrives (<see cref="JoinLoadStarted"/>), then reports its
-        /// world fingerprint. <paramref name="latencyMs"/> and <paramref name="lossPercent"/> turn on LiteNetLib's simulation of a
-        /// slow, lossy line for what this client receives (tests).
+        /// world fingerprint. <paramref name="latencyMs"/> and <paramref name="lossPercent"/> put a slow, lossy line between it and
+        /// the server for tests (<see cref="NetSimRelay"/>: the round trip grows by the latency, and that share of the datagrams
+        /// is lost each way).
         /// </summary>
         public static void Connect(string host, int port, string name, int latencyMs = 0, int lossPercent = 0)
         {
@@ -270,19 +271,19 @@ namespace Freefall.Net
             Engine.SetRoles(client: true, server: false);
             _name = string.IsNullOrWhiteSpace(name) ? "Player" : name.Trim();
             _manager = NewManager();
-            if (latencyMs > 0)
-            {
-                _manager.SimulateLatency = true;
-                _manager.SimulationMinLatency = latencyMs;
-                _manager.SimulationMaxLatency = latencyMs;
-            }
-            if (lossPercent > 0)
-            {
-                _manager.SimulatePacketLoss = true;
-                _manager.SimulationPacketLossChance = Math.Clamp(lossPercent, 0, 100);
-            }
             _manager.Start();
             RegisterEngineMessages();
+
+            _serverEndPoint = $"{host}:{port}";
+            string toHost = host;
+            int toPort = port;
+            if (latencyMs > 0 || lossPercent > 0)
+            {
+                var address = Dns.GetHostAddresses(host).FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork)
+                              ?? throw new ArgumentException($"No IPv4 address for {host}");
+                _relay = new NetSimRelay(new IPEndPoint(address, port), latencyMs, lossPercent);
+                (toHost, toPort) = ("127.0.0.1", _relay.Port);
+            }
 
             // Hello: the connection request's data, so a wrong protocol or build is refused before anything else is sent
             _writer.Reset();
@@ -290,12 +291,13 @@ namespace Freefall.Net
             _writer.Put(TestMismatch == "protocol" ? -ProtocolVersion : ProtocolVersion);
             _writer.Put(TestMismatch == "build" ? (Engine.BuildVersion ?? "") + "-test" : Engine.BuildVersion ?? "");
             _writer.Put(_name);
-            _serverEndPoint = $"{host}:{port}";
-            _server = _manager.Connect(host, port, _writer.Data);
+            _server = _manager.Connect(toHost, toPort, _writer.Data);
             Debug.LogAlways($"[Net] Connecting to {_serverEndPoint} as {_name} (protocol {ProtocolVersion}, build {Engine.BuildVersion ?? "none"}" +
-                            (latencyMs > 0 || lossPercent > 0 ? $", simulating {latencyMs} ms and {lossPercent} % loss on what arrives" : "") +
+                            (_relay != null ? $", through a simulated line: +{latencyMs} ms round trip, {lossPercent} % lost each way (relay on UDP {_relay.Port})" : "") +
                             (TestMismatch != null ? $", test mismatch '{TestMismatch}'" : "") + ")");
         }
+
+        private static NetSimRelay? _relay;
 
         /// <summary>Close the connections (a client says goodbye, a server tells everyone) and stop. The hosts call it at exit.</summary>
         public static void Stop()
@@ -304,6 +306,13 @@ namespace Freefall.Net
             try { _manager.Stop(true); }
             catch (Exception e) { Debug.LogWarning("[Net]", $"Stopping: {e.Message}"); }
             _manager = null;
+            if (_relay != null)
+            {
+                var (dropped, passed) = _relay.Counts;
+                Debug.LogAlways($"[Net] The simulated line passed {passed:N0} datagrams and lost {dropped:N0}");
+                _relay.Dispose();
+                _relay = null;
+            }
             if (Role == NetRole.Server)
             {
                 SceneManager.LoadStarted -= OnServerLoadStarted;
