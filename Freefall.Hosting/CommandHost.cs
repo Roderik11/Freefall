@@ -99,6 +99,7 @@ namespace Freefall.Hosting
         private readonly ConcurrentQueue<Action> _mainThreadQueue = new();
         private readonly HashSet<string> _allowedWhileLoading;
         private volatile RouteEntry[] _routes = Array.Empty<RouteEntry>();
+        private Dictionary<Type, RouteEntry> _byType = new();
         private int _routesGeneration = int.MinValue;
         private WebApplication? _app;
 
@@ -116,13 +117,15 @@ namespace Freefall.Hosting
         /// <summary>
         /// Every [CommandRoute] command in the assemblies registered with the Reflector, one instance per route. Run again
         /// whenever the Reflector's assemblies change (a script hot reload), on the main thread: the old instances of a
-        /// script's commands would otherwise keep its unloaded assembly alive.
+        /// script's commands would otherwise keep its unloaded assembly alive. Routes of types still registered are kept as
+        /// they were (their compiled regexes cost a few ms each to make again).
         /// </summary>
         private void DiscoverCommands()
         {
             int generation = Reflector.Generation;
             var routes = new List<RouteEntry>();
             var byKey = new Dictionary<string, Type>();
+            var byType = new Dictionary<Type, RouteEntry>();
 
             foreach (var type in Reflector.GetTypes(typeof(Command)))
             {
@@ -137,20 +140,26 @@ namespace Freefall.Hosting
                     continue;
                 }
 
-                Command instance;
-                try { instance = (Command)Activator.CreateInstance(type)!; }
-                catch (Exception ex)
+                if (!_byType.TryGetValue(type, out var entry))
                 {
-                    Debug.LogWarning("CommandServer", $"{type.FullName} ({key}) could not be created: {ex.InnerException?.Message ?? ex.Message}");
-                    continue;
+                    Command instance;
+                    try { instance = (Command)Activator.CreateInstance(type)!; }
+                    catch (Exception ex)
+                    {
+                        Debug.LogWarning("CommandServer", $"{type.FullName} ({key}) could not be created: {ex.InnerException?.Message ?? ex.Message}");
+                        continue;
+                    }
+                    entry = new RouteEntry(attr, instance);
                 }
 
                 byKey[key] = type;
-                routes.Add(new RouteEntry(attr, instance));
+                byType[type] = entry;
+                routes.Add(entry);
             }
 
             // Static routes before parameterized ones for correct matching
             _routes = routes.OrderBy(r => r.HasParams).ToArray();
+            _byType = byType;
             _routesGeneration = generation;
             Debug.Log($"[CommandServer] Discovered {routes.Count} commands");
         }
