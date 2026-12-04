@@ -631,7 +631,19 @@ namespace Freefall.Graphics
             if (data.LODs != null && data.LODs.Count > 0)
                 mesh.LODs.AddRange(data.LODs);
             mesh.ComputeNonLodPartIndices();
-            
+
+            // A dedicated server draws nothing: a mesh there is what the CPU reads of it (parts, bounds, LODs, bone weights,
+            // and the positions and indices colliders and the navmesh cook from), with no GPU buffers and no push normals.
+            // Its buffer indices stay 0, the null descriptor. Making them was most of what a mesh cost a server's load.
+            if (!Engine.IsClient)
+            {
+                mesh._vertexCount = data.Positions.Length;
+                mesh.Positions = data.Positions;
+                mesh.CpuIndices = data.Indices;
+                mesh._indexCount = data.Indices?.Length ?? 0;
+                return mesh;
+            }
+
             // For meshes, because they are structured buffers, we still create the Committed Resource on Main Thread
             // But we skip the *Upload* part here?
             // Wait, StreamingManager is built for Textures mostly.
