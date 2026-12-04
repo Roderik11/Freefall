@@ -173,6 +173,11 @@ namespace Freefall.Components
         [Freefall.Reflection.DontSerialize, System.ComponentModel.Browsable(false)]
         public float CloudAltitudeBlend = 1.0f;     // 1 = only CloudAltitude is shown
 
+        /// <summary>
+        /// Towards the sun (unit; y under 0 at night), where <see cref="GameClock"/> puts it on the sky's path: set once a
+        /// tick on the main thread, by the sky as it updates at a camera, on a dedicated server by <see cref="StepSun"/>.
+        /// Game code reads it (NPCs light their torches when it has gone down).
+        /// </summary>
         public static Vector3 CurrentSunDirection { get; private set; } = new Vector3(0, 1, 0);
 
         // Cloud layer accessors for Camera.SetShaderParams() (SceneConstants: sky dome + cloud shadows)
@@ -231,6 +236,9 @@ namespace Freefall.Components
 
         protected override void Awake()
         {
+            // A dedicated server draws no sky: what it keeps of one is the sun's path, which the clock moves the sun along
+            // (StepSun), and the clouds' numbers the weather is made of (Update)
+            if (!Engine.IsClient) return;
             Mesh = Mesh.CreateCube(Engine.Device, 100.0f);
             SunLight ??= EntityManager.FindComponent<DirectionalLight>();
             GenerateCloudNoiseLUT();
@@ -285,6 +293,17 @@ namespace Freefall.Components
 
         public void Update()
         {
+            // The sun's path is the world's, whoever looks: the clock moves the sun along it
+            _pathAzimuth = SunAzimuthAngle;
+            _pathElevation = MaxSunElevation;
+
+            // A dedicated server has no camera and draws no sky, but its weather is made of the clouds' numbers (the deck's
+            // rule, Graphics.Weather.UpdateWithoutView) and its sun moves by the clock alone (StepSun)
+            if (!Engine.IsClient)
+            {
+                Clouds.Settings = CloudSettingsNow();
+                return;
+            }
             if (Camera.Main == null) return;
 
             // Move with camera to simulate infinite distance
@@ -293,21 +312,7 @@ namespace Freefall.Components
             CloudTime += (float)Time.Delta * CloudSpeed;
 
             // The volumetric clouds (Graphics.Clouds): the wind's direction follows the game time, and carries them
-            Clouds.Settings = new CloudSettings
-            {
-                Enabled = Enabled,
-                Coverage = CloudCoverage,
-                Type = CloudType,
-                Base = CloudAltitude,
-                Thickness = CloudThickness,
-                TowerShare = CloudTowers,
-                TowerTop = CloudTowerTop,
-                Density = CloudDensity,
-                LightningRate = LightningRate,
-                Albedo = CloudAlbedo,
-                Speed = CloudSpeed,
-                FreezingLevel = FreezingLevel,
-            };
+            Clouds.Settings = CloudSettingsNow();
             Clouds.Advance((float)Time.Delta, Wind.GeneratedDirection, GameClock.Hours);
 
             CurrentCloudCoverage = CloudCoverage;
@@ -320,6 +325,36 @@ namespace Freefall.Components
             UpdateSunLight(Camera.Main.Position.Y);
             UpdateStarSphere();
         }
+
+        // The clouds as this sky's fields have them now (an EnvironmentPreset drives them)
+        private CloudSettings CloudSettingsNow() => new()
+        {
+            Enabled = Enabled,
+            Coverage = CloudCoverage,
+            Type = CloudType,
+            Base = CloudAltitude,
+            Thickness = CloudThickness,
+            TowerShare = CloudTowers,
+            TowerTop = CloudTowerTop,
+            Density = CloudDensity,
+            LightningRate = LightningRate,
+            Albedo = CloudAlbedo,
+            Speed = CloudSpeed,
+            FreezingLevel = FreezingLevel,
+        };
+
+        // The sun's path of the scene's sky (SunAzimuthAngle, MaxSunElevation of the last sky that updated; the fields'
+        // defaults without one)
+        private static float _pathAzimuth = 30f, _pathElevation = 60f;
+
+        /// <summary>
+        /// A tick no view draws (a dedicated server, Graphics.UnseenWorldSystem): <see cref="CurrentSunDirection"/> where
+        /// the clock puts the sun on the sky's path, the formula <see cref="UpdateSunLight"/> uses. Without it the sun
+        /// stood at noon on a server for good, since only the sky's update at a camera moved it, and the project's NPCs
+        /// light their torches by it. Main thread.
+        /// </summary>
+        public static void StepSun() =>
+            CurrentSunDirection = ComputeSunDirection(GameClock.TimeOfDay, _pathAzimuth, _pathElevation, out _, out _);
 
         /// <summary>
         /// Sun direction for a time of day, on a circle tilted away from the zenith so the sun
