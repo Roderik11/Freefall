@@ -1979,6 +1979,7 @@ namespace Freefall.Assets
             internal readonly List<CoverageStampGPU> Stamps = new();
             internal readonly List<StampSplinePointGPU> SplinePoints = new();
             internal readonly List<DecoRowGPU> Rows = new();     // deco: the stamps that grow in rows
+            internal readonly List<string> Names = new();        // per stamp: its entity and what it puts down (DescribePageCost)
 
             /// <summary>Channels (splat) or slots (deco) the stamps index into.</summary>
             public int TargetCount;
@@ -2009,8 +2010,12 @@ namespace Freefall.Assets
 
         // Where a stamp's width or fade changes along it, a page takes the segments within this many times its reach: those
         // left out are at least this many times farther than the nearest from any sample the stamp touches, and weigh
-        // (1/16)^6 each in the blend (StampWalk), summed along a whole spline still well under a millionth
-        private const float BlendReachFactor = 16f;
+        // (1/4)^6 = 0.00024 each in the blend (StampWalk), the nearest 1. Along a spline whose kept points lie s apart,
+        // beyond 4 x the reach r they sum to about (r / s) x 4^-5 / 5, a few thousandths for a river's shore paint (r ~85 m,
+        // s ~10 m after ThinSplinePoints): the width and fade they could move by that share of how much they differ, a few
+        // centimetres. Until 2026-12-04 the factor was 16, bit for bit with the whole walk, and a 256 m page took 1,282 of
+        // River Reed Water 2's segments for its shore paint alone, every sample walking each of them.
+        private const float BlendReachFactor = 4f;
 
         // Samples a side of a coarse page's texel (CS_SplatBakePage, CSBuildDecoPage: S)
         private const int CoarseSamples = 4;
@@ -2161,6 +2166,70 @@ namespace Freefall.Assets
                 if (stale != null)
                     foreach (var key in stale) cache.Pages.Remove(key);
             }
+        }
+
+        // The page bakes' GPU regions, one per level, so the profiler's GPU tree shows what each level of pages costs
+        private static readonly string[] LevelMarkers = Enumerable.Range(0, 16).Select(l => $"Level {l} pages").ToArray();
+
+        /// <summary>
+        /// What a page's bake walks for each sample (diagnostics: TerrainRenderer's Page Cost button), from the same shapes
+        /// the bake builds: the stamps whose box reaches the page, and per stamp the spline segments a sample inside its
+        /// box walks (the listed ones, or the whole spline where it walks whole), weighed by the share of the page inside
+        /// that box (a sample outside it stops before the walk), with its inside test, edge noise, patches and filters; the
+        /// heaviest by name. A level 0 texel is one sample, a coarser one 16.
+        /// </summary>
+        internal string DescribePageCost(CoveragePlan plan, int level, int px, int py, int texels, int border, int top = 12)
+        {
+            int stampCount = BuildPageShape(plan, level, px, py, texels, border);
+            int pageTexels = Graphics.TerrainMapResidency.PageTexels;
+            float span = 1 << level, inv = 1f / texels;
+            float u0 = (px * pageTexels - border) * span * inv, u1 = ((px + 1) * pageTexels + border) * span * inv;
+            float v0 = (py * pageTexels - border) * span * inv, v1 = ((py + 1) * pageTexels + border) * span * inv;
+            float area = (u1 - u0) * (v1 - v0);
+
+            var heavy = new List<(double walked, string line)>();
+            double walkedSum = 0;
+            int wholeWalks = 0, listedWalks = 0, closed = 0, noise = 0, patches = 0, filters = 0, sameShape = 0, simple = 0;
+            for (int n = 0; n < stampCount; n++)
+            {
+                int i = (int)_oneList[n];
+                var s = plan.Stamps[i];
+                if ((s.Flags & CoverageFilter) != 0) filters++;
+                if (s.PatchSize > 0f) patches++;
+                if ((s.Flags & CoverageSameShape) != 0) { sameShape++; continue; }   // reuses the shape weight before it
+
+                // The share of the page's samples inside the stamp's box: only they go on to the walk
+                float ou = MathF.Max(0f, MathF.Min(u1, s.Bounds.Z) - MathF.Max(u0, s.Bounds.X));
+                float ov = MathF.Max(0f, MathF.Min(v1, s.Bounds.W) - MathF.Max(v0, s.Bounds.Y));
+                double share = (s.Flags & CoverageGlobal) != 0 ? 1.0 : Math.Clamp(ou * ov / area, 0.0, 1.0);
+
+                var e = _oneShapes[i];
+                bool isClosed = (s.SplinePointCount & 0x80000000u) != 0;
+                int points = (int)(s.SplinePointCount & 0x7FFFFFFFu);
+                bool spline = (s.Flags & CoverageGlobal) == 0 && s.SplinePointOffset != 0xFFFFFFFFu && points >= 2;
+                int segments;
+                string how;
+                if (!spline) { segments = 1; how = (s.Flags & CoverageGlobal) != 0 ? "global" : "circle"; simple++; }
+                else if (e.SegCount == PageShapeWhole) { segments = isClosed ? points : points - 1; how = $"whole {segments} of {segments}"; wholeWalks++; }
+                else { segments = (int)e.SegCount; how = $"{segments} of {(isClosed ? points : points - 1)} listed"; listedWalks++; }
+                if (isClosed) closed++;
+                if (s.NoiseFreq > 0f) noise++;
+                double walked = segments * share;
+                walkedSum += walked;
+                string name = i < plan.Names.Count ? plan.Names[i] : $"stamp {i}";
+                heavy.Add((walked, $"    {walked,8:N1}  {how}, {share * 100,3:N0}% of the page in its box{(isClosed ? ", closed" : "")}" +
+                                   $"{(s.NoiseFreq > 0f ? ", edge noise" : "")}{(s.PatchSize > 0f ? ", patches" : "")}: {name}"));
+            }
+
+            var sb = new System.Text.StringBuilder();
+            sb.Append($"level {level} page ({px}, {py}), {(level == 0 ? 1 : CoarseSamples * CoarseSamples)} sample(s) a texel: ")
+              .Append($"{stampCount} of the plan's {plan.StampCount} stamps reach it ({sameShape} reuse the shape before them, ")
+              .Append($"{filters} filtered, {patches} with patches); a sample walks ~{walkedSum:N0} segments ")
+              .Append($"({listedWalks} stamps by their listed segments, {wholeWalks} whole, {simple} circles or global; {closed} closed, ")
+              .Append($"{noise} with edge noise)");
+            foreach (var (_, line) in heavy.OrderByDescending(h => h.walked).Take(top))
+                sb.Append('\n').Append(line);
+            return sb.ToString();
         }
 
         // A page's shapes and list into the bake's: its offsets, from its own list's start, moved to where it lands (a
@@ -2437,6 +2506,7 @@ namespace Freefall.Assets
                 desc.Target = (uint)channel;
                 desc.Strength = entry.Strength;
                 plan.Stamps.Add(desc);
+                plan.Names.Add($"{entry.Shape?.Entity?.Name} -> {entry.Layer.Name} ({entry.Op})");
                 lastShape = entry.Shape;
             }
 
@@ -2494,6 +2564,7 @@ namespace Freefall.Assets
                     desc.Rows = (uint)plan.Rows.Count;
                 }
                 plan.Stamps.Add(desc);
+                plan.Names.Add($"{entry.Shape?.Entity?.Name} -> {entry.Decorator?.Name ?? "all"} ({entry.Op})");
                 lastShape = entry.Shape;
             }
 
@@ -2596,6 +2667,10 @@ namespace Freefall.Assets
                         // A spline without enough points covers nothing
                         return false;
                     }
+                    // Thinned to what the finer of the two maps can tell apart: a tenth of its texel
+                    int finest = Math.Max(terrain.EffectiveSplatmapResolution, terrain.EffectiveDecorationMapResolution);
+                    int kept = ThinSplinePoints(splinePoints, (int)desc.SplinePointOffset, 0.1f / finest, 0.01f);
+                    desc.SplinePointCount = (desc.SplinePointCount & 0x80000000u) | (uint)kept;
                 }
                 else
                 {
@@ -2633,6 +2708,58 @@ namespace Freefall.Assets
             }
 
             return true;
+        }
+
+        /// <summary>
+        /// A coverage stamp's sampled spline thinned in place (its points from <paramref name="first"/> to the list's end):
+        /// a point goes where the line between the points kept round it passes within <paramref name="tolerance"/> of it
+        /// (terrain UV) and its width lies on that line's within the same and its fade within
+        /// <paramref name="fadeTolerance"/>, at the point's foot on the line, as the walk interpolates them
+        /// (StampWalkSegment). The ends stay. Returns how many points are left.
+        ///
+        /// The sampling is even in the spline's parameter (Spline.TotalSegments, at least four a control point), however
+        /// straight a stretch is: on TestWorld River Reed Water 2 came to 3,688 points and wood outlines to up to 22,513, and
+        /// every sample of a page walks each listed segment, 16 samples a texel on a coarse page (2026-12-04: a level 3
+        /// paint page walked ~8,000 segments a sample, 5,900 of them that river's). The height bake keeps its own points.
+        /// </summary>
+        private static int ThinSplinePoints(List<StampSplinePointGPU> points, int first, float tolerance, float fadeTolerance)
+        {
+            int count = points.Count - first;
+            if (count <= 2) return count;
+            var keep = new bool[count];
+            keep[0] = keep[count - 1] = true;
+            var spans = new Stack<(int a, int b)>();
+            spans.Push((0, count - 1));
+            while (spans.Count > 0)
+            {
+                var (a, b) = spans.Pop();
+                if (b - a < 2) continue;
+                var pa = points[first + a];
+                var pb = points[first + b];
+                var ab = pb.UV - pa.UV;
+                float lenSq = Vector2.Dot(ab, ab);
+                int worst = -1;
+                float worstError = 1f;   // over 1: out of tolerance
+                for (int i = a + 1; i < b; i++)
+                {
+                    var p = points[first + i];
+                    float t = lenSq > 1e-20f ? Math.Clamp(Vector2.Dot(p.UV - pa.UV, ab) / lenSq, 0f, 1f) : 0f;
+                    float error = Vector2.Distance(p.UV, pa.UV + ab * t) / tolerance;
+                    error = MathF.Max(error, MathF.Abs(p.HalfWidth - (pa.HalfWidth + (pb.HalfWidth - pa.HalfWidth) * t)) / tolerance);
+                    error = MathF.Max(error, MathF.Abs(p.Fade - (pa.Fade + (pb.Fade - pa.Fade) * t)) / fadeTolerance);
+                    if (error > worstError) { worstError = error; worst = i; }
+                }
+                if (worst < 0) continue;
+                keep[worst] = true;
+                spans.Push((a, worst));
+                spans.Push((worst, b));
+            }
+
+            int kept = 0;
+            for (int i = 0; i < count; i++)
+                if (keep[i]) points[first + kept++] = points[first + i];
+            points.RemoveRange(first + kept, count - kept);
+            return kept;
         }
 
         /// <summary>
@@ -2749,7 +2876,9 @@ namespace Freefall.Assets
                 _splatCS.SetPushConstant(k, "OutY", (uint)y);
                 _splatCS.SetPushConstant(k, "OutSlice", (uint)weightSlice);
                 _splatCS.SetPushConstant(k, "OutTopSlice", (uint)topSlice);
+                PixMarker.Begin(cmd, LevelMarkers[Math.Min(level, LevelMarkers.Length - 1)]);   // the GPU time per level
                 _splatCS.Dispatch(k, cmd, groups, (uint)((rows + 7) / 8));
+                PixMarker.End(cmd);
                 if (last) pool.Slots.MarkWritten(slot);
             }
 
@@ -2978,7 +3107,9 @@ namespace Freefall.Assets
                 _decoCS.SetPushConstant(k, "OutX", (uint)x);
                 _decoCS.SetPushConstant(k, "OutY", (uint)y);
                 _decoCS.SetPushConstant(k, "OutSlice", (uint)slice);
+                PixMarker.Begin(cmd, LevelMarkers[Math.Min(level, LevelMarkers.Length - 1)]);   // the GPU time per level
                 _decoCS.Dispatch(k, cmd, groups, (uint)((rows + 7) / 8));
+                PixMarker.End(cmd);
                 if (last) pool.Slots.MarkWritten(slot);
             }
 

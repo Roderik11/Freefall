@@ -3591,6 +3591,35 @@ namespace Freefall.Components
             Debug.LogAlways($"[Terrain] '{Terrain.Name}' paint pages check: {PaintPagesCheck}");
         }
 
+        /// <summary>
+        /// Diagnostics: for the paint and the decoration pages over the main camera, at every level, what a sample of their
+        /// bake walks (the stamps that reach the page, the spline segments each walks, the heaviest by name: TerrainBaker
+        /// .DescribePageCost), into the console. The profiler's GPU tree times the bakes per level ("Level N pages").
+        /// </summary>
+        [Button("Page Cost")]
+        [System.ComponentModel.Description("Log what the paint and decoration bakes of the pages under the camera walk per sample, at every level")]
+        public void LogPageCost()
+        {
+            if (Terrain == null) return;
+            void Describe(string map, TerrainBaker.CoveragePlan? plan, Graphics.PageSlots slots, int texels, int border)
+            {
+                if (plan == null || texels <= 0) { Debug.LogAlways($"[Terrain] '{Terrain.Name}' {map} page cost: no plan"); return; }
+                var camera = CameraTexels(texels);
+                for (int level = 0; level < slots.Levels; level++)
+                {
+                    int n = slots.PagesAcrossAt(level), span = Graphics.TerrainMapResidency.PageTexels << level;
+                    int px = Math.Clamp((int)MathF.Floor(camera.X / span), 0, n - 1);
+                    int py = Math.Clamp((int)MathF.Floor(camera.Y / span), 0, n - 1);
+                    string resident = slots.SlotOf(level, px, py) >= 0 ? "resident" : "not resident";
+                    Debug.LogAlways($"[Terrain] '{Terrain.Name}' {map} {resident} " + _baker.DescribePageCost(plan, level, px, py, texels, border));
+                }
+            }
+            if (_paintPool.Weights != null)
+                Describe("paint", _splatPlan, _paintPool.Slots, _paintPool.Texels, Graphics.PaintPool.Border);
+            if (_decoPool.Control != null)
+                Describe("decoration", _decoPlan, _decoPool.Slots, _decoPool.Texels, Graphics.DecoPool.Border);
+        }
+
         // ── Changed region ──
         // Listeners of TerrainHeightsChanged (PCG, surface meshes) only rebuild if they touch the region the
         // stamps changed: where each edited stamp was at the last readback, plus where it is now. The readback goes
