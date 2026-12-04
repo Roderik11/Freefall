@@ -19,7 +19,7 @@ namespace Freefall.Server
     /// in. Writes server.log into %LOCALAPPDATA%\&lt;Product&gt; Server.
     /// Switches: <c>--game &lt;folder&gt;</c>, <c>--scene &lt;name&gt;</c> (default: the build's last scene),
     /// <c>--viewer x,z</c> or <c>x,y,z</c>, <c>--tick &lt;hz&gt;</c> (60), <c>--quit &lt;seconds&gt;</c> (after the scene is ready),
-    /// <c>--status &lt;seconds&gt;</c> (a status line that often, 10).
+    /// <c>--status &lt;seconds&gt;</c> (a status line that often, 10), <c>--log &lt;file&gt;</c> (instead of server.log).
     /// </summary>
     static class Program
     {
@@ -224,31 +224,41 @@ namespace Freefall.Server
                     case "--status" when i + 1 < args.Length:
                         statusEvery = double.Parse(args[++i], CultureInfo.InvariantCulture);
                         break;
+                    case "--log" when i + 1 < args.Length:
+                        logPath = Path.GetFullPath(args[++i]);
+                        break;
                 }
             }
         }
 
-        /// <summary>server.log in <see cref="UserFolder"/> (the run before kept as server-prev.log), and stdout.</summary>
+        /// <summary>
+        /// server.log in <see cref="UserFolder"/> (the run before kept as server-prev.log), or the file <c>--log</c> names;
+        /// the server's own lines also on stdout (the engine's are there already: Debug writes them).
+        /// </summary>
         static void StartLog()
         {
+            var path = logPath ?? Path.Combine(UserFolder, "server.log");
             try
             {
-                Directory.CreateDirectory(UserFolder);
-                var path = Path.Combine(UserFolder, "server.log");
-                if (File.Exists(path)) File.Copy(path, Path.Combine(UserFolder, "server-prev.log"), overwrite: true);
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                if (logPath == null && File.Exists(path)) File.Copy(path, Path.Combine(UserFolder, "server-prev.log"), overwrite: true);
                 log = new StreamWriter(path, append: false) { AutoFlush = true };
             }
             catch (Exception) { log = null; }
-            Freefall.Debug.OnLog += (message, _) => Log(message);
+            Freefall.Debug.OnLog += (message, _) => Write(message, console: false);
             AppDomain.CurrentDomain.UnhandledException += (s, e) => Log($"[Server] Unhandled: {e.ExceptionObject}");
-            Log($"[Server] {DateTime.Now:yyyy-MM-dd HH:mm:ss}, game folder {gameFolder}, log {Path.Combine(UserFolder, "server.log")}");
+            Log($"[Server] {DateTime.Now:yyyy-MM-dd HH:mm:ss}, game folder {gameFolder}, log {path}");
         }
 
-        public static void Log(string line)
+        static string? logPath;
+
+        public static void Log(string line) => Write(line, console: true);
+
+        static void Write(string line, bool console)
         {
             lock (logLock)
             {
-                Console.WriteLine(line);
+                if (console) Console.WriteLine(line);
                 log?.WriteLine(line);
             }
         }
