@@ -2074,32 +2074,132 @@ namespace Freefall.Assets
         private readonly List<PageShapeGPU> _pageShapes = new();
         private readonly List<uint> _pageList = new();
         private readonly List<(uint offset, uint count)> _pageStamps = new();   // per page: its stamps in _pageList
+        private readonly List<PageShapeGPU> _oneShapes = new();   // one page's, as BuildPageShape makes them
+        private readonly List<uint> _oneList = new();
         private float[] _pageRows = Array.Empty<float>();
         private byte[] _pageFlips = Array.Empty<byte>();
+
+        // The page bakes' shapes and lists: a buffer of these pools' per bake, free again once its list has run (until
+        // 2026-12-04 a new pair per bake, made and let go every frame a page baked)
+        private readonly Graphics.UploadPool<PageShapeGPU> _pageShapeUploads = new("TerrainBaker.PageShapes", 16);
+        private readonly Graphics.UploadPool<uint> _pageListUploads = new("TerrainBaker.PageLists", 64);
+
+        /// <summary>What <see cref="BuildPageShape"/> made for one page, its offsets from the start of its own list.</summary>
+        private sealed class PageShapeSet
+        {
+            public required int StampCount;             // the stamps whose box reaches the page: the list's first entries
+            public required PageShapeGPU[] Shapes;      // one per stamp of the plan
+            public required uint[] List;
+            public int UsedAt;                          // the tick a bake last used it
+        }
+
+        /// <summary>
+        /// One map's page shapes kept while a page bakes over several frames (a coarse page samples each texel 16 times and
+        /// goes out in row slices: TerrainMapResidency.BakeInHand), for the plan they were made from. Until 2026-12-04 the
+        /// whole page's segments and row parities were made again for every slice.
+        /// </summary>
+        private sealed class PageShapeCache
+        {
+            public CoveragePlan? Plan;
+            public int Texels, Border;
+            public readonly Dictionary<(int level, int px, int py), PageShapeSet> Pages = new();
+        }
+        private readonly PageShapeCache _splatShapes = new(), _decoShapes = new();
 
         /// <summary>
         /// Per page and stamp, what the page bake walks (terrain_coverage.hlsli CoverageShapeWeightPage): every spline
         /// stamp's segments that can reach the page's samples, and for a closed one the parity of each sample row's ray
         /// beyond XR, a U right of all the page's samples, from every segment. <paramref name="shapes"/> gets one entry per
-        /// stamp per page, page after page; <paramref name="list"/> the segment indices and parity words they point into.
+        /// stamp per page, page after page; <paramref name="list"/> the segment indices and parity words they point into. A
+        /// page that bakes over several frames is made once, at its first rows, and kept in <paramref name="cache"/> until
+        /// its last (they depend only on the plan and where the page lies).
         /// </summary>
         private static readonly ProfilerMarker _pageShapesMarker = ProfilerMarker.Get("Terrain page segments");
 
         private void BuildPageShapes(CoveragePlan plan, IReadOnlyList<Graphics.PageBake> pages,
-            int texels, int border, List<PageShapeGPU> shapes, List<uint> list)
+            int texels, int border, PageShapeCache cache, List<PageShapeGPU> shapes, List<uint> list)
         {
             using var scope = _pageShapesMarker.Auto();
             shapes.Clear();
             list.Clear();
             _pageStamps.Clear();
+            if (!ReferenceEquals(cache.Plan, plan) || cache.Texels != texels || cache.Border != border)
+            {
+                cache.Pages.Clear();
+                cache.Plan = plan;
+                cache.Texels = texels;
+                cache.Border = border;
+            }
+
+            int now = Engine.TickCount;
+            foreach (var (level, px, py, _, _, _, last) in pages)
+            {
+                var key = (level, px, py);
+                if (cache.Pages.TryGetValue(key, out var set))
+                {
+                    if (last) cache.Pages.Remove(key);
+                    set.UsedAt = now;
+                    AppendPageShape(plan, set.StampCount, set.Shapes, set.List, shapes, list);
+                    continue;
+                }
+                // Made now; kept only when the page has rows to come (a level 0 page goes whole: nothing kept, no copy)
+                int stampCount = BuildPageShape(plan, level, px, py, texels, border);
+                if (!last)
+                    cache.Pages[key] = new PageShapeSet
+                    {
+                        StampCount = stampCount, Shapes = _oneShapes.ToArray(), List = _oneList.ToArray(), UsedAt = now,
+                    };
+                AppendPageShape(plan, stampCount, CollectionsMarshal.AsSpan(_oneShapes), CollectionsMarshal.AsSpan(_oneList), shapes, list);
+            }
+
+            // Pages let go before their last rows leave their sets behind
+            if (cache.Pages.Count > 0)
+            {
+                List<(int, int, int)>? stale = null;
+                foreach (var (key, set) in cache.Pages)
+                    if (now - set.UsedAt > 600) (stale ??= new()).Add(key);
+                if (stale != null)
+                    foreach (var key in stale) cache.Pages.Remove(key);
+            }
+        }
+
+        // A page's shapes and list into the bake's: its offsets, from its own list's start, moved to where it lands (a
+        // closed stamp's parities too; the rest never read theirs)
+        private void AppendPageShape(CoveragePlan plan, int stampCount, ReadOnlySpan<PageShapeGPU> pageShapes, ReadOnlySpan<uint> pageList,
+            List<PageShapeGPU> shapes, List<uint> list)
+        {
+            uint at = (uint)list.Count;
+            _pageStamps.Add((at, (uint)stampCount));
+            foreach (uint v in pageList) list.Add(v);
+            var stamps = plan.Stamps;
+            for (int i = 0; i < pageShapes.Length; i++)
+            {
+                var entry = pageShapes[i];
+                if (entry.SegCount != PageShapeWhole)
+                {
+                    entry.SegOffset += at;
+                    if ((stamps[i].SplinePointCount & 0x80000000u) != 0) entry.ParityOffset += at;
+                }
+                shapes.Add(entry);
+            }
+        }
+
+        // One page's shapes and list into _oneShapes and _oneList, offsets from the list's start; returns how many of the
+        // list's first entries are the stamps whose box reaches the page
+        private int BuildPageShape(CoveragePlan plan, int level, int px, int py, int texels, int border)
+        {
+            var shapes = _oneShapes;
+            var list = _oneList;
+            shapes.Clear();
+            list.Clear();
             var seg = SegmentsOf(plan);
             var points = plan.SplinePoints;
             int stampCount = plan.Stamps.Count;
             float inv = 1f / texels;   // as the kernels' invTexels
             int pageTexels = Graphics.TerrainMapResidency.PageTexels;
             int slotTexels = pageTexels + 2 * border;
+            int pageStamps;
 
-            foreach (var (level, px, py, _, _, _, _) in pages)
             {
                 float span = 1 << level;
                 int per = level == 0 ? 1 : CoarseSamples;
@@ -2138,7 +2238,7 @@ namespace Freefall.Assets
                     }
                     if (inPage) list.Add((uint)i);
                 }
-                _pageStamps.Add((stampOffset, (uint)list.Count - stampOffset));
+                pageStamps = list.Count - (int)stampOffset;
 
                 for (int i = 0; i < stampCount; i++)
                 {
@@ -2224,6 +2324,7 @@ namespace Freefall.Assets
                     shapes.Add(entry);
                 }
             }
+            return pageStamps;
         }
 
         /// <summary>
@@ -2623,13 +2724,13 @@ namespace Freefall.Assets
             _splatCS.SetPushConstant(k, "Shape", pool.ShapeUav);   // the shape of the land, beside the weights
 
             // Each page walks only the spline segments near it (terrain_coverage.hlsli PageShape)
-            BuildPageShapes(plan, pages, pool.Texels, Graphics.PaintPool.Border, _pageShapes, _pageList);
-            EnsureUpload<PageShapeGPU>(ref _splatPageShapeBuffer, ref _splatPageShapeCapacity, _pageShapes.Count, 16);
-            EnsureUpload<uint>(ref _splatPageListBuffer, ref _splatPageListCapacity, _pageList.Count, 64);
-            Upload(_splatPageShapeBuffer, _pageShapes);
-            Upload(_splatPageListBuffer, _pageList);
-            _splatCS.SetBuffer(k, "PageShape", _splatPageShapeBuffer);
-            _splatCS.SetBuffer(k, "PageList", _splatPageListBuffer);
+            BuildPageShapes(plan, pages, pool.Texels, Graphics.PaintPool.Border, _splatShapes, _pageShapes, _pageList);
+            var pageShapeBuffer = _pageShapeUploads.Rent(_pageShapes.Count);
+            var pageListBuffer = _pageListUploads.Rent(_pageList.Count);
+            Upload(pageShapeBuffer, _pageShapes);
+            Upload(pageListBuffer, _pageList);
+            _splatCS.SetBuffer(k, "PageShape", pageShapeBuffer);
+            _splatCS.SetBuffer(k, "PageList", pageListBuffer);
 
             uint groups = (uint)((Graphics.PaintPool.SlotTexels + 7) / 8);
             int pageIndex = 0;
@@ -2661,58 +2762,47 @@ namespace Freefall.Assets
         // The splat plan whose stamps are in the upload buffers
         private CoveragePlan? _uploadedSplatPlan;
 
-        // The last page bakes' segment lists (a new pair each bake, the old one kept for its frames: EnsureUpload)
-        private GraphicsBuffer _splatPageShapeBuffer, _splatPageListBuffer, _decoPageShapeBuffer, _decoPageListBuffer;
-        private int _splatPageShapeCapacity, _splatPageListCapacity, _decoPageShapeCapacity, _decoPageListCapacity;
+
+        // A paint page's top layer as GetLayer's copies hold it: the page's own texels, rows 256-byte aligned
+        private const int TopPageTexels = Graphics.PaintPool.PageTexels;
+        private const int TopPageRowPitch = (TopPageTexels + 255) & ~255;
+
+        /// <summary>Bytes of a readback buffer that <see cref="RecordTopPageCopy"/> copies a page into.</summary>
+        public const int TopPageReadbackBytes = TopPageRowPitch * TopPageTexels;
 
         /// <summary>
-        /// A paint page's top layer (the channel that shows most per texel, 255 = none) read back from its slot: 256 × 256
-        /// bytes, row by row along +Z, the page's own texels without the border. Blocks until the GPU is done; only for a
-        /// slot whose bake was handed to the GPU before this frame. Main thread.
+        /// A paint page's top layer (the channel that shows most per texel, 255 = none) copied from its slot into
+        /// <paramref name="readback"/> (<see cref="TopPageReadbackBytes"/>, a readback buffer) on the frame's list, after
+        /// its bakes; <see cref="ReadTopPage"/> once the list has run. The pool's top layer is in Common between the bakes.
+        /// Until 2026-12-04 this was a list of its own, submitted and waited for on the main thread (ReadbackTopPage): every
+        /// first step on a page drained the queue, the frames before it included, and the copy ran ahead of the frame's own
+        /// bake while carrying the serial of that bake.
         /// </summary>
-        public static byte[]? ReadbackTopPage(Graphics.PaintPool pool, int slot)
+        public static void RecordTopPageCopy(ID3D12GraphicsCommandList cmd, Graphics.PaintPool pool, int slot, ID3D12Resource readback)
         {
-            if (pool.TopLayer == null || !pool.Slots.Settled(slot)) return null;
-            const int texels = Graphics.PaintPool.PageTexels;
-            const int rowPitch = (texels + 255) & ~255;
-            var device = Engine.Device;
-            var readback = device.CreateCommittedResource(new HeapProperties(HeapType.Readback), HeapFlags.None,
-                ResourceDescription.Buffer((ulong)(rowPitch * texels)), ResourceStates.CopyDest, null);
-            var allocator = device.NativeDevice.CreateCommandAllocator(CommandListType.Direct);
-            var cmd = device.NativeDevice.CreateCommandList<ID3D12GraphicsCommandList>(0, CommandListType.Direct, allocator, null);
-            try
+            if (pool.TopLayer == null) return;
+            var (x, y, _, topSlice) = pool.SlotPlace(slot);
+            int tx = x + Graphics.PaintPool.Border, ty = y + Graphics.PaintPool.Border;
+            cmd.ResourceBarrierTransition(pool.TopLayer, ResourceStates.Common, ResourceStates.CopySource);
+            cmd.CopyTextureRegion(new TextureCopyLocation(readback, new PlacedSubresourceFootPrint
             {
-                var (x, y, _, topSlice) = pool.SlotPlace(slot);
-                int tx = x + Graphics.PaintPool.Border, ty = y + Graphics.PaintPool.Border;
-                cmd.ResourceBarrierTransition(pool.TopLayer, ResourceStates.Common, ResourceStates.CopySource);
-                cmd.CopyTextureRegion(new TextureCopyLocation(readback, new PlacedSubresourceFootPrint
-                {
-                    Offset = 0,
-                    Footprint = new SubresourceFootPrint(Format.R8_UInt, texels, texels, 1, rowPitch)
-                }), 0, 0, 0, new TextureCopyLocation(pool.TopLayer, (uint)topSlice),
-                    new Vortice.Mathematics.Box(tx, ty, 0, tx + texels, ty + texels, 1));
-                cmd.ResourceBarrierTransition(pool.TopLayer, ResourceStates.CopySource, ResourceStates.Common);
-                cmd.Close();
-                device.SubmitAndWait(cmd);
+                Offset = 0,
+                Footprint = new SubresourceFootPrint(Format.R8_UInt, TopPageTexels, TopPageTexels, 1, TopPageRowPitch)
+            }), 0, 0, 0, new TextureCopyLocation(pool.TopLayer, (uint)topSlice),
+                new Vortice.Mathematics.Box(tx, ty, 0, tx + TopPageTexels, ty + TopPageTexels, 1));
+            cmd.ResourceBarrierTransition(pool.TopLayer, ResourceStates.CopySource, ResourceStates.Common);
+        }
 
-                var layers = new byte[texels * texels];
-                unsafe
-                {
-                    void* data;
-                    readback.Map(0, null, &data);
-                    fixed (byte* dst = layers)
-                        for (int r = 0; r < texels; r++)
-                            Buffer.MemoryCopy((byte*)data + (long)r * rowPitch, dst + (long)r * texels, texels, texels);
-                    readback.Unmap(0);
-                }
-                return layers;
-            }
-            finally
-            {
-                cmd.Dispose();
-                allocator.Dispose();
-                readback.Dispose();
-            }
+        /// <summary>The page <see cref="RecordTopPageCopy"/> copied into a mapped readback buffer, once its list has run:
+        /// 256 × 256 bytes, row by row along +Z.</summary>
+        public static unsafe byte[] ReadTopPage(GraphicsBuffer readback)
+        {
+            var layers = new byte[TopPageTexels * TopPageTexels];
+            byte* data = readback.ReadPtr<byte>();
+            fixed (byte* dst = layers)
+                for (int r = 0; r < TopPageTexels; r++)
+                    Buffer.MemoryCopy(data + (long)r * TopPageRowPitch, dst + (long)r * TopPageTexels, TopPageTexels, TopPageTexels);
+            return layers;
         }
 
         /// <summary>
@@ -2864,13 +2954,13 @@ namespace Freefall.Assets
             SetDecoConstants(k, plan, terrain, terrainPagesIdx, pool.ControlUav, pool.Texels);
 
             // Each page walks only the spline segments near it (terrain_coverage.hlsli PageShape)
-            BuildPageShapes(plan, pages, pool.Texels, Graphics.DecoPool.Border, _pageShapes, _pageList);
-            EnsureUpload<PageShapeGPU>(ref _decoPageShapeBuffer, ref _decoPageShapeCapacity, _pageShapes.Count, 16);
-            EnsureUpload<uint>(ref _decoPageListBuffer, ref _decoPageListCapacity, _pageList.Count, 64);
-            Upload(_decoPageShapeBuffer, _pageShapes);
-            Upload(_decoPageListBuffer, _pageList);
-            _decoCS.SetBuffer(k, "PageShape", _decoPageShapeBuffer);
-            _decoCS.SetBuffer(k, "PageList", _decoPageListBuffer);
+            BuildPageShapes(plan, pages, pool.Texels, Graphics.DecoPool.Border, _decoShapes, _pageShapes, _pageList);
+            var pageShapeBuffer = _pageShapeUploads.Rent(_pageShapes.Count);
+            var pageListBuffer = _pageListUploads.Rent(_pageList.Count);
+            Upload(pageShapeBuffer, _pageShapes);
+            Upload(pageListBuffer, _pageList);
+            _decoCS.SetBuffer(k, "PageShape", pageShapeBuffer);
+            _decoCS.SetBuffer(k, "PageList", pageListBuffer);
 
             uint groups = (uint)((Graphics.DecoPool.SlotTexels + 7) / 8);
             int pageIndex = 0;
@@ -3445,6 +3535,11 @@ namespace Freefall.Assets
             _decoStampBuffer?.Dispose();
             _decoSplineBuffer?.Dispose();
             _decoRowBuffer?.Dispose();
+            // After the frames in flight: the last bakes may not have run
+            _pageShapeUploads.Dispose();
+            _pageListUploads.Dispose();
+            _splatShapes.Pages.Clear();
+            _decoShapes.Pages.Clear();
         }
     }
 }

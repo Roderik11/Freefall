@@ -237,16 +237,22 @@ namespace Freefall.Graphics
         /// Create an upload heap structured buffer with SRV (for CPU→GPU data like constant arrays).
         /// When mapped=true, the buffer is persistently mapped — use WritePtr for writes.
         /// </summary>
-        public static unsafe GraphicsBuffer CreateUpload<T>(int count, bool mapped = false) where T : unmanaged
+        public static unsafe GraphicsBuffer CreateUpload<T>(int count, bool mapped = false, bool srv = true, string? owner = null)
+            where T : unmanaged
         {
             var device = Engine.Device;
             int stride = Unsafe.SizeOf<T>();
             int size = Math.Max(256, count * stride);
 
-            var resource = device.CreateUploadBuffer(size);
+            var resource = device.CreateUploadBuffer(size, owner);
 
-            uint srvIndex = device.AllocateBindlessIndex();
-            device.CreateStructuredBufferSRV(resource, (uint)count, (uint)stride, srvIndex);
+            // No view for a buffer only copied from (srv: false): 0, as GraphicsBuffer.SrvIndex says
+            uint srvIndex = 0;
+            if (srv)
+            {
+                srvIndex = device.AllocateBindlessIndex();
+                device.CreateStructuredBufferSRV(resource, (uint)count, (uint)stride, srvIndex);
+            }
 
             IntPtr mappedPtr = default;
             if (mapped)

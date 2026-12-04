@@ -228,17 +228,21 @@ namespace Freefall.Graphics
         {
             if (!_entriesDirty || _table == null) return;
             _entriesDirty = false;
-            var upload = GraphicsBuffer.CreateUpload<uint>(_entries.Length, mapped: true);
+            // A buffer of the tables' pool, free again once this list has run (until 2026-12-04 one made and let go per
+            // change, a few a frame in a flight: heights, paint, decorations, surf)
+            var upload = s_tableUploads.Rent(_entries.Length);
             unsafe
             {
-                var dst = upload.WritePtr<uint>();
-                for (int i = 0; i < _entries.Length; i++) dst[i] = _entries[i];
+                fixed (uint* src = _entries)
+                    Buffer.MemoryCopy(src, upload.WritePtr<uint>(), (long)_entries.Length * sizeof(uint), (long)_entries.Length * sizeof(uint));
             }
             _table.Transition(cmd, ResourceStates.CopyDest);
             cmd.CopyBufferRegion(_table.Native, 0, upload.Native, 0, (ulong)(_entries.Length * sizeof(uint)));
             _table.Transition(cmd, ResourceStates.AllShaderResource);
-            Engine.Device.DeferDispose(upload);   // read when the list runs
         }
+
+        // Every page table's uploads (any thread that records a table: the pool locks)
+        private static readonly UploadPool<uint> s_tableUploads = new("PageSlots.Table", 64, srv: false);
 
         /// <summary>The table, released behind the frames in flight.</summary>
         public void Release()

@@ -620,6 +620,12 @@ namespace Freefall.Components
         private float _sinceLook = float.MaxValue;
         private Vector3 _lookedFrom = new(float.NaN);
 
+        // Kept from batch to batch (until 2026-12-04 made and released for each): the workers' cookings, one each, and the
+        // main thread's with its samples for the pages under a viewer
+        private PhysX.Cooking[] _cookings = Array.Empty<PhysX.Cooking>();
+        private PhysX.Cooking? _urgentCooking;
+        private PhysX.HeightFieldSample[]? _urgentSamples;
+
         /// <summary>Pages with collision now.</summary>
         [Reflection.DontSerialize]
         public int CollisionPages => _pages.Count;
@@ -645,8 +651,16 @@ namespace Freefall.Components
             base.Destroy();   // the pieces go with the actor or are detached (Collider.ReleaseShape)
             foreach (var page in _pages.Values) PhysXRelease.Release(page.Field);
             _pages.Clear();
-            _cook?.Abandon();
+            // The cookings go once no worker uses them
+            var cookings = _cookings;
+            _cookings = Array.Empty<PhysX.Cooking>();
+            void ReleaseCookings() { foreach (var cooking in cookings) PhysXRelease.Release(cooking); }
+            if (_cook != null) _cook.Task.ContinueWith(_ => Engine.RunOnMainThreadAsync(ReleaseCookings));
+            else ReleaseCookings();
             _cook = null;
+            if (_urgentCooking != null) PhysXRelease.Release(_urgentCooking);
+            _urgentCooking = null;
+            _urgentSamples = null;
         }
 
         /// <summary>
@@ -726,7 +740,14 @@ namespace Freefall.Components
                 }
 
             if (wanted == null) return true;
-            _cook = Cook.Start(store, wanted, terrain.Name);
+            int workers = Math.Clamp(Environment.ProcessorCount - 1, 1, wanted.Count);
+            if (_cookings.Length < workers)
+            {
+                int had = _cookings.Length;
+                Array.Resize(ref _cookings, workers);
+                for (int k = had; k < workers; k++) _cookings[k] = PhysicsWorld.Physics.CreateCooking();
+            }
+            _cook = Cook.Start(store, wanted, _cookings.AsSpan(0, workers).ToArray());
             return false;
         }
 
@@ -790,23 +811,20 @@ namespace Freefall.Components
             if (urgent == null) return;
 
             long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-            var cooking = PhysicsWorld.Physics.CreateCooking();
-            try
+            var cooking = _urgentCooking ??= PhysicsWorld.Physics.CreateCooking();
+            foreach (int index in urgent)
             {
-                foreach (int index in urgent)
-                {
-                    int px = index % across, pz = index / across;
-                    var (_, _, w, h) = store.PageExtent(px, pz);
-                    var desc = new PhysX.HeightFieldDesc { NumberOfRows = w, NumberOfColumns = h, Samples = store.PhysXSamples(px, pz) };
-                    var stream = new System.IO.MemoryStream(w * h * 4 + 1024);
-                    cooking.CookHeightField(desc, stream);
-                    stream.Position = 0;
-                    Attach(index, PhysicsWorld.Physics.CreateHeightField(stream), store, terrain);
-                }
-            }
-            finally
-            {
-                PhysXRelease.Release(cooking);
+                int px = index % across, pz = index / across;
+                var (_, _, w, h) = store.PageExtent(px, pz);
+                // The samples array again (an object per sample: 66,049 of them a page made anew were about a third of
+                // the ~8.5 ms a page took here)
+                var samples = store.PhysXSamples(px, pz, _urgentSamples);
+                if (samples.Length == TerrainPages.PageLength) _urgentSamples = samples;
+                var desc = new PhysX.HeightFieldDesc { NumberOfRows = w, NumberOfColumns = h, Samples = samples };
+                var stream = new System.IO.MemoryStream(w * h * 4 + 1024);
+                cooking.CookHeightField(desc, stream);
+                stream.Position = 0;
+                Attach(index, PhysicsWorld.Physics.CreateHeightField(stream), store, terrain);
             }
             Debug.LogAlways($"[Terrain] '{terrain.Name}': collision for {urgent.Count} page(s) under a viewer cooked at once in " +
                             $"{System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds:0} ms");
@@ -838,25 +856,34 @@ namespace Freefall.Components
         private void Apply(Cook cook, Terrain terrain)
         {
             var streams = cook.Task.IsCompletedSuccessfully ? cook.Task.Result : null;
-            cook.ReleaseCookings();
             if (streams == null)
             {
                 Debug.LogWarning("Terrain", $"'{terrain.Name}': cooking the collision failed: {cook.Task.Exception?.GetBaseException().Message}");
                 return;
             }
             long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+            int across = cook.Store.PagesAcross, made = 0;
             for (int i = 0; i < cook.Pages.Count; i++)
-                if (streams[i] != null)
-                    Attach(cook.Pages[i], PhysicsWorld.Physics.CreateHeightField(streams[i]), cook.Store, terrain);
+            {
+                if (streams[i] == null) continue;
+                // A page cooked under a viewer while the batch cooked, from the same heights and holes, has its piece
+                // already (until 2026-12-04 it was made and put on again)
+                int index = cook.Pages[i];
+                var (heights, holes) = cook.Store.PageIdentity(index % across, index / across);
+                if (_pages.TryGetValue(index, out var piece) && ReferenceEquals(piece.Heights, heights) && ReferenceEquals(piece.Holes, holes))
+                    continue;
+                Attach(index, PhysicsWorld.Physics.CreateHeightField(streams[i]), cook.Store, terrain);
+                made++;
+            }
             double makeMs = System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
             Debug.LogAlways($"[Terrain] '{terrain.Name}': collision for {cook.Pages.Count} page(s) cooked on {cook.Workers} workers in " +
-                            $"{cook.CookMs:0} ms, {makeMs:0} ms making the fields and pieces; {_pages.Count} page(s) with collision");
+                            $"{cook.CookMs:0} ms, {makeMs:0} ms making the fields and pieces of {made}; {_pages.Count} page(s) with collision");
         }
 
         /// <summary>
-        /// Height fields cooked on workers, each with a cooking object of its own (PhysX.Net makes those, and the height
-        /// fields, on the main thread: its object table is not thread-safe). PhysX.Net's HeightFieldSample is a class, so each
-        /// worker fills one array of them again page by page.
+        /// Height fields cooked on workers, each with a cooking object of its own, the collider's (PhysX.Net makes those, and
+        /// the height fields, on the main thread: its object table is not thread-safe). PhysX.Net's HeightFieldSample is a
+        /// class, so each worker fills one array of them again page by page.
         /// </summary>
         private sealed class Cook
         {
@@ -866,14 +893,10 @@ namespace Freefall.Components
             public required PhysX.Cooking[] Cookings;
             public int Workers => Cookings.Length;
             public double CookMs;
-            private bool _released;
 
-            public static Cook Start(TerrainPages store, List<int> pages, string name)
+            public static Cook Start(TerrainPages store, List<int> pages, PhysX.Cooking[] cookings)
             {
-                int workers = Math.Clamp(Environment.ProcessorCount - 1, 1, pages.Count);
-                var cookings = new PhysX.Cooking[workers];
-                for (int k = 0; k < workers; k++)
-                    cookings[k] = PhysicsWorld.Physics.CreateCooking();
+                int workers = cookings.Length;
                 int across = store.PagesAcross;
                 Cook? cook = null;
                 long started = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -902,16 +925,6 @@ namespace Freefall.Components
                 cook = new Cook { Store = store, Pages = pages, Task = task, Cookings = cookings };
                 return cook;
             }
-
-            public void ReleaseCookings()
-            {
-                if (_released) return;
-                _released = true;
-                foreach (var cooking in Cookings) PhysXRelease.Release(cooking);
-            }
-
-            /// <summary>The collider went: the cookings are released once the workers are done with them.</summary>
-            public void Abandon() => Task.ContinueWith(_ => Engine.RunOnMainThreadAsync(ReleaseCookings));
         }
     }
 

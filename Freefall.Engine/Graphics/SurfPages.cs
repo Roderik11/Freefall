@@ -57,6 +57,10 @@ namespace Freefall.Graphics
         private readonly List<(int group, int order, float distance, int level, int px, int py)> _candidates = new();
         private int _bakedInBurst;
         private double _burstMs;
+        // The copies' sources: a buffer of these pools' per page and per slot buffer change, free again once the list has
+        // run (until 2026-12-04 committed resources made and let go per page)
+        private readonly UploadPool<byte> _stageUploads = new("SurfPages.Pages", 256, srv: false);
+        private readonly UploadPool<Vector4> _infoUploads = new("SurfPages.Info", 64, srv: false);
 
         /// <summary>The page table (StructuredBuffer&lt;uint&gt;); 0 = no pages.</summary>
         public uint TableSrv => _dataTex != null ? _slots.TableSrv : 0u;
@@ -265,23 +269,20 @@ namespace Freefall.Graphics
         private unsafe void Record()
         {
             if (_uploads.Count == 0 && !_infoDirty && !_slots.TableDirty) return;
-            var device = Engine.Device;
             var dataTex = _dataTex!;
             var hollowTex = _hollowTex!;
             var copies = new List<(ID3D12Resource data, int dataPitch, ID3D12Resource hollow, int hollowPitch, int slot)>(_uploads.Count);
             foreach (var page in _uploads)
             {
                 int slot = _slots.SlotOf(page.Level, page.Px, page.Py);
-                var data = Stage(device, page.Data.AsSpan(), 8, ShoreWarp.MaxBands, out int dataPitch);
-                var hollow = Stage(device, page.Hollow.AsSpan(), 2, 1, out int hollowPitch);
+                var data = Stage(_stageUploads, page.Data.AsSpan(), 8, ShoreWarp.MaxBands, out int dataPitch);
+                var hollow = Stage(_stageUploads, page.Hollow.AsSpan(), 2, 1, out int hollowPitch);
                 copies.Add((data, dataPitch, hollow, hollowPitch, slot));
-                device.DeferDispose(data);
-                device.DeferDispose(hollow);
             }
             GraphicsBuffer? infoUpload = null;
             if (_infoDirty && _info != null)
             {
-                infoUpload = GraphicsBuffer.CreateUpload<Vector4>(_infoCpu.Length, mapped: true);
+                infoUpload = _infoUploads.Rent(_infoCpu.Length);
                 var dst = infoUpload.WritePtr<Vector4>();
                 for (int i = 0; i < _infoCpu.Length; i++) dst[i] = _infoCpu[i];
                 _infoDirty = false;
@@ -320,28 +321,23 @@ namespace Freefall.Graphics
                 }
                 slots.RecordTable(list);
             });
-            if (infoUpload != null) device.DeferDispose(infoUpload);
         }
 
-        // An upload buffer holding a page's slices, rows padded to the copy pitch
-        private static unsafe ID3D12Resource Stage<T>(GraphicsDevice device, Span<T> data, int texelBytes, int slices, out int pitch)
+        // An upload buffer of the pool's holding a page's slices, rows padded to the copy pitch
+        private static unsafe ID3D12Resource Stage<T>(UploadPool<byte> uploads, Span<T> data, int texelBytes, int slices, out int pitch)
             where T : unmanaged
         {
             int rowBytes = SlotTexels * texelBytes;
             pitch = (rowBytes + 255) & ~255;
-            var upload = device.CreateCommittedResource(
-                new HeapProperties(HeapType.Upload), HeapFlags.None,
-                ResourceDescription.Buffer((ulong)pitch * SlotTexels * (ulong)slices), ResourceStates.GenericRead, null);
-            void* mapped;
-            upload.Map(0, null, &mapped);
+            var upload = uploads.Rent(pitch * SlotTexels * slices);
+            byte* mapped = upload.WritePtr<byte>();
             fixed (T* src = data)
             {
                 byte* s = (byte*)src;
                 for (int row = 0; row < SlotTexels * slices; row++)
-                    Buffer.MemoryCopy(s + (long)row * rowBytes, (byte*)mapped + (long)row * pitch, rowBytes, rowBytes);
+                    Buffer.MemoryCopy(s + (long)row * rowBytes, mapped + (long)row * pitch, rowBytes, rowBytes);
             }
-            upload.Unmap(0);
-            return upload;
+            return upload.Native;
         }
 
         private static void CreateArraySrv(GraphicsDevice device, ID3D12Resource tex, Format format, int slices, uint srv)
@@ -374,6 +370,11 @@ namespace Freefall.Graphics
             _seeds = null;
         }
 
-        public void Dispose() => Release();
+        public void Dispose()
+        {
+            Release();
+            _stageUploads.Dispose();
+            _infoUploads.Dispose();
+        }
     }
 }

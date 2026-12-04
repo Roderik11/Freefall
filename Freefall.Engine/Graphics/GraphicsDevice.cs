@@ -881,7 +881,9 @@ namespace Freefall.Graphics
         // Destroy() would otherwise dispose immediately (structured buffers, compute PSOs, upload
         // buffers) goes through here instead. Flushed once per tick from Engine.Run.
 
-        private const int DeferredDisposeFrames = 3 + 1;
+        /// <summary>Ticks after which whatever a tick's lists read is free again, wherever in a tick it is asked: the frames
+        /// in flight and one more (UploadPool, the terrain's readbacks wait as long).</summary>
+        internal const int DeferredDisposeFrames = 3 + 1;
         private readonly List<(IDisposable resource, int tickToDispose)> _frameDeferredDisposals = new();
 
         private IDXGIAdapter3? _memoryAdapter;
@@ -1113,14 +1115,14 @@ namespace Freefall.Graphics
         }
 
 
-        public ID3D12Resource CreateUploadBuffer(int size)
+        public ID3D12Resource CreateUploadBuffer(int size, string? owner = null)
         {
              return CreateCommittedResource(
                 new Vortice.Direct3D12.HeapProperties(HeapType.Upload),
                 HeapFlags.None,
                 ResourceDescription.Buffer((ulong)size),
                 ResourceStates.GenericRead,
-                null);
+                null, owner);
         }
 
         public ID3D12Resource CreateUploadBuffer<T>(T[] data) where T : unmanaged

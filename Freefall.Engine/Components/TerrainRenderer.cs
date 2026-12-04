@@ -375,6 +375,23 @@ namespace Freefall.Components
         private readonly HashSet<(int level, int px, int py)> _topWanted = new();
         private const int TopPagesPerFrame = 4;
 
+        // A copy on its way back: recorded on a frame's list after its paint bakes, read once that list has run (ReadyAt),
+        // kept if its page still holds the slot it was copied from in the same pool
+        private sealed class TopCopy
+        {
+            public required (int level, int px, int py) Key;
+            public required Graphics.GraphicsBuffer Readback;
+            public required Vortice.Direct3D12.ID3D12Resource Texture;   // the pool's top layer it is copied from
+            public required List<TerrainLayer> Palette;
+            public int Slot;
+            public long Serial;
+            public int ReadyAt;
+            public volatile bool Recorded;   // its copy went on a list: one whose pass never ran leaves the buffer as it was
+        }
+        private readonly List<TopCopy> _topInFlight = new();
+        private readonly HashSet<(int level, int px, int py)> _topInFlightKeys = new();
+        private readonly Stack<Graphics.GraphicsBuffer> _topReadbacks = new();   // 64 KB each, free for the next copy
+
         // ───── Holes (HoleStamp) ───────────────────────────────────────────
         // The mask itself is in Terrain.Pages, baked on the CPU (TerrainBaker.BakeHoles) because the PhysX height
         // field, the navmesh and PCG need it there; this is its copy for the shaders (terrain_holes.hlsli).
@@ -473,6 +490,11 @@ namespace Freefall.Components
             device?.DeferDispose(_shadowCounterReadback);
             device?.DeferDispose(_shadowArgsReadback);
             device?.DeferDispose(_instanceCounterReadback);
+            foreach (var copy in _topInFlight) device?.DeferDispose(copy.Readback);
+            foreach (var readback in _topReadbacks) device?.DeferDispose(readback);
+            _topInFlight.Clear();
+            _topInFlightKeys.Clear();
+            _topReadbacks.Clear();
 
             // ── Height range mip pyramid ──
             device?.DeferDispose(_heightRangePyramid);
@@ -484,6 +506,10 @@ namespace Freefall.Components
                     if (idx != 0) device?.DeferReleaseBindlessIndex(idx);
             if (_heightRangePyramidSRV != 0)
                 device?.DeferReleaseBindlessIndex(_heightRangePyramidSRV);
+
+            // ── Height pages' uploads (the pool is the terrain asset's) ──
+            _residency?.Release();
+            _residency = null;
 
             // ── Decoration pages ──
             if (device != null) _decoPool.Dispose();
@@ -881,8 +907,9 @@ namespace Freefall.Components
                 UpdatePaintPages();
 
             // GetLayer's copies of the pages it was asked about, a few a frame, once their bakes have gone to the GPU (not
-            // while a stamp is dragged: the page bakes again every frame and the old answer stands)
-            if (_topWanted.Count > 0)
+            // while a stamp is dragged: the page bakes again every frame and the old answer stands); on this frame's list
+            // after its paint bakes, taken a few frames later
+            if (_topWanted.Count > 0 || _topInFlight.Count > 0)
                 FetchTopPages();
 
             // ── Decoration pages: the deco stamps laid out once, baked into the decoration pool page by page (5c) ──
@@ -1306,29 +1333,85 @@ namespace Freefall.Components
             return new Vector2(local.X / Terrain.TerrainSize.X * texels, local.Y / Terrain.TerrainSize.Y * texels);
         }
 
-        // GetLayer's copies of the pages it asked about: read back once the page's last bake has gone to the GPU
+        // GetLayer's copies of the pages it asked about: those whose lists have run are taken, and the pages asked about whose
+        // last bake has gone to the GPU are copied on this frame's list, after its paint bakes (RenderPass.Opaque, enqueued
+        // after UpdatePaintPages's), into readback buffers read GraphicsDevice.DeferredDisposeFrames ticks later
         private void FetchTopPages()
         {
+            if (_topInFlight.Count > 0)
+                TakeTopCopies();
+            if (_topWanted.Count == 0) return;
             if (_paintPool.TopLayer == null) { _topWanted.Clear(); return; }
             var slots = _paintPool.Slots;
-            int fetched = 0;
+            int issued = 0;
             List<(int, int, int)>? done = null;
+            List<TopCopy>? copies = null;
             foreach (var key in _topWanted)
             {
-                if (fetched >= TopPagesPerFrame) break;
+                if (issued >= TopPagesPerFrame) break;
+                if (_topInFlightKeys.Contains(key)) { (done ??= new()).Add(key); continue; }   // on its way: asked again if old
                 int slot = slots.SlotOf(key.level, key.px, key.py);
                 if (slot < 0) { (done ??= new()).Add(key); continue; }   // gone: asked about again when it is back
                 if (!slots.Settled(slot)) continue;
-                long serial = _paintSlotSerial[slot];
-                var palette = _paintSlotPalette[slot];
-                var layers = TerrainBaker.ReadbackTopPage(_paintPool, slot);
-                fetched++;
                 (done ??= new()).Add(key);
-                if (layers == null || palette == null) continue;
-                _topPages[key] = new TopPage { Layers = layers, Palette = palette, Slot = slot, Serial = serial };
+                var palette = _paintSlotPalette[slot];
+                if (palette == null) continue;
+                var copy = new TopCopy
+                {
+                    Key = key,
+                    Readback = _topReadbacks.Count > 0 ? _topReadbacks.Pop()
+                        : Graphics.GraphicsBuffer.CreateReadback<byte>(TerrainBaker.TopPageReadbackBytes),
+                    Texture = _paintPool.TopLayer,
+                    Palette = palette,
+                    Slot = slot,
+                    Serial = _paintSlotSerial[slot],
+                    ReadyAt = Engine.TickCount + Graphics.GraphicsDevice.DeferredDisposeFrames,
+                };
+                _topInFlight.Add(copy);
+                _topInFlightKeys.Add(key);
+                (copies ??= new()).Add(copy);
+                issued++;
             }
             if (done != null)
                 foreach (var key in done) _topWanted.Remove(key);
+
+            if (copies != null)
+            {
+                var pool = _paintPool;
+                CommandBuffer.Enqueue(RenderPass.Opaque, list =>
+                {
+                    PixMarker.Begin(list, "Terrain top layer copies");
+                    foreach (var copy in copies)
+                    {
+                        if (!ReferenceEquals(pool.TopLayer, copy.Texture)) continue;   // the pool was made again
+                        TerrainBaker.RecordTopPageCopy(list, pool, copy.Slot, copy.Readback.Native);
+                        copy.Recorded = true;
+                    }
+                    PixMarker.End(list);
+                });
+            }
+        }
+
+        // The copies whose lists have run: kept as the page's copy when the page still holds the slot it was copied from in
+        // the same pool and the copy went on a list; their readbacks free for the next
+        private void TakeTopCopies()
+        {
+            int now = Engine.TickCount;
+            var slots = _paintPool.Slots;
+            for (int i = _topInFlight.Count - 1; i >= 0; i--)
+            {
+                var copy = _topInFlight[i];
+                if (copy.ReadyAt > now) continue;
+                _topInFlight.RemoveAt(i);
+                _topInFlightKeys.Remove(copy.Key);
+                if (copy.Recorded && ReferenceEquals(_paintPool.TopLayer, copy.Texture)
+                    && slots.SlotOf(copy.Key.level, copy.Key.px, copy.Key.py) == copy.Slot)
+                    _topPages[copy.Key] = new TopPage
+                    {
+                        Layers = TerrainBaker.ReadTopPage(copy.Readback), Palette = copy.Palette, Slot = copy.Slot, Serial = copy.Serial,
+                    };
+                _topReadbacks.Push(copy.Readback);
+            }
 
             // Copies of pages that left the pool go (64 KB each; a flight over the map would keep them all)
             if (_topPages.Count > 64)
@@ -2051,8 +2134,15 @@ namespace Freefall.Components
         private static readonly ProfilerMarker _cpuRangesMarker = ProfilerMarker.Get("Terrain height ranges on the CPU");
 
         // The residency of the pool the baker holds now (a terrain asset's pool outlives its renderers)
-        private Graphics.TerrainHeightResidency Residency =>
-            _residency != null && ReferenceEquals(_residency.Pool, _baker.Pool) ? _residency : (_residency = new(_baker.Pool));
+        private Graphics.TerrainHeightResidency Residency
+        {
+            get
+            {
+                if (_residency != null && ReferenceEquals(_residency.Pool, _baker.Pool)) return _residency;
+                _residency?.Release();
+                return _residency = new(_baker.Pool);
+            }
+        }
 
         // The camera in terrain-local metres on the ground plane
         private Vector2 CameraLocal()
@@ -2589,9 +2679,10 @@ namespace Freefall.Components
         /// <summary>
         /// The layer that shows most at a place on the terrain (X and Z of the position), or null:
         /// off the terrain, nothing painted there, or not known yet. The answer comes from a CPU copy of the finest paint
-        /// page resident over the place (TERRAIN_PAGES_PLAN.md 5b), fetched only once somebody asks about a place on it,
-        /// so the first calls about a page return null for a frame or two; after the stamps changed, the old answer stands
-        /// until the new one has been fetched. A dictionary lookup; main thread.
+        /// page resident over the place (TERRAIN_PAGES_PLAN.md 5b), fetched only once somebody asks about a place on it
+        /// (copied on a frame's list and taken when it has run, about four frames), so meanwhile a coarser page's copy
+        /// answers, or null at first; after the stamps changed, the old answer stands until the new one has been fetched. A
+        /// dictionary lookup; main thread.
         /// </summary>
         public TerrainLayer? GetLayer(Vector3 position)
         {
@@ -2619,7 +2710,7 @@ namespace Freefall.Components
 
                 var key = (level, px, pz);
                 bool known = _topPages.TryGetValue(key, out var page) && page!.Slot == slot;
-                if (!asked && (!known || page!.Serial != _paintSlotSerial[slot]))
+                if (!asked && (!known || page!.Serial != _paintSlotSerial[slot]) && !_topInFlightKeys.Contains(key))
                     _topWanted.Add(key);
                 asked = true;
                 if (!known) continue;

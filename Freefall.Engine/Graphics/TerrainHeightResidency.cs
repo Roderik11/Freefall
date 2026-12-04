@@ -21,9 +21,10 @@ namespace Freefall.Graphics
         private readonly HeightPool _pool;
         private ID3D12Resource? _poolTexture;   // the pool this was set up for: a new pool starts empty
 
-        // Pages whose upload is staged on the CPU, to be recorded on this frame's list
+        // Pages whose upload is staged on the CPU, to be recorded on this frame's list, in a buffer of the pool's
         private readonly List<(int level, int px, int py, int slot)> _staged = new();
-        private ID3D12Resource? _stagedBuffer;
+        private GraphicsBuffer? _stagedBuffer;
+        private readonly UploadPool<byte> _uploads = new("TerrainHeightResidency.Pages", PageBytes, srv: false);
         // Resident pages whose heights changed on the CPU since they went up (a readback): uploaded again
         private readonly HashSet<(int level, int px, int py)> _stale = new();
         private readonly List<(float key, int level, int px, int py)> _candidates = new();
@@ -124,7 +125,13 @@ namespace Freefall.Graphics
                 for (int first = 0; first < all.Count; first += batch)
                 {
                     int n = Math.Min(batch, all.Count - first);
-                    Fill(pages, buffer, all, first, n);
+                    unsafe
+                    {
+                        void* data;
+                        buffer.Map(0, null, &data);
+                        Fill(pages, (IntPtr)data, all, first, n);
+                        buffer.Unmap(0);
+                    }
                     var allocator = device.NativeDevice.CreateCommandAllocator(CommandListType.Direct);
                     var cmd = device.NativeDevice.CreateCommandList<ID3D12GraphicsCommandList>(0, CommandListType.Direct, allocator, null);
                     try
@@ -196,10 +203,10 @@ namespace Freefall.Graphics
             }
 
             if (_staged.Count == 0) return;
-            var device = Engine.Device;
-            _stagedBuffer = device.CreateCommittedResource(new HeapProperties(HeapType.Upload), HeapFlags.None,
-                ResourceDescription.Buffer((ulong)PageBytes * (ulong)_staged.Count), ResourceStates.GenericRead, null);
-            Fill(pages, _stagedBuffer, _staged, 0, _staged.Count);
+            // A buffer of the pool's, free again once this frame's list has run (until 2026-12-04 a committed resource
+            // made and let go every frame that sent pages up)
+            _stagedBuffer = _uploads.Rent(PageBytes * _staged.Count);
+            Fill(pages, _stagedBuffer.MappedPtr, _staged, 0, _staged.Count);
         }
 
         /// <summary>The staged pages' copies, then the page table, on the frame's list (CommandBuffer, before its terrain
@@ -208,15 +215,18 @@ namespace Freefall.Graphics
         {
             if (_staged.Count > 0 && _stagedBuffer != null)
             {
-                RecordCopies(cmd, _stagedBuffer, _staged, 0, _staged.Count);
+                RecordCopies(cmd, _stagedBuffer.Native, _staged, 0, _staged.Count);
                 foreach (var s in _staged) _pool.MarkWritten(s.slot);
-                Engine.Device.DeferDispose(_stagedBuffer);   // read when the list runs
             }
             UploadedLastFrame = _staged.Count;
             _staged.Clear();
             _stagedBuffer = null;
             _pool.RecordTable(cmd);
         }
+
+        /// <summary>The upload buffers kept for the pages go, after the frames in flight (the renderer went, or the pool it
+        /// kept was replaced).</summary>
+        public void Release() => _uploads.Dispose();
 
         // Let go of what is beyond its window, then give slots to the wanted pages not resident, coarsest and nearest
         // first, up to the budget, staging each
@@ -264,19 +274,39 @@ namespace Freefall.Graphics
             }
         }
 
-        // The texels of staged pages first .. first + count into the buffer, page k at k · PageBytes, side by side
-        private static unsafe void Fill(TerrainPages pages, ID3D12Resource buffer, List<(int level, int px, int py, int slot)> list, int first, int count)
+        // Fill's call, read by its bodies: ParallelWork.For's body is kept in a field, so a call makes no delegate (until
+        // 2026-12-04 a Parallel.For, ~2 KB of garbage a frame that sent pages up)
+        private TerrainPages? _fillPages;
+        private IntPtr _fillBase;
+        private List<(int level, int px, int py, int slot)>? _fillList;
+        private int _fillFirst;
+        private Action<int>? _fillBody;
+
+        // The texels of staged pages first .. first + count into the mapped buffer at basePtr, page k at k · PageBytes,
+        // side by side, a page per body
+        private void Fill(TerrainPages pages, IntPtr basePtr, List<(int level, int px, int py, int slot)> list, int first, int count)
         {
-            void* data;
-            buffer.Map(0, null, &data);
-            var basePtr = (IntPtr)data;
-            System.Threading.Tasks.Parallel.For(0, count, k =>
+            _fillPages = pages;
+            _fillBase = basePtr;
+            _fillList = list;
+            _fillFirst = first;
+            _fillBody ??= FillPage;
+            try
             {
-                var (level, px, py, _) = list[first + k];
-                var span = new Span<ushort>((byte*)basePtr + (long)k * PageBytes, PageBytes / 2);
-                pages.FillPoolPage(level, px, py, span, RowPitch / 2, HeightPool.Border, HeightPool.PageTexels);
-            });
-            buffer.Unmap(0);
+                ParallelWork.For(count, _fillBody);
+            }
+            finally
+            {
+                _fillPages = null;
+                _fillList = null;
+            }
+        }
+
+        private unsafe void FillPage(int k)
+        {
+            var (level, px, py, _) = _fillList![_fillFirst + k];
+            var span = new Span<ushort>((byte*)_fillBase + (long)k * PageBytes, PageBytes / 2);
+            _fillPages!.FillPoolPage(level, px, py, span, RowPitch / 2, HeightPool.Border, HeightPool.PageTexels);
         }
 
         // Copies of staged pages first .. first + count from the buffer into their slots, the pool from Common and back
