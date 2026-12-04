@@ -301,7 +301,8 @@ namespace Freefall.Graphics
         /// </summary>
         public static Impostor? Of(Prefab prefab, MaterialSwap? swap = null)
         {
-            if (prefab == null) return null;
+            // A server draws nothing: a capture would be G-buffer passes on its GPU for a picture nobody sees
+            if (prefab == null || !Engine.IsClient) return null;
             if (s_made.TryGetValue((prefab, swap), out var made)) return made;
             Impostor? impostor = null;
             s_nothing = null;
@@ -349,7 +350,7 @@ namespace Freefall.Graphics
         /// </summary>
         public static Impostor? OfMesh(Mesh mesh, Func<int, Material?> materialOf)
         {
-            if (mesh == null || mesh.MeshParts.Count == 0) return null;
+            if (mesh == null || mesh.MeshParts.Count == 0 || !Engine.IsClient) return null;   // a server: as Of
             var id = new System.Text.StringBuilder(mesh.Guid ?? "").Append('#').Append(mesh.GetInstanceId());
             foreach (int head in mesh.DrawPartIndices)
                 if (head < mesh.MeshParts.Count) id.Append('|').Append(materialOf(mesh.MeshParts[head].MaterialSlot)?.MaterialID ?? -1);

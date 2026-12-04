@@ -99,22 +99,27 @@ namespace Freefall.World
         {
             long start = Stopwatch.GetTimestamp();
 
-            // The shaders' far tier is on while any owner keeps records, or a tree outside the cells has an impostor
-            if (OwnerCount > 0 || LooseTrees.Count > 0)
+            // A server draws nothing: no far tier, no impostors, no far forest (WorldCells has no far forms there)
+            if (Engine.IsClient)
             {
-                if (FarTier.HeldOffWithin > 0f) FarTier.Band = 0f;
-                else if (!_farTierOn || FarTier.Band <= 0) FarTier.Band = FarTier.DefaultBand;
-                _farTierOn = true;
-            }
-            else if (_farTierOn)
-            {
-                FarTier.Band = 0;
-                _farTierOn = false;
-            }
+                // The shaders' far tier is on while any owner keeps records, or a tree outside the cells has an impostor
+                if (OwnerCount > 0 || LooseTrees.Count > 0)
+                {
+                    if (FarTier.HeldOffWithin > 0f) FarTier.Band = 0f;
+                    else if (!_farTierOn || FarTier.Band <= 0) FarTier.Band = FarTier.DefaultBand;
+                    _farTierOn = true;
+                }
+                else if (_farTierOn)
+                {
+                    FarTier.Band = 0;
+                    _farTierOn = false;
+                }
 
-            Impostors.Pump();   // compressed atlases the workers finished, in place of the captures' own
+                Impostors.Pump();   // compressed atlases the workers finished, in place of the captures' own
+            }
             ApplyMoves();   // spawners whose output moved: their records' cells where it stands now
-            LooseTrees.Update();   // trees that are no records: their far forest trees, if any came, went or moved
+            if (Engine.IsClient)
+                LooseTrees.Update();   // trees that are no records: their far forest trees, if any came, went or moved
 
             // Instances of slices spawned two frames ago go: their entities draw by now
             for (int i = Dropping.Count - 1; i >= 0; i--)
@@ -219,12 +224,13 @@ namespace Freefall.World
             Queued = _toSpawn.Count + _toInstance.Count;
         }
 
-        // The viewers, with the camera last (it alone when there are no viewers): who a look is made for
+        // The viewers, with the camera last (it alone when there are no viewers): who a look is made for. A server has no
+        // camera: its viewers (the players) alone, and none while nobody is connected
         private bool GatherViewers(out Vector3 eye, out float cullFactor)
         {
             _viewers.Clear();
             foreach (var v in Vicinity.Viewers) if (v != null) _viewers.Add(v.WorldPosition);
-            var cam = Camera.Main;
+            var cam = Engine.IsClient ? Camera.Main : null;
             var camera = cam?.Transform?.WorldPosition;
             if (_viewers.Count == 0 && camera != null) _viewers.Add(camera.Value);
             eye = camera ?? (_viewers.Count > 0 ? _viewers[0] : default);
@@ -257,7 +263,10 @@ namespace Freefall.World
         // Which slices want entities (a viewer within A) and which groups instances (the camera within their ring and a margin)
         private void Look()
         {
-            if (!GatherViewers(out var eye, out float cullFactor)) return;
+            // A server draws nothing: only which slices have entities, near its viewers, and also when it has none (the
+            // last player left: what was near goes)
+            bool pictured = Engine.IsClient;
+            if (!GatherViewers(out var eye, out float cullFactor) && pictured) return;
             int key = RingsKey(cullFactor);
             _lookedFrom.Clear();
             _lookedFrom.AddRange(_viewers);
@@ -279,9 +288,9 @@ namespace Freefall.World
             foreach (var slice in Active) { slice.Stamp = _stamp; _candidates.Add(slice); }
             int nearReach = (int)MathF.Ceiling(a * Leave / CellSize) + 1;
             foreach (var p in _viewers) Gather(p.X, p.Z, nearReach);
-            Gather(eye.X, eye.Z, (int)MathF.Ceiling(reach * Leave / CellSize) + 1);
+            if (pictured) Gather(eye.X, eye.Z, (int)MathF.Ceiling(reach * Leave / CellSize) + 1);
             // The slices wanted from further away than that grid reaches: by squares of cells, those within the longest ring
-            if (LongSquares.Count > 0)
+            if (pictured && LongSquares.Count > 0)
             {
                 float side = CellSize * LongSquareCells;
                 var (ex, ez) = LongKeyOf(KeyOf(eye.X, eye.Z));
@@ -342,39 +351,9 @@ namespace Freefall.World
                 else if (!near && slice.Spawned != null) _toDespawn.Add(slice);
                 slice.Near = near;
 
-                // By the cell's centre at the height of its placement nearest the camera's (the shaders fade each by the
-                // centre at its own height, common.fx FarTierCellOf: never nearer than this); each group by its own ring
-                float cx = slice.Centre.X - eye.X, cz = slice.Centre.Y - eye.Z;
-                float cy = MathF.Max(MathF.Max(slice.MinY - eye.Y, 0f), eye.Y - slice.MaxY);
-                float c = cx * cx + cy * cy + cz * cz;
+                // A server only keeps what is near: it draws no instances
                 bool wanted = near || slice.Spawned != null;
-                if (slice.LookedWith == key && c >= slice.StableFrom && c < slice.StableTo)
-                    // Between the rings the last walk found, and nothing made or dropped since: as it was
-                    wanted |= slice.GroupsWanted;
-                else
-                {
-                    walked++;
-                    float from = 0f, to = float.MaxValue;
-                    bool groupsWanted = false, owed = false;
-                    foreach (var g in slice.Groups)
-                    {
-                        float ring = RingOf(g, cullFactor) + RingMargin;
-                        float ringEnter = ring * ring, ringLeave = ringEnter * Leave * Leave;
-                        bool inRing = g.InRing ? c < ringLeave : c < ringEnter;
-                        g.InRing = inRing;
-                        if (inRing) to = MathF.Min(to, ringLeave);
-                        else from = MathF.Max(from, ringEnter);
-                        if (inRing && g.Draws == null && slice.Spawned == null) { _toInstance.Add((g, c)); owed = true; }
-                        else if (!inRing && g.Draws != null) { _toDrop.Add(g); owed = true; }
-                        groupsWanted |= inRing || g.Draws != null;
-                    }
-                    slice.StableFrom = from;
-                    slice.StableTo = to;
-                    slice.GroupsWanted = groupsWanted;
-                    // With instances owed it is walked again next time: the lists are made anew by every look
-                    slice.LookedWith = owed ? 0 : key;
-                    wanted |= groupsWanted;
-                }
+                if (pictured) wanted |= WantsInstances(slice, eye, key, cullFactor, ref walked);
 
                 if (wanted != slice.InActive)
                 {
@@ -388,6 +367,42 @@ namespace Freefall.World
             LastLookSquaresPassed = passed;
             _toSpawn.Sort((x, y) => x.Distance.CompareTo(y.Distance));
             _toInstance.Sort((x, y) => x.Distance.CompareTo(y.Distance));
+        }
+
+        // Which of a slice's groups want instances (the camera within their ring and a margin), queued to be made or
+        // dropped; whether any is wanted or still has them
+        private bool WantsInstances(Slice slice, Vector3 eye, int key, float cullFactor, ref int walked)
+        {
+            // By the cell's centre at the height of its placement nearest the camera's (the shaders fade each by the
+            // centre at its own height, common.fx FarTierCellOf: never nearer than this); each group by its own ring
+            float cx = slice.Centre.X - eye.X, cz = slice.Centre.Y - eye.Z;
+            float cy = MathF.Max(MathF.Max(slice.MinY - eye.Y, 0f), eye.Y - slice.MaxY);
+            float c = cx * cx + cy * cy + cz * cz;
+            if (slice.LookedWith == key && c >= slice.StableFrom && c < slice.StableTo)
+                // Between the rings the last walk found, and nothing made or dropped since: as it was
+                return slice.GroupsWanted;
+
+            walked++;
+            float from = 0f, to = float.MaxValue;
+            bool groupsWanted = false, owed = false;
+            foreach (var g in slice.Groups)
+            {
+                float ring = RingOf(g, cullFactor) + RingMargin;
+                float ringEnter = ring * ring, ringLeave = ringEnter * Leave * Leave;
+                bool inRing = g.InRing ? c < ringLeave : c < ringEnter;
+                g.InRing = inRing;
+                if (inRing) to = MathF.Min(to, ringLeave);
+                else from = MathF.Max(from, ringEnter);
+                if (inRing && g.Draws == null && slice.Spawned == null) { _toInstance.Add((g, c)); owed = true; }
+                else if (!inRing && g.Draws != null) { _toDrop.Add(g); owed = true; }
+                groupsWanted |= inRing || g.Draws != null;
+            }
+            slice.StableFrom = from;
+            slice.StableTo = to;
+            slice.GroupsWanted = groupsWanted;
+            // With instances owed it is walked again next time: the lists are made anew by every look
+            slice.LookedWith = owed ? 0 : key;
+            return groupsWanted;
         }
 
         // The slices in the grid squares within reach squares of (x, z), each once per look
@@ -416,6 +431,7 @@ namespace Freefall.World
     /// cull and one draw for all of them (instances and near entities draw through the engine's batches).
     /// </summary>
     [UpdateInEditor]
+    [ClientOnly]
     [UpdateInGroup(typeof(RenderGroup))]
     public sealed class WorldCellDrawSystem : EntitySystem
     {

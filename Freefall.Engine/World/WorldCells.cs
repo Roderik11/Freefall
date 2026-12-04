@@ -60,6 +60,11 @@ namespace Freefall.World
     /// <para>A near cell is one container entity per owner ("Cell x,z" under the owner's output) with one static body:
     /// <see cref="PCGComponent.GeneratorOf"/> still finds the generator, and the cell is one PhysX actor.</para>
     ///
+    /// <para><b>On a dedicated server</b> (<see cref="Engine.IsClient"/> false) nothing is drawn: the records and the
+    /// entities near a viewer (every player) are all there is. No kind has a ring or a far form, no instances are made
+    /// and no impostor is asked for; the near ring is the client's, so colliders and records with state are there round
+    /// every player as they would be round the one player of a client.</para>
+    ///
     /// Main thread.
     /// </summary>
     public static class WorldCells
@@ -422,6 +427,19 @@ namespace Freefall.World
         {
             k.Coarse = false;
             k.NoFar = false;
+
+            // A server draws nothing: no far form (no impostor is asked for, which would capture one on the GPU), no
+            // instances, and a ring of 0 keeps every slice out of the long squares, so the look meets only what is near
+            if (!Engine.IsClient)
+            {
+                k.FarNow = FarForm.None;
+                k.NoFar = true;
+                k.ImpostorRing = 0f;
+                k.Ring = 0f;
+                k.Profile = 0;
+                return;
+            }
+
             // Auto: an impostor for a tree (its last LOD is cards), a rock (CliffRock shells) and a bush (a plant with a
             // LOD chain), nothing for the rest
             k.FarNow = k.Far == FarForm.Auto && PrefabShapes.WantsImpostor(k.Prefab) ? FarForm.Impostor : k.Far;
@@ -827,6 +845,13 @@ namespace Freefall.World
         private static void PrepareFar(Built b)
         {
             var o = b.O;
+            if (!Engine.IsClient)   // a server: no far forms (ResolveRing gave every kind none)
+            {
+                b.Shapes = Array.Empty<PrefabShapes.Part[]>();
+                b.AnyFar = false;
+                o.FarOwed = false;
+                return;
+            }
             b.Shapes = o.Kinds.Select(k => k.FarNow == FarForm.Cards ? PrefabShapes.Of(k.Prefab) : Array.Empty<PrefabShapes.Part>()).ToArray();
             b.AnyFar = o.Kinds.Any(k => k.FarNow is FarForm.Cards or FarForm.Impostor);
             if (!b.AnyFar) return;
@@ -1193,7 +1218,8 @@ namespace Freefall.World
         /// form at its ring.</summary>
         internal static int AddInstances(Group g)
         {
-            if (g.Draws != null || g.Slice.Gone) return 0;
+            // A server draws nothing (the look never wants instances there; this holds for Despawn too)
+            if (g.Draws != null || g.Slice.Gone || !Engine.IsClient) return 0;
             g.Slice.LookedWith = 0;
             var o = g.Slice.Owner;
             var kind = o.Kinds[g.Kind];

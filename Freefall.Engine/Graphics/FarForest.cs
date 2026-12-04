@@ -337,6 +337,8 @@ namespace Freefall.Graphics
         /// </summary>
         public void Set(object owner, IReadOnlyList<Kind> kinds, ReadOnlySpan<Tree> trees)
         {
+            if (!Engine.IsClient) return;   // a server draws nothing: no trees uploaded, no impostors held
+
             // Its kinds first (before letting go of the old ones, so a kind it keeps keeps its slot and its textures)
             var slots = new int[kinds.Count];
             for (int k = 0; k < kinds.Count; k++) slots[k] = AcquireSlot(kinds[k]);

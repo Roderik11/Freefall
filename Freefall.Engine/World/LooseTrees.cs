@@ -52,6 +52,7 @@ namespace Freefall.World
         /// <summary>The renderer registered its draws.</summary>
         public static void Drawn(MeshRenderer renderer)
         {
+            if (!Engine.IsClient) return;   // a server has no far forest: nothing to note for it
             var mesh = renderer.Mesh;
             Forget(renderer);
             if (mesh == null) return;

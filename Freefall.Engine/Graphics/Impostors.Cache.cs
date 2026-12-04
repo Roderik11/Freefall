@@ -473,6 +473,7 @@ namespace Freefall.Graphics
         /// ones. Main thread, once a frame (WorldCellSystem).</summary>
         public static void Pump()
         {
+            if (!Engine.IsClient) return;   // a server draws nothing: it never captures (Of), so nothing comes back
             if (!s_pruned) PruneOldVersions();
             TrackView();
             while (s_compressed.TryDequeue(out var done))
