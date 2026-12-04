@@ -22,7 +22,9 @@ namespace Freefall.Server
     /// Switches: <c>--game &lt;folder&gt;</c>, <c>--scene &lt;name&gt;</c> (default: the build's last scene),
     /// <c>--viewer x,z</c> or <c>x,y,z</c>, <c>--tick &lt;hz&gt;</c> (60), <c>--quit &lt;seconds&gt;</c> (after the scene is ready),
     /// <c>--status &lt;seconds&gt;</c> (a status line that often, 10), <c>--log &lt;file&gt;</c> (instead of server.log),
-    /// <c>--admin-port &lt;n&gt;</c> (21730; 0 = no admin host).
+    /// <c>--admin-port &lt;n&gt;</c> (21730; 0 = no admin host), <c>--port &lt;n&gt;</c> (the players' UDP port, 21740; 0 = none),
+    /// <c>--allow-wrong-world</c> (a client whose world fingerprint differs is let in with a warning instead of refused),
+    /// <c>--net-test fingerprint</c> (takes every client's world for another: tests the refusal).
     /// </summary>
     static class Program
     {
@@ -31,6 +33,8 @@ namespace Freefall.Server
         static Vector3? viewerAt;
         static double tickHz = 60, quitAfter = -1, statusEvery = 10;
         static int adminPort = AdminHost.DefaultPort;
+        static int gamePort = Freefall.Net.Net.DefaultPort;
+        static bool allowWrongWorld;
         static string? logPath;
         static volatile bool stopping;
 
@@ -118,6 +122,14 @@ namespace Freefall.Server
             // The stand-in viewer: the world cells, the terrain's collision and the NPCs' rings follow viewers
             if (viewerAt is { } at)
                 TestViewers.Add("--viewer", at.X, at.Z, at.Y == 0f ? null : at.Y);
+
+            // The game's traffic: players may connect from now on; they are welcomed once the scene is ready
+            Freefall.Net.Net.TickRate = (float)tickHz;
+            Freefall.Net.Net.RefuseWrongFingerprint = !allowWrongWorld;
+            if (gamePort > 0 && Freefall.Net.Net.Listen(gamePort))
+                ServerPlayers.Watch();
+            else if (gamePort > 0)
+                Log($"[Server] Players cannot connect: UDP port {gamePort} is taken (--port picks another)");
 
             SceneLoad.LogSteps = true;
             Log($"[Server] Loading {scene.Name}");
@@ -273,6 +285,16 @@ namespace Freefall.Server
                         break;
                     case "--admin-port" when i + 1 < args.Length:
                         adminPort = Math.Clamp(int.Parse(args[++i], CultureInfo.InvariantCulture), 0, 65535);
+                        break;
+                    case "--port" when i + 1 < args.Length:
+                        gamePort = Math.Clamp(int.Parse(args[++i], CultureInfo.InvariantCulture), 0, 65535);
+                        break;
+                    case "--allow-wrong-world":
+                        allowWrongWorld = true;
+                        break;
+                    case "--net-test" when i + 1 < args.Length:
+                        // Tests of the refusals from the server's side: "fingerprint" takes every client's world for another
+                        Freefall.Net.Net.TestMismatch = args[++i];
                         break;
                 }
             }

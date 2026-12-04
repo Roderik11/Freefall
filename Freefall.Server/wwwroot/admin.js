@@ -100,6 +100,42 @@ function showStatus(s) {
     ? 'Shutdown in ' + Math.ceil(s.shutdown.inSeconds) + ' s' + (s.shutdown.reason ? ': ' + s.shutdown.reason : '') : '';
 
   showViewers(s.viewers);
+  showPlayers(s.players || [], s.gamePort);
+}
+
+function bytes(n) {
+  if (n < 1024) return n + ' B';
+  if (n < 1048576) return (n / 1024).toFixed(1) + ' KiB';
+  return (n / 1048576).toFixed(1) + ' MiB';
+}
+
+function showPlayers(players, port) {
+  const joined = players.filter(p => p.state === 'joined').length;
+  $('playersInfo').textContent = (port ? 'UDP ' + port + ', ' : 'not listening, ') + joined + ' joined' +
+    (players.length > joined ? ', ' + (players.length - joined) + ' joining' : '');
+  const body = $('players');
+  body.replaceChildren();
+  for (const p of players) {
+    const tr = document.createElement('tr');
+    const cells = [p.id, p.name, p.state, p.endPoint || '-', fixed(p.roundTripMs, 0) + ' ms', fixed(p.lossPercent, 1) + ' %',
+      bytes(p.bytesIn), bytes(p.bytesOut), p.joinedUtc ? p.joinedUtc.replace('T', ' ').slice(0, 19) : '-',
+      p.seconds != null ? duration(p.seconds) : '-'];
+    for (const value of cells) {
+      const td = document.createElement('td');
+      td.textContent = value;
+      tr.appendChild(td);
+    }
+    body.appendChild(tr);
+  }
+  if (!players.length) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 10;
+    td.className = 'muted';
+    td.textContent = 'No players';
+    tr.appendChild(td);
+    body.appendChild(tr);
+  }
 }
 
 function showViewers(viewers) {
@@ -282,6 +318,11 @@ function connect() {
     } else if (message.type === 'status') {
       showStatus(message.status);
       addPoint(message.status.uptime, message.status.tick.avgMs, message.status.tick.maxMs);
+    } else if (message.type === 'player') {
+      // A join or a leave as it happens (the table follows with the next status); the log has the engine's line too
+      say(`${message.player.name} (#${message.player.id}) ${message.event}` +
+        (message.player.endPoint ? ' from ' + message.player.endPoint : ''), message.event === 'joined');
+      refreshStatus();
     }
   };
   socket.onclose = () => {

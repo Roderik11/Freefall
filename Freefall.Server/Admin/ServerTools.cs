@@ -15,7 +15,8 @@ namespace Freefall.Server.Admin
     {
         public const string Instructions =
             "Controls a running Freefall dedicated server (a published game with no window, ticking at a fixed rate). " +
-            "Start with server_status: scene, load in progress, tick times, entities, memory, test viewers, uptime. " +
+            "Start with server_status: scene, load in progress, tick times, entities, memory, test viewers, players, uptime. " +
+            "player_list shows who is connected over the game's UDP port, with round trip, loss and bytes. " +
             "Reads (status, ticks, log, viewers) come from a snapshot and never wait for a tick; engine_stats and profiler run " +
             "between ticks. Everything that changes something (scene_load, viewer_*, server_shutdown, route_call with POST) " +
             "goes into the audit log (audit_log). Test viewers stand in for players: the world cells, the terrain's collision " +
@@ -89,6 +90,11 @@ namespace Freefall.Server.Admin
         public static Task<CallToolResult> ConsoleLog(int count = 50, int offset = 0,
             [Description("Only lines after this sequence number; -1 = the newest")] long after = -1)
             => McpBridge.Get("/api/console/log", ("count", count), ("offset", offset), ("after", after));
+
+        [McpServerTool(Name = "player_list", Title = "List players", ReadOnly = true, OpenWorld = false)]
+        [Description("The players connected over the game's UDP port: id, name, state (joined, or joining: loading the server's " +
+                     "scene), endpoint, round trip ms, loss %, bytes and packets in and out, when they joined and for how long.")]
+        public static Task<CallToolResult> Players() => McpBridge.Get("/api/server/players");
 
         [McpServerTool(Name = "viewer_list", Title = "List viewers", ReadOnly = true, OpenWorld = false)]
         [Description("The test viewers (id, name, position, whether they stand on the ground), and how many viewers the world follows.")]

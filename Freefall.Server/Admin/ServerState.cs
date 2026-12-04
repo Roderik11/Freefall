@@ -210,6 +210,8 @@ namespace Freefall.Server.Admin
                 Vicinity = new VicinityStatus(Vicinity.Count, Vicinity.Active),
                 Shutdown = ShutdownAt is { } s ? new ShutdownStatus(Math.Round(Math.Max(0, s.At - now), 1), s.Reason) : null,
                 Sockets = Program.Host?.Sockets.Count ?? 0,
+                GamePort = Freefall.Net.Net.Port,
+                Players = ServerPlayers.Describe(),
             };
             Snapshot = snapshot;
             return snapshot;
@@ -257,6 +259,10 @@ namespace Freefall.Server.Admin
         public ShutdownStatus? Shutdown { get; init; }
         /// <summary>Pages connected to /ws.</summary>
         public int Sockets { get; init; }
+        /// <summary>The UDP port players connect to (0: not listening).</summary>
+        public int GamePort { get; init; }
+        /// <summary>The players who joined and those still joining: endpoint, round trip, loss, bytes.</summary>
+        public List<PlayerStatus> Players { get; init; } = new();
     }
 
     /// <summary>The process's memory from GetProcessMemoryInfo: cheap, where Process.WorkingSet64 walks every process.</summary>

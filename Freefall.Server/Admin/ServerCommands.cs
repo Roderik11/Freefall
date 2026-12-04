@@ -151,6 +151,19 @@ namespace Freefall.Server.Admin
         public override CommandResult Execute(CommandContext context) => CommandResult.Json(ProfilerReport.Build(context.Query));
     }
 
+    [CommandRoute("GET", "/api/server/players")]
+    [Description("The players: id, name, state (joined, or joining: loading the scene), endpoint, round trip ms, loss %, bytes and packets in and out, when they joined and for how long. The UDP port they connect to.")]
+    public sealed class PlayersCommand : Command, IAsyncCommand
+    {
+        public override CommandResult Execute(CommandContext context)
+            => CommandResult.Json(new { port = Freefall.Net.Net.Port, players = ServerPlayers.Describe() });
+
+        public Task<CommandResult> ExecuteAsync(CommandContext context)
+            => Task.FromResult(ServerState.Snapshot is { } s
+                ? CommandResult.Json(new { port = s.GamePort, players = s.Players })
+                : CommandResult.Error(503, "The server has not ticked yet"));
+    }
+
     [CommandRoute("GET", "/api/server/viewers")]
     [Description("The test viewers (id, name, position, whether they stand on the ground) and how many viewers the world follows.")]
     public sealed class ViewersCommand : Command, IAsyncCommand
