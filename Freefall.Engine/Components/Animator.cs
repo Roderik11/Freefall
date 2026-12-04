@@ -509,7 +509,6 @@ namespace Freefall.Components
                             M12 = BitConverter.UInt32BitsToSingle(entry.Buffer.Written ? entry.Buffer.WrittenSrvIndex : 0u),
                         };
                         entry.Buffer.BulkWriteNext(entry.StagingMatrices);
-                        entry.Buffer.LastWriteFrame = Engine.FrameIndex;
                     }
                 }
 
