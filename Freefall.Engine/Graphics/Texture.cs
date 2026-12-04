@@ -10,6 +10,10 @@ using Freefall.Assets;
 
 namespace Freefall.Graphics
 {
+    // [ClientOnly]: a dedicated server draws nothing and never loads a texture asset. A reference to one (a material's slot,
+    // a terrain layer's, an item's icon) reads null there (AssetManager.LoadByGuid, YAMLSerializer); the engine's own
+    // textures (InternalAssets) are made and registered as anywhere, so references to them still resolve
+    [ClientOnly]
     [AssetTypeAlias("DdsTextureData")]
     public partial class Texture : Asset, IDisposable
     {

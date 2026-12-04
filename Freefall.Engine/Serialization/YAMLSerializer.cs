@@ -788,6 +788,11 @@ namespace Freefall.Serialization
                 if (string.IsNullOrEmpty(guidValue))
                     return;
 
+                // An asset type this process never loads ([ClientOnly] on a dedicated server: textures, sounds): no stub,
+                // nothing to resolve, the field reads null (a server build does not even hold the asset)
+                if (!Engine.RunsHere(field.Type))
+                    return;
+
                 // Always create stub + collect deferred reference
                 try
                 {
@@ -908,6 +913,11 @@ namespace Freefall.Serialization
 
                         if (isGuid)
                         {
+                            // Never loaded in this process (see the single reference): left out of the list, which
+                            // code checks by its Count, where a null element would be taken for a take to play
+                            if (!Engine.RunsHere(eltype))
+                                continue;
+
                             // Always create stub + collect deferred reference
                             var stub = (Asset)Activator.CreateInstance(eltype);
                             stub.Guid = scalarValue;

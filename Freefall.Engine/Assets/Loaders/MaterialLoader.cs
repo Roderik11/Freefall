@@ -105,14 +105,18 @@ namespace Freefall.Assets.Loaders
 
         private static void ApplyDefinition(Material material, MaterialDefinition def, AssetManager manager, bool resetMissing = false)
         {
-            // Resolve and bind textures
-            foreach (var (slot, texRef) in def.TextureRefs)
+            // Resolve and bind textures. Not on a dedicated server, which draws nothing and loads no texture (Texture is
+            // [ClientOnly]): its materials keep their slots' defaults, and a server build does not hold the textures
+            if (Engine.IsClient)
             {
-                var texture = TextureLoader.LoadForMaterial(manager, texRef);   // cold: on the GPU while drawn
-                if (texture != null)
-                    material.SetTexture(slot, texture);
-                else
-                    Debug.LogWarning("MaterialLoader", $"Could not resolve texture '{texRef}' for slot '{slot}'");
+                foreach (var (slot, texRef) in def.TextureRefs)
+                {
+                    var texture = TextureLoader.LoadForMaterial(manager, texRef);   // cold: on the GPU while drawn
+                    if (texture != null)
+                        material.SetTexture(slot, texture);
+                    else
+                        Debug.LogWarning("MaterialLoader", $"Could not resolve texture '{texRef}' for slot '{slot}'");
+                }
             }
 
             // Load material properties — data-driven via MaterialProperty.TryParseAndSet

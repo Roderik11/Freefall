@@ -4,6 +4,12 @@ using Vortice.XAudio2;
 
 namespace Freefall.Assets
 {
+    /// <summary>
+    /// A sound as it was imported. [ClientOnly]: a dedicated server plays nothing and never loads one; a reference to one
+    /// (a sound bank's takes, a weapon's loose) reads null there, and a list of them leaves it out
+    /// (AssetManager.LoadByGuid, YAMLSerializer).
+    /// </summary>
+    [ClientOnly]
     public class AudioClip : Asset
     {
         public AudioBuffer Buffer { get; set; }

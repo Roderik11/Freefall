@@ -525,6 +525,12 @@ namespace Freefall.Assets
                 _assets.TryRemove(cacheKey, out _);
             }
 
+            // A type this process never loads ([ClientOnly] on a dedicated server: textures, sounds): null, quietly, even
+            // when the packs hold it (a server build does not, and every reference would warn). What was registered
+            // above (the engine's own textures) still resolves.
+            if (!Engine.RunsHere(typeof(T)))
+                return null;
+
             // Resolve GUID → cache file path
             var cachePath = AssetDatabase.ResolveCachePathByGuid(guid);
             if (cachePath == null || !Artifacts.Exists(cachePath))
@@ -542,6 +548,8 @@ namespace Freefall.Assets
             var recordedType = AssetDatabase.GetAssetType(guid);
             if (recordedType != null && !assetType.IsAssignableFrom(recordedType) && !recordedType.IsAssignableFrom(assetType))
                 return null;
+            if (recordedType != null && !Engine.RunsHere(recordedType))
+                return null;   // asked for as a base type (Asset) of one this process never loads
 
             // Read before the cache file: an import finishing mid-load gets a newer stamp and triggers a reload.
             long importStamp = AssetDatabase.ImportStamp;
