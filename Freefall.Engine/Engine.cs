@@ -652,6 +652,8 @@ namespace Freefall
 
             // Silent at once: the window is gone by now, and the teardown below takes seconds (music played on through it)
             AudioDevice?.StopEngine();
+            // The streams' threads read their voices until disposed: closed before anything they play on is released
+            Audio.AudioStream.CloseAll();
 
             var watch = System.Diagnostics.Stopwatch.StartNew();
             var parts = new List<string>();

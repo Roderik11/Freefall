@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -24,6 +25,10 @@ namespace Freefall.Audio
     {
         const int BufferCount = 4;
         const float BufferSeconds = 0.5f;
+
+        // Every stream not yet disposed, for CloseAll
+        static readonly List<AudioStream> s_live = new();
+        static readonly object s_liveLock = new();
 
         readonly VorbisReader _reader;
         readonly IXAudio2SourceVoice _voice;
@@ -119,6 +124,20 @@ namespace Freefall.Audio
             _voice.Start();
             _thread = new Thread(Feed) { IsBackground = true, Name = "AudioStream " + clip.Name, Priority = ThreadPriority.AboveNormal };
             _thread.Start();
+            lock (s_liveLock) s_live.Add(this);
+        }
+
+        /// <summary>
+        /// Closes every stream that has not been disposed. <see cref="Engine.Shutdown"/> calls it before the audio
+        /// device is released: nothing disposes the music's and the ambience's streams at quit, and a stream's thread
+        /// reads its voice every quarter second, so the first read after the device was gone took the process down (an
+        /// access violation in StateNoSamplesPlayed, after the window had closed: 0.1.56 and 0.1.57).
+        /// </summary>
+        internal static void CloseAll()
+        {
+            AudioStream[] live;
+            lock (s_liveLock) live = s_live.ToArray();
+            foreach (var stream in live) stream.Dispose();
         }
 
         // On XAudio2's thread: only wakes the decoding thread
@@ -176,6 +195,7 @@ namespace Freefall.Audio
         {
             if (_disposed) return;
             _disposed = true;
+            lock (s_liveLock) s_live.Remove(this);
 
             _stopping = true;
             _bufferEnded.Set();
