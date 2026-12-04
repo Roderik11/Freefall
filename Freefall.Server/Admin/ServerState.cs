@@ -129,7 +129,8 @@ namespace Freefall.Server.Admin
             // At least half a second: the reply to whoever asked goes out before the host stops
             seconds = Math.Max(0.5, seconds);
             ShutdownAt = (Clock.Elapsed.TotalSeconds + seconds, reason);
-            announced = int.MaxValue;
+            // This line says the first time; the countdown goes on from the next mark under it
+            announced = Announce.Where(m => m >= seconds).DefaultIfEmpty(int.MaxValue).Min();
             Program.Log($"[Server] Shutting down in {seconds:0.#} s{(reason != null ? $": {reason}" : "")}");
             Publish();
         }
