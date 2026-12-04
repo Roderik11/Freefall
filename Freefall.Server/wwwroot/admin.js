@@ -171,7 +171,8 @@ function drawChart() {
   const budget = 1000 / hz;
   const top = Math.max(budget * 1.25, ...points.map(p => p.max)) * 1.05;
   const left = 34, bottom = height - 16, plotW = width - left - 6;
-  const x = i => left + (points.length <= 1 ? plotW : (i / (CHART_SECONDS - 1)) * plotW + (CHART_SECONDS - points.length) / (CHART_SECONDS - 1) * plotW);
+  // the newest second at the right edge, one step per second
+  const x = i => left + plotW * (CHART_SECONDS - points.length + i) / (CHART_SECONDS - 1);
   const y = ms => bottom - (ms / top) * (bottom - 6);
 
   // grid and axis labels

@@ -247,6 +247,8 @@ namespace Freefall.Hosting
             catch (Exception ex)
             {
                 Debug.LogWarning("CommandServer", $"Failed to start: {ex.Message}");
+                // A port in use: the owner runs on without a host, so nothing of this one may linger
+                try { (_app as IDisposable)?.Dispose(); } catch { }
                 _app = null;
             }
         }
