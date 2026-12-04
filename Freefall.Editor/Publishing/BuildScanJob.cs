@@ -23,10 +23,13 @@ namespace Freefall.Editor.Publishing
         public static BuildScan? Latest(BuildProfile profile) =>
             profile.Guid != null && _latest.TryGetValue(profile.Guid, out var scan) ? scan : null;
 
-        /// <summary>Keep a finished scan as the profile's latest (any thread).</summary>
+        /// <summary>
+        /// Keep a finished scan as the profile's latest (any thread). Only a scan for the profile's own target is kept: a
+        /// server scan of the game's profile (MCP target) would leave the inspector's texture list empty.
+        /// </summary>
         public static void Store(BuildProfile profile, BuildScan scan)
         {
-            if (profile.Guid == null) return;
+            if (profile.Guid == null || scan.Target != profile.Target) return;
             _latest[profile.Guid] = scan;
             Interlocked.Increment(ref _version);
         }
@@ -34,20 +37,25 @@ namespace Freefall.Editor.Publishing
         /// <summary>The steps a scan adds to a job, with their weights (seconds measured on the Game profile).</summary>
         internal static (string, double)[] Steps => new (string, double)[] { (Following, 0.5), (Measuring, 3), (Writing, 0.2) };
 
-        /// <summary>Main thread: start a Scan. Throws InvalidOperationException while another job runs.</summary>
-        public static Task<BuildScan> Start(BuildProfile profile, bool compareLoaded = false)
+        /// <summary>
+        /// Main thread: start a Scan, for the profile's Target or <paramref name="target"/>. Throws InvalidOperationException
+        /// while another job runs.
+        /// </summary>
+        public static Task<BuildScan> Start(BuildProfile profile, bool compareLoaded = false, BuildTarget? target = null)
         {
             var job = ProgressJob.Start($"Scanning {profile.Name}", "Scan", Steps);
+            var forTarget = target ?? profile.Target;
             return Task.Run(async () =>
             {
                 try
                 {
-                    var scan = await Run(job, profile, compareLoaded);
+                    var scan = await Run(job, profile, compareLoaded, forTarget);
                     var over = scan.Textures?.Over;
-                    Debug.LogAlways($"[Build] {profile.Name}: {scan.Artifacts.Count:N0} assets, {BuildScan.Size(scan.TotalBytes)}, " +
+                    Debug.LogAlways($"[Build] {profile.Name} ({scan.Target}): {scan.Artifacts.Count:N0} assets, {BuildScan.Size(scan.TotalBytes)}, " +
                                     $"{scan.Warnings.Count} warnings, {job.Elapsed.TotalSeconds:0.0} s" +
+                                    (scan.Client != null ? $"; the client build {BuildScan.Size(scan.Client.TotalBytes)}" : "") +
                                     (over != null ? $"; {over.Count} textures over {profile.TextureBudget} px ({BuildScan.Size(over.Sum(t => t.Artifact.Size))})" : "") +
-                                    $". Report: {profile.ReportPath}");
+                                    $". Report: {ReportPath(profile, scan.Target)}");
                     await job.Finish($"{scan.Artifacts.Count:N0} assets, {BuildScan.Size(scan.TotalBytes)}: report written");
                     return scan;
                 }
@@ -60,21 +68,28 @@ namespace Freefall.Editor.Publishing
             });
         }
 
-        /// <summary>Worker: a scan's steps inside a running job, the report written and the scan kept.</summary>
-        internal static async Task<BuildScan> Run(ProgressJob job, BuildProfile profile, bool compareLoaded = false)
+        /// <summary>
+        /// Worker: a scan's steps inside a running job, the report written and the scan kept. <paramref name="target"/>
+        /// null = the profile's.
+        /// </summary>
+        internal static async Task<BuildScan> Run(ProgressJob job, BuildProfile profile, bool compareLoaded = false, BuildTarget? target = null)
         {
             BuildScan scan = null!;
+            var forTarget = target ?? profile.Target;
             await job.Step(Following, () => Task.Run(() =>
             {
-                job.Report("From the scenes down", 0f);
-                scan = DependencyScanner.Scan(profile);
+                job.Report(forTarget == BuildTarget.Server ? "From the scenes down, for a server and for the game" : "From the scenes down", 0f);
+                scan = DependencyScanner.Scan(profile, forTarget);
                 if (compareLoaded) scan.LoadedNotReached = DependencyScanner.LoadedNotReached(scan);
             }));
             await job.Step(Measuring, () => Task.Run(() => scan.Textures = profile.MeasureTextures(scan, job.Report)));
-            await job.Step(Writing, () => Task.Run(() => scan.WriteReport(profile.ReportPath)));
+            await job.Step(Writing, () => Task.Run(() => scan.WriteReport(ReportPath(profile, forTarget))));
             Store(profile, scan);
             return scan;
         }
+
+        /// <summary>A scan's report: next to the folder a build for that target goes to (BuildProfile.OutputFolderFor).</summary>
+        public static string ReportPath(BuildProfile profile, BuildTarget target) => BuildProfile.ReportPathFor(profile.OutputFolderFor(target));
     }
 
     /// <summary>

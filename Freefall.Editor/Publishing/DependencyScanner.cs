@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text;
 using Freefall.Assets;
+using Freefall.Assets.Packers;
 
 namespace Freefall.Editor.Publishing
 {
@@ -49,6 +50,15 @@ namespace Freefall.Editor.Publishing
     public sealed class BuildScan
     {
         public BuildProfile Profile = null!;
+        /// <summary>What the scan was for: a server's leaves out what a server never reads (DependencyScanner).</summary>
+        public BuildTarget Target;
+        /// <summary>
+        /// A server scan's comparison: the client build of the same scenes, scanned with it. The report shows what the
+        /// server leaves out against it, by type and by why. Null for a client scan.
+        /// </summary>
+        public BuildScan? Client;
+        /// <summary>A server scan's [ClientOnly] documents in the scenes and prefabs it read, by type: their references were not followed.</summary>
+        public Dictionary<string, int> ClientOnlyDocuments = new(StringComparer.Ordinal);
         public List<BuildArtifact> Artifacts = new();
         public List<string> Warnings = new();
         /// <summary>
@@ -94,6 +104,21 @@ namespace Freefall.Editor.Publishing
                 ? DependencyScanner.AlwaysPublishFolder + " folders" : $"{a.Origin.Name} ({a.Origin.Root})")
             .Select(g => (g.Key, g.Count(), g.Sum(a => a.Size))).ToList();
 
+        /// <summary>
+        /// A server scan against its <see cref="Client"/>: what the client build packs and the server's does not, by why
+        /// (textures, audio, impostors, or reached only through client-only components), largest first. Empty without one.
+        /// </summary>
+        public List<(string Why, int Count, long Bytes, List<(string Type, int Count, long Bytes)> Types)> LeftOutForServer()
+        {
+            if (Client == null) return new();
+            var kept = new HashSet<string>(Artifacts.Select(a => a.Guid), StringComparer.OrdinalIgnoreCase);
+            return Client.Artifacts.Where(a => !kept.Contains(a.Guid))
+                .GroupBy(a => DependencyScanner.NeverOnServer(a.DataType) is { } why ? why : "reached only through client-only components")
+                .Select(g => (g.Key, g.Count(), g.Sum(a => a.Size),
+                              g.GroupBy(a => a.DataType).Select(t => (t.Key, t.Count(), t.Sum(a => a.Size))).OrderByDescending(t => t.Item3).ToList()))
+                .OrderByDescending(g => g.Item3).ToList();
+        }
+
         public static string FolderOf(string sourcePath)
         {
             if (string.IsNullOrEmpty(sourcePath)) return "(Cache only)";
@@ -109,11 +134,14 @@ namespace Freefall.Editor.Publishing
         public void WriteReport(string path, bool published = false)
         {
             var sb = new StringBuilder();
-            sb.AppendLine($"Build report: {Profile.ResolvedProductName} (profile {Profile.Name}), {Time:yyyy-MM-dd HH:mm:ss}");
+            bool server = Target == BuildTarget.Server;
+            sb.AppendLine($"Build report: {Profile.ResolvedProductName} (profile {Profile.Name}, target {Target}), {Time:yyyy-MM-dd HH:mm:ss}");
             sb.AppendLine(published ? "Published: the summary of the publish is at the end." : "Scan only: nothing was published.");
+            if (server)
+                sb.AppendLine("A dedicated server's build: no textures, audio or impostors, and nothing that only [ClientOnly] components name.");
             sb.AppendLine();
 
-            sb.AppendLine("Scenes (the game starts in the first):");
+            sb.AppendLine(server ? "Scenes (the server loads the last unless its --scene names another):" : "Scenes (the game starts in the first):");
             int n = 1;
             foreach (var scene in Scenes)
                 sb.AppendLine(scene.Root != null
@@ -122,16 +150,52 @@ namespace Freefall.Editor.Publishing
             sb.AppendLine();
 
             sb.AppendLine($"Total: {Artifacts.Count:N0} assets, {Size(TotalBytes)} (scan {Elapsed.TotalSeconds:0.0} s)");
+            if (Client != null)
+            {
+                var left = LeftOutForServer();
+                sb.AppendLine($"The client build of the same scenes: {Client.Artifacts.Count:N0} assets, {Size(Client.TotalBytes)}. " +
+                              $"The server leaves out {left.Sum(l => l.Count):N0} assets, {Size(left.Sum(l => l.Bytes))}:");
+                foreach (var (why, count, bytes, types) in left)
+                    sb.AppendLine($"  {Size(bytes),10}  {count,7:N0}  {why}" +
+                                  (types.Count > 1 ? $" ({string.Join(", ", types.Take(8).Select(t => $"{t.Type} {Size(t.Bytes)}"))})" : ""));
+                if (left.Count == 0) sb.AppendLine("  nothing");
+            }
             sb.AppendLine();
+
+            if (server)
+            {
+                sb.AppendLine($"[ClientOnly] documents in the scenes and prefabs read ({ClientOnlyDocuments.Values.Sum():N0}; what they alone name is not followed):");
+                foreach (var (type, count) in ClientOnlyDocuments.OrderByDescending(d => d.Value).ThenBy(d => d.Key, StringComparer.Ordinal))
+                    sb.AppendLine($"  {count,7:N0}  {type}");
+                if (ClientOnlyDocuments.Count == 0) sb.AppendLine("  none: no type the scenes use is marked [ClientOnly] yet");
+                sb.AppendLine();
+            }
 
             sb.AppendLine("By root (what each adds that an earlier one did not reach):");
             foreach (var (root, count, bytes) in ByRoot())
                 sb.AppendLine($"  {Size(bytes),10}  {count,7:N0}  {root}");
             sb.AppendLine();
 
-            sb.AppendLine("By type:");
-            foreach (var (type, count, bytes) in ByType())
-                sb.AppendLine($"  {Size(bytes),10}  {count,7:N0}  {type}");
+            if (Client != null)
+            {
+                // The server's types beside the client build's, so the difference shows type by type
+                var client = Client.ByType().ToDictionary(t => t.Type, t => (t.Count, t.Bytes));
+                var own = ByType().ToDictionary(t => t.Type, t => (t.Count, t.Bytes));
+                sb.AppendLine("By type (the server, then the client build of the same scenes):");
+                sb.AppendLine($"  {"server",10}  {"",7}  {"client",10}  {"",7}");
+                foreach (var type in own.Keys.Union(client.Keys).OrderByDescending(t => client.TryGetValue(t, out var c) ? c.Bytes : own[t].Bytes))
+                {
+                    var (serverCount, serverBytes) = own.TryGetValue(type, out var s) ? s : (0, 0L);
+                    var (clientCount, clientBytes) = client.TryGetValue(type, out var c) ? c : (0, 0L);
+                    sb.AppendLine($"  {(serverCount > 0 ? Size(serverBytes) : "-"),10}  {serverCount,7:N0}  {Size(clientBytes),10}  {clientCount,7:N0}  {type}");
+                }
+            }
+            else
+            {
+                sb.AppendLine("By type:");
+                foreach (var (type, count, bytes) in ByType())
+                    sb.AppendLine($"  {Size(bytes),10}  {count,7:N0}  {type}");
+            }
             sb.AppendLine();
 
             sb.AppendLine("Largest folders:");
@@ -193,6 +257,11 @@ namespace Freefall.Editor.Publishing
     /// <item>What the artifact's loader reads besides it (IAssetLoader.GetImplicitDependencies): a skeleton, a
     /// navmesh's tiles, a terrain's baked maps.</item>
     /// </list>
+    /// A server's scan (<see cref="BuildTarget.Server"/>) keeps to what a dedicated server reads (SERVER_PLAN.md "What the
+    /// server loads and ignores"): it reaches no texture (nothing draws, so a material's textures are never read) and no
+    /// audio (no audio device), packs no impostors, and does not follow what only [ClientOnly] documents of a scene or
+    /// prefab name (<see cref="ClientOnlyBlocks"/>), since the server skips those documents unread. The PCG cache, the
+    /// terrain's pages and the navmesh go in as for the game.
     /// </summary>
     public static class DependencyScanner
     {
@@ -201,10 +270,34 @@ namespace Freefall.Editor.Publishing
 
         const int MaxWarningsPerKind = 100;
 
-        public static BuildScan Scan(BuildProfile profile)
+        /// <summary>
+        /// Why a server build never holds artifacts of this data type ("textures", "audio", "impostors"), or null when it
+        /// may: a server reads no texture (nothing draws; a material's textures load only when drawn), plays no sound and
+        /// draws no impostor.
+        /// </summary>
+        public static string? NeverOnServer(string dataType) => dataType switch
+        {
+            nameof(DdsTextureData) => "textures",
+            nameof(AudioClipData) => "audio (clips and streamed music)",
+            "Impostor" => "impostors",
+            _ => null,
+        };
+
+        /// <summary>The scan for the profile's own <see cref="BuildProfile.Target"/>.</summary>
+        public static BuildScan Scan(BuildProfile profile) => Scan(profile, profile.Target);
+
+        /// <summary>
+        /// The scan for <paramref name="target"/>. A server's scans the client build of the same scenes as well, as the
+        /// report's comparison (<see cref="BuildScan.Client"/>), unless <paramref name="compare"/> is false.
+        /// <paramref name="clientOnly"/> stands in for the [ClientOnly] attribute (<see cref="ClientOnlyBlocks"/>), to
+        /// measure a server build before the types are marked; null asks the attribute.
+        /// </summary>
+        public static BuildScan Scan(BuildProfile profile, BuildTarget target, bool compare = true, Func<Type, bool>? clientOnly = null)
         {
             var watch = Stopwatch.StartNew();
-            var scan = new BuildScan { Profile = profile };
+            bool server = target == BuildTarget.Server;
+            var scan = new BuildScan { Profile = profile, Target = target };
+            var clientBlocks = server ? new ClientOnlyBlocks(clientOnly) : null;
             var reached = new Dictionary<string, BuildArtifact>(StringComparer.OrdinalIgnoreCase);
             var queue = new Queue<BuildArtifact>();
             var unknown = new Dictionary<string, (BuildArtifact First, int Count)>(StringComparer.OrdinalIgnoreCase);
@@ -235,6 +328,8 @@ namespace Freefall.Editor.Publishing
                         SourcePath = AssetDatabase.GetMeta(resolved.Guid)?.SourcePath ?? "",
                     };
                 }
+                // Neither drawn nor heard on a server: not packed, and nothing of it followed (it names nothing anyway)
+                if (server && NeverOnServer(artifact.DataType) != null) return;
 
                 artifact.From = from;
                 artifact.Root = root;
@@ -292,6 +387,7 @@ namespace Freefall.Editor.Publishing
                 var sourceGuid = AssetDatabase.GetMeta(artifact.Guid)?.Guid;
                 var bytes = File.ReadAllBytes(artifact.CachePath);
                 var editorOnly = notInBuild.Under(bytes);
+                var clientOnlyNamed = clientBlocks?.Under(bytes, artifact.DataType);
                 foreach (var token in GuidTokens(bytes))
                 {
                     // Named only under members marked [NotInBuild] (a height stamp's brush, a builder's recipes)
@@ -300,6 +396,8 @@ namespace Freefall.Editor.Publishing
                         if (AssetDatabase.GetMeta(token) != null) left.Add(token);
                         continue;
                     }
+                    // A server build: named only in documents a server skips unread (a particle emitter's material)
+                    if (clientOnlyNamed != null && clientOnlyNamed.Contains(token)) continue;
 
                     if (token.Equals(artifact.Guid, StringComparison.OrdinalIgnoreCase) ||
                         token.Equals(sourceGuid, StringComparison.OrdinalIgnoreCase) || claimed.Contains(token))
@@ -328,7 +426,9 @@ namespace Freefall.Editor.Publishing
             var packedImpostors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var staleImpostors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var apartImpostors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);   // cached, from what the build does not hold
-            foreach (var cached in Freefall.Graphics.Impostors.Cached().OrderBy(c => c.Name, StringComparer.OrdinalIgnoreCase).ThenBy(c => c.Key, StringComparer.Ordinal))
+            // A server draws nothing: no impostors, and no warning about the ones its scenes drew with
+            var impostors = server ? Enumerable.Empty<Freefall.Graphics.Impostors.CachedImpostor>() : Freefall.Graphics.Impostors.Cached();
+            foreach (var cached in impostors.OrderBy(c => c.Name, StringComparer.OrdinalIgnoreCase).ThenBy(c => c.Key, StringComparer.Ordinal))
             {
                 if (Reached(cached.Source) is not { } source || !cached.Materials.All(m => Reached(m) != null))
                 {
@@ -342,7 +442,7 @@ namespace Freefall.Editor.Publishing
             }
             queue.Clear();   // nothing to follow from them
             // What each scene drew with when the editor last loaded it, against what goes in
-            foreach (var scene in scan.Scenes.ToList())
+            foreach (var scene in server ? new List<BuildArtifact>() : scan.Scenes.ToList())
             {
                 var used = Freefall.Graphics.Impostors.UsedBy(scene.Guid);
                 if (used == null) continue;
@@ -412,7 +512,13 @@ namespace Freefall.Editor.Publishing
             if (unknown.Count > MaxWarningsPerKind)
                 scan.Warnings.Add($"... and {unknown.Count - MaxWarningsPerKind} more unknown GUIDs");
 
+            if (clientBlocks != null)
+                foreach (var (type, count) in clientBlocks.Skipped)
+                    scan.ClientOnlyDocuments[type] = count;
             scan.Elapsed = watch.Elapsed;
+            // The game's own build of the same scenes, for the report to show what the server does without
+            if (server && compare)
+                scan.Client = Scan(profile, BuildTarget.Client);
             return scan;
 
             // An engine asset (InternalAssets: built-in effects, materials, meshes) is registered with the manager, not the database

@@ -173,7 +173,8 @@ namespace Freefall.Editor
 
             if (_result == null)
             {
-                _summary1.Text = _profile.TextureBudget > 0 ? "Scan the profile to list its textures" : "TextureBudget is 0: no list";
+                _summary1.Text = _profile.Target == BuildTarget.Server ? "A server build packs no textures: no list"
+                    : _profile.TextureBudget > 0 ? "Scan the profile to list its textures" : "TextureBudget is 0: no list";
                 _summary2.Text = _summary3.Text = "";
             }
             else

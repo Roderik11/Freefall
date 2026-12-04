@@ -3,16 +3,34 @@ using Freefall.Assets;
 
 namespace Freefall.Editor.Publishing
 {
+    /// <summary>What a publish builds: the game players run, or the dedicated server of the same world.</summary>
+    public enum BuildTarget
+    {
+        /// <summary>The player (Freefall.Player) with everything the scenes reach.</summary>
+        Client,
+        /// <summary>
+        /// The dedicated server (Freefall.Server, SERVER_PLAN.md): only what a server reads is packed, no textures, audio,
+        /// impostors or what only [ClientOnly] components name. No installer and no itch.io push.
+        /// </summary>
+        Server,
+    }
+
     /// <summary>
     /// What a published game holds: its scenes, in order (the game starts in the first), and where it is written.
     /// Scan walks the references from the scenes (DependencyScanner) and writes the build report; Publish writes the
-    /// game (Publisher). Nothing references a profile, so it is never packed.
+    /// game (Publisher). Nothing references a profile, so it is never packed. <see cref="Target"/> makes it the game or
+    /// its dedicated server.
     /// </summary>
     [CreateAsset("Build Profile")]
     public class BuildProfile : Asset
     {
         [Description("The game's scenes, in order. The game starts in the first; a scene one of them references is packed too")]
         public List<SceneAsset> Scenes = new();
+
+        [Description("Client: the game players run. Server: the dedicated server of the same scenes (Freefall.Server, a console exe), " +
+                     "packing only what a server reads: no textures, audio or impostors, nothing only client-only components name. " +
+                     "A server build makes no installer and pushes nothing to itch.io, whatever the settings below say")]
+        public BuildTarget Target = BuildTarget.Client;
 
         [Description("The game's name, for the build's files. Empty = the project's name")]
         public string ProductName = "";
@@ -51,9 +69,12 @@ namespace Freefall.Editor.Publishing
         [Description("The channel the build goes to, one per kind of build (windows, windows-nightly); testers install from one. The build is tagged with Version")]
         public string ItchChannel = "windows";
 
-        /// <summary>The scan's textures against <see cref="TextureBudget"/>, or null when it is 0. Worker-safe.</summary>
+        /// <summary>
+        /// The scan's textures against <see cref="TextureBudget"/>, or null when it is 0 or the scan is a server's, which
+        /// packs no textures. Worker-safe.
+        /// </summary>
         public TextureBudgetResult? MeasureTextures(BuildScan scan, Action<string, float>? report = null) =>
-            TextureBudget > 0 ? TextureBudgetScan.Measure(scan, TextureBudget, TexelDensityTarget, report) : null;
+            TextureBudget > 0 && scan.Target == BuildTarget.Client ? TextureBudgetScan.Measure(scan, TextureBudget, TexelDensityTarget, report) : null;
 
         /// <summary>The profile with this GUID, or at this path relative to Assets; null if there is none.</summary>
         public static BuildProfile? Find(string key)
@@ -80,6 +101,14 @@ namespace Freefall.Editor.Publishing
             }
         }
 
+        /// <summary>
+        /// Where a build for <paramref name="target"/> goes by default: the output folder for the profile's own target; for
+        /// the other one the same folder with the target's name after it ("Builds/Game Server"), so a server published from
+        /// the game's profile (MCP game_publish target) keeps the game's scenes and never replaces the game's folder.
+        /// </summary>
+        public string OutputFolderFor(BuildTarget target) =>
+            target == Target ? ResolvedOutputFolder : ResolvedOutputFolder.TrimEnd('\\', '/') + " " + target;
+
         /// <summary>The build report's file: next to the output folder, never inside it.</summary>
         public string ReportPath => ReportPathFor(ResolvedOutputFolder);
 
@@ -95,12 +124,12 @@ namespace Freefall.Editor.Publishing
         }
 
         [Button]
-        [Description("Write the game into the output folder, ready to run: the packs, the scripts, the player and the engine's files. " +
-                     "Everything a publish wrote there before is replaced. A popup shows the steps")]
+        [Description("Write the game into the output folder, ready to run: the packs, the scripts, the player (or the server, by Target) " +
+                     "and the engine's files. Everything a publish wrote there before is replaced. A popup shows the steps")]
         public void Publish() => Publisher.StartFromEditor(this, run: false);
 
         [Button]
-        [Description("Publish, then start the game")]
+        [Description("Publish, then start the game (a server in a console window of its own)")]
         public void PublishAndRun() => Publisher.StartFromEditor(this, run: true);
     }
 }
