@@ -166,14 +166,15 @@ namespace Freefall.Components
         private List<AnimationParameter> _paramMapList;
         private int _paramMapCount;
 
-        // Per-Skeleton bone buffers: each unique Skeleton gets its own GPU buffer.
-        // Multiple SMRs sharing the same Skeleton share the same buffer (no redundant posing).
+        // Per-Skeleton bones: each unique Skeleton is posed once per pose into its own matrices, and on a client uploaded
+        // into its own GPU buffer. Multiple SMRs sharing the same Skeleton share both (no redundant posing).
         private readonly Dictionary<Skeleton, BoneBufferEntry> _boneBuffers = new();
-        
+
         private class BoneBufferEntry
         {
-            public StreamingBuffer<Matrix4x4> Buffer;
+            public StreamingBuffer<Matrix4x4>? Buffer;   // null on a server: it draws nothing
             public Matrix4x4[] StagingMatrices;
+            public int PosedTick = -1;                   // Engine.TickCount of its last pose: once per skeleton per pose
         }
 
         protected override void Awake()
@@ -465,15 +466,20 @@ namespace Freefall.Components
 
         /// <summary>
         /// The bones of every skeleton among the character's renderers for the state the machine is
-        /// in: sampled, blended and uploaded, each skeleton once. <paramref name="every"/> is how many
-        /// frames apart it is posed now: a transition carries the motion the last pose had only from
-        /// a pose that recent.
+        /// in: sampled and blended, each skeleton once, and on a client uploaded. <paramref name="every"/>
+        /// is how many frames apart it is posed now: a transition carries the motion the last pose had
+        /// only from a pose that recent.
+        /// <para>A dedicated server (<see cref="Engine.IsClient"/> false) poses on the CPU alone: the bones
+        /// are what blades, arrows and held items read (<see cref="TryGetBoneFrame"/>, the body's parts),
+        /// and nothing draws them, so no bone buffer is made and nothing is uploaded.</para>
         /// </summary>
         internal void Pose(int every)
         {
             if (Entity == null || Animation == null) return;
 
             long frame = Base.Time.FrameCount;
+            int tick = Engine.TickCount;
+            bool upload = Engine.IsClient;
             _poseGap = Math.Max(every, 1);
             _sourceEvaluated = false;
 
@@ -483,26 +489,32 @@ namespace Freefall.Components
                 var skeleton = smr.Mesh?.Skeleton;
                 if (skeleton == null || smr.IsDestroyed) continue;
 
-                var entry = EnsureBoneBuffer(skeleton);
+                var entry = BonesOf(skeleton, upload);
 
-                // Pose + upload (only once per unique Skeleton per pose), into the slot no frame in
-                // flight reads (see StreamingBuffer.BulkWriteNext)
-                if (entry.Buffer.LastWriteFrame != Engine.FrameIndex)
+                // Posed once per unique Skeleton per pose, and uploaded into the slot no frame in flight reads (see
+                // StreamingBuffer.BulkWriteNext). Once per tick, not per Engine.FrameIndex: that is the back buffer's
+                // index, the same every third frame, so a character posed again three or six frames later (a tier
+                // change, from every frame to every fourth) kept its last pose another round.
+                if (entry.PosedTick != tick)
                 {
-                    GetPose(skeleton, entry.StagingMatrices);
-                    // The stamp after the bones: this tick, and the slot the last pose went to (last frame's pose
-                    // when that was the frame before), for the motion vectors (common.fx PreviousBones)
-                    entry.StagingMatrices[^1] = new Matrix4x4
+                    entry.PosedTick = tick;
+                    GetPose(skeleton, entry.StagingMatrices, skinning: entry.Buffer != null);
+                    if (entry.Buffer != null)
                     {
-                        M11 = BitConverter.UInt32BitsToSingle((uint)Engine.TickCount),
-                        M12 = BitConverter.UInt32BitsToSingle(entry.Buffer.Written ? entry.Buffer.WrittenSrvIndex : 0u),
-                    };
-                    entry.Buffer.BulkWriteNext(entry.StagingMatrices);
-                    entry.Buffer.LastWriteFrame = Engine.FrameIndex;
+                        // The stamp after the bones: this tick, and the slot the last pose went to (last frame's pose
+                        // when that was the frame before), for the motion vectors (common.fx PreviousBones)
+                        entry.StagingMatrices[^1] = new Matrix4x4
+                        {
+                            M11 = BitConverter.UInt32BitsToSingle((uint)tick),
+                            M12 = BitConverter.UInt32BitsToSingle(entry.Buffer.Written ? entry.Buffer.WrittenSrvIndex : 0u),
+                        };
+                        entry.Buffer.BulkWriteNext(entry.StagingMatrices);
+                        entry.Buffer.LastWriteFrame = Engine.FrameIndex;
+                    }
                 }
 
                 // The renderer draws with the slot written last until the next pose
-                smr.BoneBufferIdx = entry.Buffer.WrittenSrvIndex;
+                if (entry.Buffer != null) smr.BoneBufferIdx = entry.Buffer.WrittenSrvIndex;
             }
 
             PosedFrame = frame;
@@ -550,12 +562,13 @@ namespace Freefall.Components
             if (Entity != null) CollectParts(Entity.Transform);
             if (PosedFrame < 0) return;
 
+            if (!Engine.IsClient) return;   // a server draws nothing
             for (int i = 0; i < _parts.Count; i++)
             {
                 var smr = _parts[i];
                 var skeleton = smr.Mesh?.Skeleton;
-                if (skeleton != null && !smr.IsDestroyed)
-                    smr.BoneBufferIdx = EnsureBoneBuffer(skeleton).Buffer.WrittenSrvIndex;
+                if (skeleton != null && !smr.IsDestroyed && BonesOf(skeleton, upload: true).Buffer is { } buffer)
+                    smr.BoneBufferIdx = buffer.WrittenSrvIndex;
             }
         }
 
@@ -1403,15 +1416,16 @@ namespace Freefall.Components
             foreach (var entry in _boneBuffers.Values)
             {
                 if (count == found.Length) break;
-                found[count++] = (int)entry.Buffer.WrittenSrvIndex;
+                if (entry.Buffer != null) found[count++] = (int)entry.Buffer.WrittenSrvIndex;
             }
             return new Vortice.Mathematics.Int4(found[0], found[1], found[2], found[3]);
         }
 
         /// <summary>
-        /// Get or create a bone buffer for a Skeleton. Lazily allocated.
+        /// The matrices a Skeleton is posed into and, with <paramref name="upload"/> (a client), its bone buffer. Lazily
+        /// allocated. A server asks without: it poses on the CPU alone and makes no GPU buffer.
         /// </summary>
-        private BoneBufferEntry EnsureBoneBuffer(Skeleton skeleton)
+        private BoneBufferEntry BonesOf(Skeleton skeleton, bool upload)
         {
             if (_boneBuffers.TryGetValue(skeleton, out var existing))
                 return existing;
@@ -1419,10 +1433,9 @@ namespace Freefall.Components
             // One element past the bones: the pose's stamp (Pose), the buffer's last element, where common.fx
             // PreviousBones finds it by the buffer's length
             int boneCount = skeleton.Bones.Length;
-            var buffer = new StreamingBuffer<Matrix4x4>(Engine.Device, boneCount + 1);
             var entry = new BoneBufferEntry
             {
-                Buffer = buffer,
+                Buffer = upload ? new StreamingBuffer<Matrix4x4>(Engine.Device, boneCount + 1) : null,
                 StagingMatrices = new Matrix4x4[boneCount + 1]
             };
             _boneBuffers[skeleton] = entry;
@@ -1435,7 +1448,7 @@ namespace Freefall.Components
             // draws. Releasing them here removed the device when many characters were deleted at once,
             // so they go to the device to release once those frames are done.
             foreach (var entry in _boneBuffers.Values)
-                Engine.Device.DeferDispose(entry.Buffer);
+                if (entry.Buffer != null) Engine.Device.DeferDispose(entry.Buffer);
             _boneBuffers.Clear();
         }
 
@@ -1450,7 +1463,7 @@ namespace Freefall.Components
         {
             if (_boneBuffers.Count == 0) return;
             foreach (var entry in _boneBuffers.Values)
-                Engine.Device.DeferDispose(entry.Buffer);
+                if (entry.Buffer != null) Engine.Device.DeferDispose(entry.Buffer);
             _boneBuffers.Clear();
             foreach (var part in _parts)
                 if (!part.IsDestroyed) part.BoneBufferIdx = 0;
@@ -2219,7 +2232,14 @@ namespace Freefall.Components
         /// <summary>
         /// The skinning matrices of one skeleton for the current animation state.
         /// </summary>
-        public void GetPose(Skeleton target, Matrix4x4[] bones)
+        public void GetPose(Skeleton target, Matrix4x4[] bones) => GetPose(target, bones, skinning: true);
+
+        /// <summary>
+        /// The pose of one skeleton for the current animation state. <paramref name="skinning"/> false (a server, which
+        /// draws nothing) stops at the bones in model space, kept for whatever reads them (<see cref="TryGetBoneFrame"/>),
+        /// and leaves <paramref name="bones"/> so, without the skinning matrices a GPU would draw with.
+        /// </summary>
+        internal void GetPose(Skeleton target, Matrix4x4[] bones, bool skinning)
         {
             Bone[] skeleton = target.Bones;
             bool flipXZ = target.FlipXZ;
@@ -2374,6 +2394,7 @@ namespace Freefall.Components
                 _bonePoseSkeleton = target;
             }
 
+            if (!skinning) return;
             for (int i = 0; i < count; i++)
             {
                 var m = skeleton[i].OffsetMatrix * bones[i];

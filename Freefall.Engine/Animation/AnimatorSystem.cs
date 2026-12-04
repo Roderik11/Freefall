@@ -26,6 +26,15 @@ namespace Freefall.Animation
     /// Tiers are worked out on the main thread, because transforms are not safe to read from several threads.
     /// Then the Animators are stepped and posed in parallel. Engine.Settings.PoseBySize off poses every
     /// character every frame.
+    ///
+    /// <para><b>On a dedicated server</b> (<see cref="Engine.IsClient"/> false) there is no camera and no screen
+    /// size: the tiers go by the distance to the nearest viewer (<see cref="Vicinity.Viewers"/>, every player). A
+    /// character within <see cref="ServerEveryTickWithin"/> of one is posed every tick, since blades and arrows read
+    /// its bones there (the body's parts, the hand that holds a weapon); further out every second, fourth and eighth
+    /// tick, never less, so a body that falls has two poses close enough for its momentum (Ragdoll). Within
+    /// <see cref="ServerEverySecondWithin"/> the state machine steps every tick; beyond it steps with its poses, so
+    /// its root motion and events come on the ticks its bones move. The poses are made on the CPU alone
+    /// (<see cref="Animator.Pose"/>): nothing is uploaded.</para>
     /// </summary>
     [UpdateInEditor]
     [UpdateBefore(typeof(ScriptGroup))]
@@ -40,6 +49,14 @@ namespace Freefall.Animation
         /// </summary>
         public static float EveryFrameDown = 0.04f, EverySecondDown = 0.015f, EveryFourthDown = 0.008f;
 
+        /// <summary>
+        /// On a dedicated server: metres from the nearest viewer (a player) within which a character is posed every tick,
+        /// every second tick and every fourth; beyond, every eighth. Every tick out to a fight round a player with room
+        /// (a blade reaches 2 to 4 m, a charge closes 10 m in a second); every second to the near ring a character runs
+        /// in full (Vicinity, 70 m), where it also steps every tick.
+        /// </summary>
+        public static float ServerEveryTickWithin = 24f, ServerEverySecondWithin = 70f, ServerEveryFourthWithin = 160f;
+
         // Smaller than the GPU draws, with some to spare: the tiers go by the camera of the last frame
         const float Culled = Mesh.LODCullScreenSize * 0.8f;
 
@@ -51,6 +68,7 @@ namespace Freefall.Animation
 
         private readonly List<Animator> _animators = [];
         private readonly List<Animator> _stepped = [];
+        private readonly List<Vector3> _viewers = [];   // a server's viewers this frame, for the tiers by distance
         private int _stagger;
         private static int _rendererChanges;
 
@@ -119,7 +137,10 @@ namespace Freefall.Animation
             using (TiersMarker.Auto(_animators.Count))
             {
                 bool bySize = Engine.Settings.PoseBySize;
-                var view = new View(Camera.Main);
+                // A server has no camera: its tiers go by the distance to the nearest viewer
+                bool server = !Engine.IsClient;
+                var view = new View(server ? null : Camera.Main);
+                if (server) GatherViewers();
 
                 for (int i = 0; i < _animators.Count; i++)
                 {
@@ -132,7 +153,10 @@ namespace Freefall.Animation
                     // A body that has fallen: its parts' poses for this frame, and the entity under its pelvis
                     animator.Ragdoll?.Sample();
 
-                    int every = bySize && view.Valid && !animator.Previewing ? Every(animator, view) : 1;
+                    int every = !bySize || animator.Previewing ? 1
+                        : server ? EveryByDistance(animator)
+                        : view.Valid ? Every(animator, view)
+                        : 1;
                     animator.PoseEvery = every;
 
                     // The first pose whatever the size: root motion is read off the skeleton it finds. Then by turns,
@@ -146,9 +170,11 @@ namespace Freefall.Animation
                         animator.NotePose();
                     }
 
-                    // Not drawn: the state machine too only by turns, by the time since its last step
+                    // Not drawn: the state machine too only by turns, by the time since its last step. On a server, one
+                    // far from every player steps with its poses (every fourth or eighth tick)
                     animator.Unstepped += Time.SmoothDelta;
-                    if (!due && every == 0 && (frame + animator.Stagger) % UnseenStepEvery != 0)
+                    int stepEvery = every == 0 ? UnseenStepEvery : server && every >= 4 ? every : 1;
+                    if (!due && stepEvery > 1 && (frame + animator.Stagger) % stepEvery != 0)
                     {
                         animator.Skip();
                         continue;
@@ -246,6 +272,40 @@ namespace Freefall.Animation
             return every;
         }
 
+        // Where a server's viewers (the players) are this frame. Main thread: transforms are read here, never on the workers
+        private void GatherViewers()
+        {
+            _viewers.Clear();
+            var viewers = Vicinity.Viewers;
+            for (int i = 0; i < viewers.Count; i++)
+                if (viewers[i] is { } viewer) _viewers.Add(viewer.WorldPosition);
+        }
+
+        /// <summary>
+        /// On a server: how many ticks apart to pose a character now, by the squared distance from its bounds' centre to
+        /// the nearest viewer. 0 only when none of its renderers is shown (asleep, indoors), as on a client; with no viewer
+        /// at all, every eighth tick.
+        /// </summary>
+        private int EveryByDistance(Animator animator)
+        {
+            bool shown = false;
+            var parts = animator.Parts;
+            for (int i = 0; i < parts.Count && !shown; i++)
+                shown = parts[i].Enabled;
+            if (!shown) return 0;
+
+            var center = Vector3.Transform(animator.BoundsCenter, animator.Transform.Matrix);
+            float nearest = float.MaxValue;
+            for (int i = 0; i < _viewers.Count; i++)
+                nearest = MathF.Min(nearest, Vector3.DistanceSquared(center, _viewers[i]));
+
+            float tick = ServerEveryTickWithin, second = ServerEverySecondWithin, fourth = ServerEveryFourthWithin;
+            return nearest <= tick * tick ? 1
+                : nearest <= second * second ? 2
+                : nearest <= fourth * fourth ? 4
+                : 8;
+        }
+
         /// <summary>
         /// The character's renderers, and a sphere round their meshes (bind pose, as the GPU culls skinned
         /// meshes): its centre in the Animator's entity space, its radius in the world. Measured again while
@@ -303,7 +363,7 @@ namespace Freefall.Animation
             public readonly float Factor;
             private readonly Vector4 _left, _right, _bottom, _top;
 
-            public View(Camera camera)
+            public View(Camera? camera)
             {
                 this = default;
                 if (camera == null) return;
