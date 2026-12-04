@@ -190,8 +190,10 @@ namespace Freefall.Hosting
                     .WithHttpTransport(o => o.Stateless = true);
                 foreach (var assembly in Options.ToolAssemblies)
                     mcp.WithToolsFromAssembly(assembly, McpJson.Options);
+                // As IEnumerable<Type>: a Type[] binds to the generic WithTools<T>(T target), which looks for tools on the
+                // array's own methods and registers none
                 if (Options.RouteTools)
-                    mcp.WithTools(new[] { typeof(RouteTools) }, McpJson.Options);
+                    mcp.WithTools((IEnumerable<Type>)new[] { typeof(RouteTools) }, McpJson.Options);
 
                 _app = builder.Build();
 
