@@ -1191,6 +1191,7 @@ namespace Freefall.Components
         {
             OceanFFT.EnqueueWork(_simulateFft ??= cmd =>
             {
+                Underwater.StampOnServer(cmd, end: false);   // the sea's GPU time, while traced
                 PixMarker.Begin(cmd, "Ocean FFT");
                 _oceanFFT!.InitSpectrum(cmd);
                 _oceanFFT.Update(cmd, _waveTime, (float)Time.Delta, drawn: false);

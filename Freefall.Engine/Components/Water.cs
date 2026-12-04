@@ -223,11 +223,15 @@ namespace Freefall.Components
         private static Vector2? _traceAt;
         private static float _tracedAt = float.MinValue;
 
+        /// <summary>The server's sea is traced (FREEFALL_SEA_TRACE=1): its GPU time is stamped too (Graphics.Underwater).</summary>
+        internal static bool Tracing => Trace;
+
         /// <summary>
         /// After a server's probe handed back what it measured (Graphics.Underwater): the trace, when switched on.
-        /// <paramref name="frameMs"/>: from the probe's recording to the answers (the compute frame's submit and wait).
+        /// <paramref name="frameMs"/>: from the probe's recording to the answers (the compute frame's submit and wait);
+        /// <paramref name="gpuMs"/>: the GPU's time from the FFT's start to the probe's end (-1 unknown).
         /// </summary>
-        internal static void TraceServer(double frameMs)
+        internal static void TraceServer(double frameMs, double gpuMs)
         {
             if (!Trace) return;
             if (_traceAt is { } keep) WatchSea(keep);   // measured from the next tick on, first of all
@@ -286,7 +290,7 @@ namespace Freefall.Components
             }
             Debug.LogAlways($"[SeaProbe] tick {Engine.TickCount}, {now:0.00} s: {n} places measured, " +
                             $"{low:+0.00;-0.00} .. {high:+0.00;-0.00} m; at ({at.X:0.0}, {at.Y:0.0}) {kept}; {ship}; " +
-                            $"compute frame {frameMs:0.00} ms; the sea's wind {Graphics.SeaState.Strength:0.0} m/s, swell {Graphics.SeaState.Swell:0.00}; " +
+                            $"compute frame {frameMs:0.00} ms (FFT to probe on the GPU {gpuMs:0.000} ms); the sea's wind {Graphics.SeaState.Strength:0.0} m/s, swell {Graphics.SeaState.Swell:0.00}; " +
                             $"Camera.Main {(Camera.Main is { } eye ? $"at ({eye.Position.X:0}, {eye.Position.Z:0})" : "none")}");
         }
 

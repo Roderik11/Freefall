@@ -385,16 +385,52 @@ namespace Freefall.Graphics
             CopyAnswers(list, slot, probes);
             PixMarker.End(list);
 
+            StampOnServer(list, end: true);
+
             _serverSlot = slot;
             _serverRecorded = System.Diagnostics.Stopwatch.GetTimestamp();
             ComputeFrame.AfterCompletion(_answersOnServer ??= () =>
             {
                 TakeAnswers(_serverSlot);
-                Water.TraceServer(System.Diagnostics.Stopwatch.GetElapsedTime(_serverRecorded).TotalMilliseconds);
+                Water.TraceServer(System.Diagnostics.Stopwatch.GetElapsedTime(_serverRecorded).TotalMilliseconds, SeaGpuMs());
             });
         }
 
         private long _serverRecorded;
+
+        // The sea's GPU time on a server while it is traced (Water.Tracing): a timestamp before the FFT
+        // (OceanRenderer.Simulate) and one after the probe, resolved into a readback read once the frame is done. The
+        // compute frame's wall time also holds the submit and whatever else the GPU was doing (an editor on the same card)
+        private static ID3D12QueryHeap? _seaTimer;
+        private static GraphicsBuffer? _seaTimes;
+        private static double _timerTicksPerMs;
+        private static bool _seaStamped;
+
+        /// <summary>A timestamp of the sea's work on a server, while it is traced: before the FFT, and after the probe (<paramref name="end"/>).</summary>
+        internal static void StampOnServer(ID3D12GraphicsCommandList list, bool end)
+        {
+            if (Engine.IsClient || !Water.Tracing) return;
+            if (_seaTimer == null)
+            {
+                _seaTimer = Engine.Device.NativeDevice.CreateQueryHeap<ID3D12QueryHeap>(new QueryHeapDescription(QueryHeapType.Timestamp, 2));
+                _seaTimes = GraphicsBuffer.CreateReadback<ulong>(2);
+                Engine.Device.CommandQueue.GetTimestampFrequency(out ulong frequency).CheckError();
+                _timerTicksPerMs = frequency / 1000.0;
+            }
+            list.EndQuery(_seaTimer, QueryType.Timestamp, end ? 1u : 0u);
+            if (!end) return;
+            list.ResolveQueryData(_seaTimer, QueryType.Timestamp, 0, 2, _seaTimes!.Native, 0);
+            _seaStamped = true;
+        }
+
+        // The last frame's FFT-to-probe GPU time (ms); -1 when it was not stamped
+        private static unsafe double SeaGpuMs()
+        {
+            if (!_seaStamped || _seaTimes == null) return -1;
+            _seaStamped = false;
+            var t = _seaTimes.ReadPtr<ulong>();
+            return t[1] > t[0] ? (t[1] - t[0]) / _timerTicksPerMs : -1;
+        }
 
         // RenderTexture2D.Dispose hides Texture.Dispose: wrapped, DeferDispose releases its descriptors too
         private sealed class DeferredTexture(RenderTexture2D texture) : IDisposable
