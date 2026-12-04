@@ -410,6 +410,17 @@ namespace Freefall.Components
             // for depth 7 and made again by EnsureQuadtreeDepth when the terrain asks for another; CreateHeightRangePyramid
             // doesn't read the heightmap — BuildHeightRangePyramid is deferred to the first DispatchQuadtreeEval.
             _baker = new TerrainBaker();
+
+            // A dedicated server draws nothing: no patch mesh, no quadtree, culling or shadow buffers (about 50 MB of them
+            // for three frames in flight). It keeps the heights and holes the loader read from the pages file
+            // (Terrain.Pages), which GetHeight, IsHole, the collision, the navmesh and PCG read; KeepUpWithoutDraw does
+            // what of the draw's work is not drawing
+            if (!Engine.IsClient)
+            {
+                AddListeners();
+                return;
+            }
+
             _patchMesh = Mesh.CreatePatch(Engine.Device);
             _meshPartId = MeshRegistry.Register(_patchMesh, 0);
             _totalNodes = CalculateTotalNodes(MaxDepth);
@@ -421,7 +432,11 @@ namespace Freefall.Components
             }
             Debug.Log($"[TerrainRenderer] Awake: MaxDepth={MaxDepth} TotalNodes={_totalNodes} MaxPatches={MaxPatches} ComputeInit={_computeInitialized}");
             ComputeReady = _computeInitialized;
+            AddListeners();
+        }
 
+        private void AddListeners()
+        {
             MessageDispatcher.AddListener(EngineMsg.StampChanged, OnStampChanged);
             Material.DecoratorsChanged += OnMaterialDecoratorsChanged;
             MessageDispatcher.AddListener(EngineMsg.SplineChanged, OnSplineChanged);
@@ -2478,7 +2493,7 @@ namespace Freefall.Components
                     terrain.CheckMapsAgainstSaved();
                     if (cutBefore != null) _holeChanges.AddRange(cutBefore);
                 }
-                _holePool.Clear();
+                if (Engine.IsClient) _holePool.Clear();
                 _holeRects = new List<TerrainBaker.HoleRect>();
                 return;
             }
@@ -2505,7 +2520,7 @@ namespace Freefall.Components
             // The shaders' hole pages: those the changed rects reach go up again (all of them when that is not known, or
             // nothing was cut before), new cut pages get a slice, pages left without holes leave
             HashSet<int>? changedPages = null;
-            if (changed != null && hadHoles)
+            if (changed != null && hadHoles && Engine.IsClient)
             {
                 changedPages = new HashSet<int>();
                 foreach (var r in changed)
@@ -2516,7 +2531,7 @@ namespace Freefall.Components
                             changedPages.Add(pz * baked.PagesAcross + px);
                 }
             }
-            _holePool.Sync(baked, changedPages);
+            if (Engine.IsClient) _holePool.Sync(baked, changedPages);   // nothing draws on a server
             if (changed != null)
                 foreach (var rect in changed)
                     if (!_holeChanges.Contains(rect)) _holeChanges.Add(rect);
@@ -3763,10 +3778,14 @@ namespace Freefall.Components
         /// (Draw), so the asking is nothing to wait for. Counted as pending, it left Brook Crag's wall flat at its low
         /// end in every build (2026-12-03): the town's pads laid their ground stamps at HeightsIn, the wall built right
         /// after them, found the heights "pending", stood itself on no ground, and no TerrainHeightsChanged ever came.
+        /// A dedicated server never draws, so nothing bakes or reads back there: its heights are in once the pages are,
+        /// and the loader reads those before it hands the Terrain asset out (a terrain without saved heights never gets
+        /// any there, which <see cref="KeepUpWithoutDraw"/> says). Until 2026-12-04 a server's load waited the terrain
+        /// step's 300 ticks for a readback that never came, and PCG ran on without the heights.
         /// </summary>
         [System.ComponentModel.Browsable(false)]
         public bool HeightsPending
-            => Enabled && Terrain != null
+            => Enabled && Terrain != null && Engine.IsClient
             && (Terrain.Pages is not { HasHeights: true } || !_heightsReadBack || _needHeightFieldReadback
                 || System.Threading.Volatile.Read(ref _heightBakesPending) > 0
                 || (!_keepsPublishedHeights && Terrain.NeedsUpdate(TerrainDirtyFlags.HeightBake)));
@@ -3883,6 +3902,48 @@ namespace Freefall.Components
                 ? $"[Terrain] '{Terrain.Name}': heights kept {_keptAs}"
                 : $"[Terrain] '{Terrain.Name}': heights kept, the stamps are those they were baked from");
         }
+
+        /// <summary>
+        /// A tick of a terrain nothing draws (a dedicated server, from Graphics.UnseenWorldSystem; main thread). Of what
+        /// <see cref="Draw"/> keeps up, a server needs only what the CPU reads: the heights stand as the loader read them
+        /// (as a published game keeps its own, it bakes none: a bake asked for is let go), and a hole stamp that changes
+        /// cuts the CPU store again as the draw does, so the collision, the navmesh and PCG see it (TerrainHeightsChanged
+        /// over where it cut, once the stamps have settled). The paint and the decorations are the GPU's alone:
+        /// <see cref="GetLayer"/> answers null on a server.
+        /// </summary>
+        internal void KeepUpWithoutDraw()
+        {
+            var terrain = Terrain;
+            if (terrain == null || !Enabled) return;
+
+            if (!_lookedWithoutDraw)
+            {
+                _lookedWithoutDraw = true;
+                _heightsReadBack = true;
+                _keepsPublishedHeights = true;
+                if (terrain.Pages is { HasHeights: true } pages)
+                    Debug.LogAlways($"[Terrain] '{terrain.Name}': heights kept as loaded, {pages.PagesAcross}² pages ({pages.HolePages} with holes); a server bakes none");
+                else
+                    Debug.LogError("[Terrain]", $"'{terrain.Name}': no saved heights (its pages file is missing, unreadable or of " +
+                                   "another density) and a server bakes none: its ground is flat");
+            }
+
+            if (terrain.ConsumeFlags(TerrainDirtyFlags.HeightBake) && !_toldBakeLetGo)
+            {
+                _toldBakeLetGo = true;
+                Debug.LogWarning("[Terrain]", $"'{terrain.Name}': a height bake was asked for and let go: a server keeps the heights it loaded");
+            }
+
+            if (terrain.ConsumeFlags(TerrainDirtyFlags.HoleBake))
+                RebakeHoles();
+            else if (_holeChanges.Count > 0)
+            {
+                NotifyHolesChanged(_holeChanges);
+                _holeChanges.Clear();
+            }
+        }
+
+        private bool _lookedWithoutDraw;
 
         private readonly Dictionary<TerrainStamp, (Vector2 min, Vector2 max)> _stampRegions = new();
         private bool _heightChangeAll = true;   // the first bake covers everything

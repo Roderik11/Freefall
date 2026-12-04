@@ -328,7 +328,8 @@ namespace Freefall.Base
                 }
 
                 case Step.Terrain:
-                    // The terrain bakes or keeps its heights in its first draw, which a frame has to come for
+                    // The terrain bakes or keeps its heights in its first draw, which a frame has to come for. A dedicated
+                    // server draws nothing: its heights are in with the pages the loader read (TerrainRenderer.HeightsPending)
                     if (PCGScheduler.TerrainHeightsPending)
                     {
                         Activity = "Terrain heights";
