@@ -47,6 +47,11 @@ namespace Freefall.Graphics
                 if (desc.RenderTargetFormat != null) RenderState.RenderTargetFormat = desc.RenderTargetFormat;
             }
 
+            // A dedicated server draws nothing: the pass keeps its name and render state (materials still know their
+            // passes) and has no shaders, which neither they nor pipeline states would ever be made from there
+            if (!Engine.IsClient)
+                return;
+
             if (!string.IsNullOrEmpty(desc.VertexShaderEntry))
                 VertexShader = new Shader(source, desc.VertexShaderEntry, desc.VertexShaderProfile ?? "vs_6_0");
 
@@ -482,6 +487,9 @@ namespace Freefall.Graphics
         /// </summary>
         private void DiscoverPushConstants()
         {
+            // A dedicated server compiles no shaders (EffectPass): nothing to reflect, and nothing draws to bind slots for
+            if (!Engine.IsClient) return;
+
             _readsShadowMap[0] = ReadsPushConstantZero();
             _drawsIndexed[0] = EveryVertexShaderReadsIndexedDraw();
 

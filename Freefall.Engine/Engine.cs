@@ -298,19 +298,36 @@ namespace Freefall
             Kernel32.timeBeginPeriod(1);
             RootDirectory = AppContext.BaseDirectory;
 
+            // Each step's time in the log line: a server's start is waited for by whoever runs it
+            long step = System.Diagnostics.Stopwatch.GetTimestamp();
+            double Took()
+            {
+                long now = System.Diagnostics.Stopwatch.GetTimestamp();
+                double ms = System.Diagnostics.Stopwatch.GetElapsedTime(step, now).TotalMilliseconds;
+                step = now;
+                return ms;
+            }
+
             Device = new GraphicsDevice();
+            double deviceMs = Took();
             TransformBuffer.Initialize(Device);
             PointLightBuffer.Initialize(Device);
             DecalBuffer.Initialize(Device);
 
             var streaming = new StreamingManager(Device);
             Assets = new AssetManager(Device);
+            double assetsMs = Took();
 
             Freefall.Assets.InternalAssets.Initialize(Device);
             Freefall.Assets.InternalAssets.Register(Assets);
+            double internalMs = Took();
 
-            Debug.LogAlways("[Engine] Initialized (dedicated server)");
             PhysicsWorld.Initialize();
+            double physicsMs = Took();
+            var shaders = Graphics.Shader.CacheStats;
+            Debug.LogAlways($"[Engine] Initialized (dedicated server): device {deviceMs:0} ms, buffers and assets {assetsMs:0} ms, " +
+                $"internal assets {internalMs:0} ms, physics {physicsMs:0} ms; shaders: {shaders.DiskHits} from the disk cache, " +
+                $"{shaders.Misses} compiled ({shaders.CompileMs / 1000.0:0.0} s)");
         }
 
         /// <summary>

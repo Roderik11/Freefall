@@ -35,7 +35,8 @@ namespace Freefall.Graphics
         {
             var device = Freefall.Engine.Device;
             Retire(device);
-            if (device == null || effect.Techniques.Count == 0 || effect.Techniques[0].Passes.Count == 0)
+            // A dedicated server draws nothing and compiles no shaders (EffectPass): no pipeline states, Ready stays null
+            if (device == null || !Freefall.Engine.IsClient || effect.Techniques.Count == 0 || effect.Techniques[0].Passes.Count == 0)
                 return;
 
             // What the build reads, taken now: a hot reload replaces the effect's lists and render state in place

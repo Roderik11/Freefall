@@ -88,6 +88,9 @@ namespace Freefall.Graphics
 
         private void CreatePipelineState()
         {
+            // A dedicated server compiles no stage of drawing (Shader): no pipeline state, and nothing is drawn with it
+            if (!Engine.IsClient) return;
+
             string shaderPath = Path.Combine(Engine.RootDirectory, "Resources", "Shaders", "spritebatch.hlsl");
             string source = Freefall.Assets.EngineFiles.ReadAllText(shaderPath);
 

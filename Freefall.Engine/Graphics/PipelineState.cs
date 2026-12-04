@@ -17,6 +17,9 @@ namespace Freefall.Graphics
             _rootSignature = rootSignature;
             description.RootSignature = rootSignature;
 
+            // A dedicated server draws nothing and compiles no stage of drawing (Shader): no pipeline state, Native null
+            if (!Engine.IsClient) return;
+
             try
             {
                 FrameTrace.Pipeline("graphics", name);
@@ -79,6 +82,9 @@ namespace Freefall.Graphics
         public unsafe PipelineState(GraphicsDevice device, ID3D12RootSignature rootSignature, MeshShaderPSODescription desc, string? name = null)
         {
             _rootSignature = rootSignature;
+
+            // A dedicated server draws nothing (see the other constructor)
+            if (!Engine.IsClient) return;
 
             try
             {

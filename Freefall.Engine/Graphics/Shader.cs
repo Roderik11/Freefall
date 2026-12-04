@@ -52,6 +52,14 @@ namespace Freefall.Graphics
 
         public Shader(string source, string entryPoint, string profile, string? includeDir = null)
         {
+            // A dedicated server draws nothing: a stage of drawing is not compiled there (no bytecode, no reflection, and no
+            // pipeline state is made from it: PipelineState). A compute shader, which it dispatches (the sea's FFT), is.
+            if (!Engine.IsClient && !profile.StartsWith("cs_", StringComparison.Ordinal))
+            {
+                _bytecode = Array.Empty<byte>();
+                return;
+            }
+
             _bytecode = Compile(source, entryPoint, profile, includeDir);
             Reflect();
         }

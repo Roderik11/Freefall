@@ -205,17 +205,21 @@ namespace Freefall.Assets
             FlatNormalArray = Texture.CreateTexture2DArray(device, new[] { FlatNormal });
             FlatNormalArray.Name = "FlatNormalArray";
 
-            var blueNoisePath = Path.Combine(ResourcesPath, "blue_noise_64.r8");
-            if (EngineFiles.Exists(blueNoisePath))
+            // The renderer's own tables: a dedicated server has no renderer (they stay null there)
+            if (Engine.IsClient)
             {
-                BlueNoise = Texture.CreateFromData(device, 64, 64, EngineFiles.ReadAllBytes(blueNoisePath), Format.R8_UNorm);
-                BlueNoise.Name = "BlueNoise";
-            }
+                var blueNoisePath = Path.Combine(ResourcesPath, "blue_noise_64.r8");
+                if (EngineFiles.Exists(blueNoisePath))
+                {
+                    BlueNoise = Texture.CreateFromData(device, 64, 64, EngineFiles.ReadAllBytes(blueNoisePath), Format.R8_UNorm);
+                    BlueNoise.Name = "BlueNoise";
+                }
 
-            SmaaArea = Texture.CreateFromData(device, 160, 560, EngineFiles.ReadAllBytes(Path.Combine(ResourcesPath, "smaa_area.rg8")), Format.R8G8_UNorm);
-            SmaaArea.Name = "SmaaArea";
-            SmaaSearch = Texture.CreateFromData(device, 64, 16, EngineFiles.ReadAllBytes(Path.Combine(ResourcesPath, "smaa_search.r8")), Format.R8_UNorm);
-            SmaaSearch.Name = "SmaaSearch";
+                SmaaArea = Texture.CreateFromData(device, 160, 560, EngineFiles.ReadAllBytes(Path.Combine(ResourcesPath, "smaa_area.rg8")), Format.R8G8_UNorm);
+                SmaaArea.Name = "SmaaArea";
+                SmaaSearch = Texture.CreateFromData(device, 64, 16, EngineFiles.ReadAllBytes(Path.Combine(ResourcesPath, "smaa_search.r8")), Format.R8_UNorm);
+                SmaaSearch.Name = "SmaaSearch";
+            }
 
             // --- Default textures from DDS ---
             DefaultDiffuse  = new Texture(device, Path.Combine(ResourcesPath, "default_albedo_map.dds"));
