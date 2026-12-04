@@ -155,6 +155,10 @@ namespace Freefall.Base
 
             foreach (var system in created)
             {
+                // Not in this process ([ClientOnly] on a dedicated server): it never updates, so it is not initialized
+                // either, or it would hear of its components (one made by a script at run time, a waterfall's mist) and
+                // keep them in lists nothing ever works through. Its Destroy still runs and must cope.
+                if (!system.RunsHere) continue;
                 try { system.Initialize(); }
                 catch (Exception ex)
                 {

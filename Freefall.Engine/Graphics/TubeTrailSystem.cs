@@ -25,6 +25,7 @@ namespace Freefall.Graphics
     /// A trail is a few dozen places and a hundred-odd rings, so there is no GPU simulation and no culling here.
     /// </summary>
     [UpdateInEditor]
+    [ClientOnly]
     public sealed class TubeTrailSystem : EntitySystem
     {
         private const int MaxPoints = 1024;        // per trail; beyond it the oldest go
@@ -520,6 +521,7 @@ namespace Freefall.Graphics
     [UpdateInEditor]
     [UpdateInGroup(typeof(RenderGroup))]
     [UpdateAfter(typeof(ScriptDrawSystem))]
+    [ClientOnly]
     public sealed class TubeTrailRenderSystem : EntitySystem
     {
         private TubeTrailSystem? _trails;

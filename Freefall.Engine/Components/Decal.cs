@@ -17,6 +17,7 @@ namespace Freefall.Components
     /// (an effect "decal" .mat: textures, modes, opacities, fades, receivers); per decal only what differs.
     /// </summary>
     [Icon("icon_splatstamp.png")]
+    [ClientOnly]
     public class Decal : Component, ISceneGizmo
     {
         private Material? _material;

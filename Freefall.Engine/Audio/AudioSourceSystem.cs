@@ -29,6 +29,7 @@ namespace Freefall.Audio
     /// looked at further.
     /// </summary>
     [UpdateInEditor]
+    [ClientOnly]
     public sealed class AudioSourceSystem : EntitySystem
     {
         /// <summary>How many sounds are heard at once, at most.</summary>

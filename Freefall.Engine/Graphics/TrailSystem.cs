@@ -22,6 +22,7 @@ namespace Freefall.Graphics
     /// A trail is a few dozen points, so there is no GPU simulation and no culling here.
     /// </summary>
     [UpdateInEditor]
+    [ClientOnly]
     public sealed class TrailSystem : EntitySystem
     {
         private const int MaxPoints = 1024;        // per trail; beyond it the oldest go
@@ -471,6 +472,7 @@ namespace Freefall.Graphics
     [UpdateInEditor]
     [UpdateInGroup(typeof(RenderGroup))]
     [UpdateAfter(typeof(ScriptDrawSystem))]
+    [ClientOnly]
     public sealed class TrailRenderSystem : EntitySystem
     {
         private TrailSystem? _trails;

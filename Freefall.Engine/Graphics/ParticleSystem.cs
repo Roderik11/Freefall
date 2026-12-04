@@ -24,6 +24,7 @@ namespace Freefall.Graphics
     /// render mode. See .agent/knowledge/rendering_engine/features/particles.md.
     /// </summary>
     [UpdateInEditor]
+    [ClientOnly]
     public sealed class ParticleSystem : EntitySystem
     {
         public const int ChunkSize = 256;           // = PARTICLE_CHUNK_SIZE
@@ -1399,6 +1400,7 @@ namespace Freefall.Graphics
     [UpdateInEditor]
     [UpdateInGroup(typeof(RenderGroup))]
     [UpdateAfter(typeof(ScriptDrawSystem))]
+    [ClientOnly]
     public sealed class ParticleRenderSystem : EntitySystem
     {
         private ParticleSystem? _particles;

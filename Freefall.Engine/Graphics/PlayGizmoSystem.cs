@@ -15,6 +15,7 @@ namespace Freefall.Graphics
     /// </summary>
     [UpdateInGroup(typeof(RenderGroup))]
     [UpdateAfter(typeof(ScriptDrawSystem))]
+    [ClientOnly]
     public sealed class PlayGizmoSystem : EntitySystem
     {
         private GizmoContext? _ctx;

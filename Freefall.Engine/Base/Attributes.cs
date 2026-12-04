@@ -7,8 +7,10 @@ namespace Freefall
 
     /// <summary>
     /// Only a client has this: what draws or sounds. A dedicated server (<see cref="Engine.IsClient"/> false) does not
-    /// deserialize a component of this type (its asset references are never loaded) and does not run a system of it
-    /// (the system exists, so others may name it, but it never updates). Inherited by subclasses.
+    /// deserialize a component of this type (its asset references are never loaded, and whatever referenced it reads
+    /// null) and does not run a system of it (the system exists, so others may name it and <c>Systems.Get</c> finds it,
+    /// but it is neither initialized nor updated). A component of the type that code adds at run time is still added:
+    /// what it calls into must do nothing on a server. Inherited by subclasses.
     /// </summary>
     [AttributeUsage(AttributeTargets.Class, Inherited = true)]
     public sealed class ClientOnlyAttribute : Attribute { }

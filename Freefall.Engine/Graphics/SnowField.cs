@@ -254,6 +254,7 @@ namespace Freefall.Graphics
     [UpdateInEditor]
     [UpdateInGroup(typeof(RenderGroup))]
     [UpdateAfter(typeof(RainFieldRenderSystem))]
+    [ClientOnly]
     public sealed class SnowFieldRenderSystem : EntitySystem
     {
         private static readonly Action<ID3D12GraphicsCommandList> _compute = SnowField.Compute;

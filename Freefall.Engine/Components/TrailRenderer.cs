@@ -13,6 +13,7 @@ namespace Freefall.Components
     /// A trail whose entity is destroyed fades out where it is.
     /// </summary>
     [Icon("icon_particle.png")]
+    [ClientOnly]
     public class TrailRenderer : Component
     {
         [Category("Trail")]

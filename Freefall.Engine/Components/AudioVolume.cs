@@ -14,6 +14,7 @@ namespace Freefall.Components
     /// <see cref="Subterranean"/> one rough box round a whole cave will do: the hill's slopes above it stay outdoors.
     /// </summary>
     [Icon("icon_audio.png")]
+    [ClientOnly]
     public class AudioVolume : Component, ISceneGizmo
     {
         [System.ComponentModel.Description("How much of the outdoors is heard inside: 0 nothing, 1 all of it")]

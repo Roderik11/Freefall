@@ -74,6 +74,7 @@ namespace Freefall.Components
     /// Disabling the component stops emission; particles already alive finish their life.
     /// </summary>
     [Icon("icon_particle.png")]
+    [ClientOnly]
     public class ParticleEmitter : Component
     {
         // ── Emission ──
@@ -478,7 +479,8 @@ namespace Freefall.Components
         /// </summary>
         public void BurstAt(Vector3 position, Quaternion rotation, int count, Vector3 velocity = default)
         {
-            if (count <= 0) return;
+            // A dedicated server gathers no emitter ([ClientOnly]): one a script made there would keep every place
+            if (count <= 0 || !Engine.IsClient) return;
             lock (_placesLock)
             {
                 _places.Add(new Place { Position = position, Rotation = rotation, Velocity = velocity, Count = count });

@@ -22,6 +22,7 @@ namespace Freefall.Components
     /// ground under it or the terrain's decorators change.
     /// </summary>
     [Icon("icon_decostamp.png")]
+    [ClientOnly]
     public class CropCanopy : PersistentRenderer
     {
         // m: the top surface's grid and the edge's longest step, the heightmap's own: at 1.5 m the canopy cut through the

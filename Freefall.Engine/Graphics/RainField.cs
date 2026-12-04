@@ -332,6 +332,7 @@ namespace Freefall.Graphics
     [UpdateInEditor]
     [UpdateInGroup(typeof(RenderGroup))]
     [UpdateAfter(typeof(ScriptDrawSystem))]
+    [ClientOnly]
     public sealed class RainFieldRenderSystem : EntitySystem
     {
         private static readonly Action<ID3D12GraphicsCommandList> _compute = RainField.Compute;

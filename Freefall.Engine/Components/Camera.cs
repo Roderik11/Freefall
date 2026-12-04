@@ -8,6 +8,7 @@ namespace Freefall.Components
 {
     [Icon("icon_camera.png")]
     [UpdateInEditor]
+    [ClientOnly]
     public class Camera : Component, IUpdate
     {
         public static Camera Main { get; private set; }

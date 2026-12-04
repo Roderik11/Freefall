@@ -18,6 +18,7 @@ namespace Freefall.Components
     /// the street at night and is lost in daylight with nothing switching it.
     /// </summary>
     [Icon("icon_pointlight.png")]
+    [ClientOnly]
     public class PointLight : Component, ISceneGizmo
     {
         /// <summary>Illuminance (lux) at which <see cref="RangeFor"/> ends a light: a full-moon night gives ~0.07.</summary>

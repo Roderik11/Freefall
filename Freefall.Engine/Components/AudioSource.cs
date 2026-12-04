@@ -27,6 +27,7 @@ namespace Freefall.Components
     /// costs nothing while it is silent or out of hearing, and a looped one (a fire) stays in step.
     /// </summary>
     [Icon("icon_audio.png")]
+    [ClientOnly]
     public class AudioSource : Component
     {
         [System.ComponentModel.Category("Playback")]

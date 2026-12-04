@@ -32,6 +32,7 @@ namespace Freefall.Graphics
     /// See .agent/knowledge/engine_internals/bodies.md "Cloth".
     /// </summary>
     [UpdateInEditor]
+    [ClientOnly]
     public sealed class ClothSystem : EntitySystem
     {
         // Radius of its bounds on screen, in pixels: below the first it is not simulated, from the second on it gets all

@@ -26,6 +26,7 @@ namespace Freefall.Components
     /// posed every frame); out of view it stands as it was last.
     /// </summary>
     [Icon("icon_skinnedmesh.png")]
+    [ClientOnly]
     public class Cloth : Component
     {
         [Category("Cloth")]

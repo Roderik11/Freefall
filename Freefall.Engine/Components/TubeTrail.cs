@@ -15,6 +15,7 @@ namespace Freefall.Components
     /// whose entity is destroyed, or that stops emitting, burns out where it is.
     /// </summary>
     [Icon("icon_particle.png")]
+    [ClientOnly]
     public class TubeTrail : Component
     {
         [Category("Tube Trail")]
