@@ -89,7 +89,7 @@ function showStatus(s) {
   $('max10').textContent = fixed(s.tick.maxMs10s, 1);
 
   $('entities').textContent = s.entities.toLocaleString();
-  $('viewerCount').textContent = s.engineViewers;
+  $('viewerCount').textContent = s.engineViewers + (s.engineViewers === 1 ? ' viewer' : ' viewers');
   $('vicinity').textContent = s.vicinity.active + ' of ' + s.vicinity.registered + ' things near them';
   $('ws').textContent = fixed(s.memory.workingSetMB, 0);
   $('private').textContent = fixed(s.memory.privateMB, 0);
@@ -169,24 +169,31 @@ function drawChart() {
   g.clearRect(0, 0, width, height);
 
   const budget = 1000 / hz;
-  const top = Math.max(budget * 1.25, ...points.map(p => p.max)) * 1.05;
+  // The scale follows the usual ticks, not a load's one-second stall: 95 % of the seconds' longest ticks fit, the rest
+  // are cut at the top and their peak is written there
+  const maxes = points.map(p => p.max).sort((a, b) => a - b);
+  const usual = maxes.length ? maxes[Math.floor((maxes.length - 1) * 0.95)] : 0;
+  const peak = maxes.length ? maxes[maxes.length - 1] : 0;
+  const top = Math.max(budget * 1.5, usual * 1.1);
   const left = 34, bottom = height - 16, plotW = width - left - 6;
   // the newest second at the right edge, one step per second
   const x = i => left + plotW * (CHART_SECONDS - points.length + i) / (CHART_SECONDS - 1);
-  const y = ms => bottom - (ms / top) * (bottom - 6);
+  const y = ms => bottom - (Math.min(ms, top) / top) * (bottom - 6);
 
-  // grid and axis labels
+  // grid and axis labels: four to eight lines at a round step
   g.strokeStyle = cssVar('--line');
   g.fillStyle = cssVar('--muted');
   g.font = '11px system-ui, sans-serif';
   g.lineWidth = 1;
-  const step = top > 100 ? 50 : top > 40 ? 10 : top > 20 ? 5 : top > 8 ? 2 : 1;
+  const steps = [0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000];
+  const step = steps.find(s => top / s <= 7) || 10000;
   for (let ms = 0; ms <= top; ms += step) {
     g.beginPath(); g.moveTo(left, y(ms)); g.lineTo(width - 6, y(ms)); g.stroke();
     g.fillText(ms + '', 4, y(ms) + 4);
   }
   g.fillText('-10 min', left, height - 2);
   g.fillText('now', width - 28, height - 2);
+  if (peak > top) g.fillText('peaks to ' + Math.round(peak) + ' ms', left + 6, 12);
 
   // the tick's budget at the target rate
   g.strokeStyle = cssVar('--budget');
