@@ -219,7 +219,79 @@ namespace Freefall.Components
         {
             EnsureParamMap();
             if (_paramMap != null && _paramMap.TryGetValue(name, out var param))
+            {
                 Playback.Set(PK.Param(param.Index), value);
+                if (_recordTriggers && param.IsTrigger && value != 0f) _firedTriggers!.Add(param.Index);
+            }
+        }
+
+        // --- By index: what a proxy of another machine's character mirrors (Freefall.Net) ---
+
+        /// <summary>How many parameters the graph has; an index runs from 0 to this.</summary>
+        public int ParameterCount => Animation?.Parameters.Count ?? 0;
+
+        /// <summary>The parameter's name at an index of the graph's list (null outside it).</summary>
+        public string? ParameterName(int index)
+        {
+            var list = Animation?.Parameters;
+            return list != null && (uint)index < (uint)list.Count ? list[index].Name : null;
+        }
+
+        /// <summary>Whether the parameter at an index is a trigger (set to fire once, taken by the transition it starts).</summary>
+        public bool ParameterIsTrigger(int index)
+        {
+            var list = Animation?.Parameters;
+            return list != null && (uint)index < (uint)list.Count && list[index].IsTrigger;
+        }
+
+        /// <summary>The parameter's value at an index (its default until something set it; 0 outside the list).</summary>
+        public float GetParam(int index)
+        {
+            var list = Animation?.Parameters;
+            return list != null && (uint)index < (uint)list.Count ? Playback.Get(PK.Param(list[index].Index), list[index].DefaultValue) : 0f;
+        }
+
+        /// <summary>Set the parameter at an index, as <see cref="SetParam(string, float)"/> does by name.</summary>
+        public void SetParam(int index, float value)
+        {
+            var list = Animation?.Parameters;
+            if (list == null || (uint)index >= (uint)list.Count) return;
+            var param = list[index];
+            Playback.Set(PK.Param(param.Index), value);
+            if (_recordTriggers && param.IsTrigger && value != 0f) _firedTriggers!.Add(param.Index);
+        }
+
+        private bool _recordTriggers;
+        private List<int>? _firedTriggers;
+
+        /// <summary>
+        /// Keep a list of the triggers set (by name or index, to a value other than 0) until <see cref="TakeFiredTriggers"/>
+        /// takes them: what the owner of a character sends as events, without instrumenting every write in its controller.
+        /// Off by default; on, a set costs one more test and a list append. Turned off, the list is cleared.
+        /// </summary>
+        public bool RecordTriggers
+        {
+            get => _recordTriggers;
+            set
+            {
+                _recordTriggers = value;
+                if (value) _firedTriggers ??= new List<int>(8);
+                else _firedTriggers?.Clear();
+            }
+        }
+
+        /// <summary>
+        /// The triggers set since the last take, in the order they were set (parameter indices of the graph's list; one set
+        /// twice is in twice), appended to <paramref name="into"/>; the record starts empty again. Returns how many. Read it
+        /// once a frame after the character's writes (it is filled by whatever sets the triggers, on that thread).
+        /// </summary>
+        public int TakeFiredTriggers(List<int> into)
+        {
+            if (_firedTriggers == null || _firedTriggers.Count == 0) return 0;
+            int count = _firedTriggers.Count;
+            into.AddRange(_firedTriggers);
+            _firedTriggers.Clear();
+            return count;
         }
 
         /// <summary>What a state's SpeedParameter multiplies its speed by: the parameter's value, 1 for none or one the graph does not have.</summary>
