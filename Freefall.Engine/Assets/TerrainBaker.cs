@@ -40,11 +40,19 @@ namespace Freefall.Assets
         private static bool _initialized;
 
         private static ComputeShader _splatCS;
-        private static int _kernelSplatBake;      // CS_SplatBakePage: one paint page into its slot
+        private static int _kernelSplatBake;      // CS_SplatBakePage: one level 0 paint page into its slot
+        private static int _kernelSplatBakeCoarse;   // CS_SplatBakePageCoarse: a coarser one, a thread per sample
         private static int _kernelSplatBakeFlat;  // CS_SplatBakeFlat: the whole map into a flat array (Check Paint Pages)
         private static ComputeShader _decoCS;
         private static int _kernelDecoControl;   // the whole-map prepass over a region, for Check Deco Pages
-        private static int _kernelDecoPage;
+        private static int _kernelDecoPage;      // CSBuildDecoPage: a level 0 decoration page
+        private static int _kernelDecoPageCoarse;   // CSBuildDecoPageCoarse: a coarser one, a thread per sample
+
+        // Texels a group of the coarse page kernels does, a thread per sample of each (COARSE_TEXELS_PER_GROUP in
+        // terrain_splat_bake.hlsl and decoration_prepass.hlsl). Until 2026-12-04 a coarse texel's 16 samples were one
+        // thread's loop: a slice lasted as long as that thread, however few rows it had (paint_pool.md "A time budget
+        // does not cut a coarse slice")
+        private const int CoarseTexelsPerGroup = 4;
         private static bool _coverageInitialized;
 
         // ── Instance: per-terrain GPU resources ──
@@ -210,10 +218,12 @@ namespace Freefall.Assets
             if (_coverageInitialized) return;
             _splatCS = new ComputeShader("terrain_splat_bake.hlsl");
             _kernelSplatBake = _splatCS.FindKernel("CS_SplatBakePage");
+            _kernelSplatBakeCoarse = _splatCS.FindKernel("CS_SplatBakePageCoarse");
             _kernelSplatBakeFlat = _splatCS.FindKernel("CS_SplatBakeFlat");
             _decoCS = new ComputeShader("decoration_prepass.hlsl");
             _kernelDecoControl = _decoCS.FindKernel("CSBuildDecoControl");
             _kernelDecoPage = _decoCS.FindKernel("CSBuildDecoPage");
+            _kernelDecoPageCoarse = _decoCS.FindKernel("CSBuildDecoPageCoarse");
             _coverageInitialized = true;
         }
 
@@ -2171,6 +2181,10 @@ namespace Freefall.Assets
         // The page bakes' GPU regions, one per level, so the profiler's GPU tree shows what each level of pages costs
         private static readonly string[] LevelMarkers = Enumerable.Range(0, 16).Select(l => $"Level {l} pages").ToArray();
 
+        /// <summary>The GPU time of each slice of the paint and the decoration page bakes, for the residency's time
+        /// budget (TerrainRenderer takes them before it lays out the next bakes).</summary>
+        internal readonly Graphics.PageBakeTimer PaintTimer = new(), DecoTimer = new();
+
         /// <summary>
         /// What a page's bake walks for each sample (diagnostics: TerrainRenderer's Page Cost button), from the same shapes
         /// the bake builds: the stamps whose box reaches the page, and per stamp the spline segments a sample inside its
@@ -2836,33 +2850,38 @@ namespace Freefall.Assets
             cmd.ResourceBarrierTransition(pool.TopLayer, ResourceStates.Common, ResourceStates.UnorderedAccess);
             cmd.ResourceBarrierTransition(pool.Shape, ResourceStates.Common, ResourceStates.UnorderedAccess);
 
-            var k = _kernelSplatBake;
-            _splatCS.SetBuffer(k, "StampBuf", _splatStampBuffer);
-            _splatCS.SetPushConstant(k, "Output", pool.WeightsUav);
-            _splatCS.SetPushConstant(k, "TerrainPages", terrainPagesIdx);
-            _splatCS.SetPushConstant(k, "SplineBuf", _splatSplineBuffer.SrvIndex);
-            _splatCS.SetPushConstant(k, "StampCount", (uint)plan.StampCount);
-            _splatCS.SetPushConstant(k, "Resolution", (uint)pool.Texels);
-            _splatCS.SetPushConstant(k, "SliceCount", (uint)pool.LayerSlices);
-            _splatCS.SetPushConstant(k, "LayerCount", (uint)plan.TargetCount);
-            _splatCS.SetParam(k, "MaxHeight", terrain.MaxHeight);
-            _splatCS.SetParam(k, "TerrainSizeX", terrain.TerrainSize.X);
-            _splatCS.SetPushConstant(k, "TopLayer", pool.TopUav);
-            _splatCS.SetPushConstant(k, "Shape", pool.ShapeUav);   // the shape of the land, beside the weights
-
             // Each page walks only the spline segments near it (terrain_coverage.hlsli PageShape)
             BuildPageShapes(plan, pages, pool.Texels, Graphics.PaintPool.Border, _splatShapes, _pageShapes, _pageList);
             var pageShapeBuffer = _pageShapeUploads.Rent(_pageShapes.Count);
             var pageListBuffer = _pageListUploads.Rent(_pageList.Count);
             Upload(pageShapeBuffer, _pageShapes);
             Upload(pageListBuffer, _pageList);
-            _splatCS.SetBuffer(k, "PageShape", pageShapeBuffer);
-            _splatCS.SetBuffer(k, "PageList", pageListBuffer);
+
+            // What every page's dispatch shares, for both kernels: a level 0 page's (a thread a texel) and a coarser one's
+            // (a thread a sample)
+            foreach (int kernel in (ReadOnlySpan<int>)[_kernelSplatBake, _kernelSplatBakeCoarse])
+            {
+                _splatCS.SetBuffer(kernel, "StampBuf", _splatStampBuffer);
+                _splatCS.SetPushConstant(kernel, "Output", pool.WeightsUav);
+                _splatCS.SetPushConstant(kernel, "TerrainPages", terrainPagesIdx);
+                _splatCS.SetPushConstant(kernel, "SplineBuf", _splatSplineBuffer.SrvIndex);
+                _splatCS.SetPushConstant(kernel, "StampCount", (uint)plan.StampCount);
+                _splatCS.SetPushConstant(kernel, "Resolution", (uint)pool.Texels);
+                _splatCS.SetPushConstant(kernel, "SliceCount", (uint)pool.LayerSlices);
+                _splatCS.SetPushConstant(kernel, "LayerCount", (uint)plan.TargetCount);
+                _splatCS.SetParam(kernel, "MaxHeight", terrain.MaxHeight);
+                _splatCS.SetParam(kernel, "TerrainSizeX", terrain.TerrainSize.X);
+                _splatCS.SetPushConstant(kernel, "TopLayer", pool.TopUav);
+                _splatCS.SetPushConstant(kernel, "Shape", pool.ShapeUav);   // the shape of the land, beside the weights
+                _splatCS.SetBuffer(kernel, "PageShape", pageShapeBuffer);
+                _splatCS.SetBuffer(kernel, "PageList", pageListBuffer);
+            }
 
             uint groups = (uint)((Graphics.PaintPool.SlotTexels + 7) / 8);
             int pageIndex = 0;
             foreach (var (level, px, py, slot, row0, rows, last) in pages)
             {
+                var k = level == 0 ? _kernelSplatBake : _kernelSplatBakeCoarse;
                 var (x, y, weightSlice, topSlice) = pool.SlotPlace(slot);
                 _splatCS.SetPushConstant(k, "RowStart", (uint)row0);
                 _splatCS.SetPushConstant(k, "RowCount", (uint)rows);
@@ -2877,10 +2896,14 @@ namespace Freefall.Assets
                 _splatCS.SetPushConstant(k, "OutSlice", (uint)weightSlice);
                 _splatCS.SetPushConstant(k, "OutTopSlice", (uint)topSlice);
                 PixMarker.Begin(cmd, LevelMarkers[Math.Min(level, LevelMarkers.Length - 1)]);   // the GPU time per level
-                _splatCS.Dispatch(k, cmd, groups, (uint)((rows + 7) / 8));
+                int q0 = PaintTimer.Begin(cmd);
+                if (level == 0) _splatCS.Dispatch(k, cmd, groups, (uint)((rows + 7) / 8));
+                else _splatCS.Dispatch(k, cmd, (uint)((rows * Graphics.PaintPool.SlotTexels + CoarseTexelsPerGroup - 1) / CoarseTexelsPerGroup), 1);
+                PaintTimer.End(cmd, q0, level, px, py, slot, rows);
                 PixMarker.End(cmd);
                 if (last) pool.Slots.MarkWritten(slot);
             }
+            PaintTimer.Resolve(cmd);
 
             cmd.ResourceBarrier(new ResourceBarrier(new ResourceUnorderedAccessViewBarrier(pool.Weights)));
             cmd.ResourceBarrierTransition(pool.Weights, ResourceStates.UnorderedAccess, ResourceStates.Common);
@@ -3079,22 +3102,26 @@ namespace Freefall.Assets
             cmd.SetComputeRootSignature(device.GlobalRootSignature);
             cmd.ResourceBarrierTransition(pool.Control, ResourceStates.Common, ResourceStates.UnorderedAccess);
 
-            var k = _kernelDecoPage;
-            SetDecoConstants(k, plan, terrain, terrainPagesIdx, pool.ControlUav, pool.Texels);
-
             // Each page walks only the spline segments near it (terrain_coverage.hlsli PageShape)
             BuildPageShapes(plan, pages, pool.Texels, Graphics.DecoPool.Border, _decoShapes, _pageShapes, _pageList);
             var pageShapeBuffer = _pageShapeUploads.Rent(_pageShapes.Count);
             var pageListBuffer = _pageListUploads.Rent(_pageList.Count);
             Upload(pageShapeBuffer, _pageShapes);
             Upload(pageListBuffer, _pageList);
-            _decoCS.SetBuffer(k, "PageShape", pageShapeBuffer);
-            _decoCS.SetBuffer(k, "PageList", pageListBuffer);
+
+            // What every page's dispatch shares, for a level 0 page's kernel and a coarser one's
+            foreach (int kernel in (ReadOnlySpan<int>)[_kernelDecoPage, _kernelDecoPageCoarse])
+            {
+                SetDecoConstants(kernel, plan, terrain, terrainPagesIdx, pool.ControlUav, pool.Texels);
+                _decoCS.SetBuffer(kernel, "PageShape", pageShapeBuffer);
+                _decoCS.SetBuffer(kernel, "PageList", pageListBuffer);
+            }
 
             uint groups = (uint)((Graphics.DecoPool.SlotTexels + 7) / 8);
             int pageIndex = 0;
             foreach (var (level, px, py, slot, row0, rows, last) in pages)
             {
+                var k = level == 0 ? _kernelDecoPage : _kernelDecoPageCoarse;
                 var (x, y, slice) = pool.SlotPlace(slot);
                 _decoCS.SetPushConstant(k, "RowStart", (uint)row0);
                 _decoCS.SetPushConstant(k, "RowCount", (uint)rows);
@@ -3108,10 +3135,14 @@ namespace Freefall.Assets
                 _decoCS.SetPushConstant(k, "OutY", (uint)y);
                 _decoCS.SetPushConstant(k, "OutSlice", (uint)slice);
                 PixMarker.Begin(cmd, LevelMarkers[Math.Min(level, LevelMarkers.Length - 1)]);   // the GPU time per level
-                _decoCS.Dispatch(k, cmd, groups, (uint)((rows + 7) / 8));
+                int q0 = DecoTimer.Begin(cmd);
+                if (level == 0) _decoCS.Dispatch(k, cmd, groups, (uint)((rows + 7) / 8));
+                else _decoCS.Dispatch(k, cmd, (uint)((rows * Graphics.DecoPool.SlotTexels + CoarseTexelsPerGroup - 1) / CoarseTexelsPerGroup), 1);
+                DecoTimer.End(cmd, q0, level, px, py, slot, rows);
                 PixMarker.End(cmd);
                 if (last) pool.Slots.MarkWritten(slot);
             }
+            DecoTimer.Resolve(cmd);
 
             cmd.ResourceBarrier(new ResourceBarrier(new ResourceUnorderedAccessViewBarrier(pool.Control)));
             cmd.ResourceBarrierTransition(pool.Control, ResourceStates.UnorderedAccess, ResourceStates.Common);
@@ -3669,6 +3700,8 @@ namespace Freefall.Assets
             // After the frames in flight: the last bakes may not have run
             _pageShapeUploads.Dispose();
             _pageListUploads.Dispose();
+            PaintTimer.Dispose();
+            DecoTimer.Dispose();
             _splatShapes.Pages.Clear();
             _decoShapes.Pages.Clear();
         }

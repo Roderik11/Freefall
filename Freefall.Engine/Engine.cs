@@ -1361,6 +1361,16 @@ namespace Freefall
         [System.ComponentModel.Description("Paint baked per frame as pages come into range or after an edit away from the camera, in full-detail pages' worth: a coarser page costs 16 and is spread over several frames. Near pages an edit touches bake at once.")]
         public int TerrainPaintBakesPerFrame { get; set; } = 4;
 
+        /// <summary>GPU milliseconds a frame's paint page bakes may take, by what the slices of the same page and level took
+        /// lately (timestamps, TerrainMapResidency.Report); TerrainPaintBakesPerFrame stays the cap in rows. 0 = rows only.
+        /// Since 2026-12-04: by rows alone a slice of a coarse page over a river took 13-77 ms in one frame on a TestWorld
+        /// flight, as a row's cost depends on what the page holds. It works since the coarse pages' samples have a thread each
+        /// (CS_SplatBakePageCoarse): before, a coarse slice lasted as long as one thread's 16 samples whatever its rows
+        /// (terrain_system/implementation/paint_pool.md "A time budget does not cut a coarse slice").</summary>
+        [ValueRange(0f, 50f)]
+        [System.ComponentModel.Description("GPU milliseconds a frame may spend baking paint pages as they come into range, judged by what the last slices took: lower is smoother while flying, higher brings the detail in sooner. 0 = no time limit, only Terrain Paint Bakes Per Frame.")]
+        public float TerrainPaintBakeMs { get; set; } = 2f;
+
         /// <summary>
         /// Decoration control pages (the top 8 decorators per metre, 256 a side) a side of the window round the camera at every
         /// level (TerrainMapResidency, TERRAIN_PAGES_PLAN.md 5c): full detail where plants are spawned, coarser beyond for the
@@ -1378,6 +1388,11 @@ namespace Freefall
         [ValueRange(1, 64)]
         [System.ComponentModel.Description("Decoration pages baked per frame as they come into range or after an edit away from the camera, in full-detail pages' worth: a coarser page costs 16 and is spread over several frames.")]
         public int TerrainDecoBakesPerFrame { get; set; } = 4;
+
+        /// <summary>GPU milliseconds a frame's decoration page bakes may take, as <see cref="TerrainPaintBakeMs"/>.</summary>
+        [ValueRange(0f, 50f)]
+        [System.ComponentModel.Description("GPU milliseconds a frame may spend baking decoration pages as they come into range, judged by what the last slices took: lower is smoother while flying, higher brings plants in sooner. 0 = no time limit, only Terrain Deco Bakes Per Frame.")]
+        public float TerrainDecoBakeMs { get; set; } = 1f;
 
         /// <summary>
         /// Metres round each viewer (Vicinity.Viewers, else the main camera) within which the terrain has collision: a height

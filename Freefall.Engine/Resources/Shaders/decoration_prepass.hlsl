@@ -17,6 +17,7 @@
 // Y-flipped and written from its output's corner, kept only for Check Deco Pages. Both composite through DecoCoverage().
 
 #pragma kernel CSBuildDecoPage
+#pragma kernel CSBuildDecoPageCoarse
 #pragma kernel CSBuildDecoControl
 
 #include "terrain_stamp_common.hlsli"
@@ -290,6 +291,57 @@ void CSBuildDecoPage(uint3 dtid : SV_DispatchThreadID)
     uint2 at = uint2(OutX, OutY) + dtid.xy;
     controlTex[uint3(at, OutSlice)] = packed0;
     controlTex[uint3(at, OutSlice + 1)] = packed1;
+}
+
+// A coarser page's texels, a thread per sample (2026-12-04), as terrain_splat_bake.hlsl CS_SplatBakePageCoarse: a group
+// does COARSE_TEXELS_PER_GROUP texels with a thread per point of the 4 x 4 grid; each point's coverage goes to
+// groupshared, and the texel's first thread sums them in CSBuildDecoPage's order, averages and keeps the top 8 (no crop
+// rows: only level 0 has them). As one thread's loop a slice lasted as long as that thread, however few rows it had.
+// Dispatched rows x DECO_SLOT_TEXELS / COARSE_TEXELS_PER_GROUP groups (TerrainBaker.BakeDecoPages: CoarseTexelsPerGroup).
+#define COARSE_SAMPLES 16
+#define COARSE_TEXELS_PER_GROUP 4
+
+groupshared float gsDecoCoverage[COARSE_TEXELS_PER_GROUP][COARSE_SAMPLES][MAX_DECORATORS];
+
+[numthreads(COARSE_SAMPLES, COARSE_TEXELS_PER_GROUP, 1)]
+void CSBuildDecoPageCoarse(uint3 groupId : SV_GroupID, uint3 inGroup : SV_GroupThreadID)
+{
+    uint rows = RowCount != 0 ? RowCount : DECO_SLOT_TEXELS;
+    uint texel = groupId.x * COARSE_TEXELS_PER_GROUP + inGroup.y;
+    uint2 at = uint2(texel % DECO_SLOT_TEXELS, texel / DECO_SLOT_TEXELS + RowStart);   // in the slot
+    bool valid = texel < rows * DECO_SLOT_TEXELS && at.y < DECO_SLOT_TEXELS;
+    uint s = inGroup.x, local = inGroup.y;
+    uint decoCount = min(DecoratorCount, (uint)MAX_DECORATORS);
+
+    // This thread's point of the grid, as the loop's (b, a) = (s / 4, s % 4)
+    if (valid)
+    {
+        const uint S = 4;
+        uint a = s % S, b = s / S;
+        float2 j = float2(int2(PageX, PageY) * DECO_PAGE_TEXELS + int2(at) - DECO_BORDER);   // level L texel
+        float invTexels = 1.0 / float(Resolution);
+        float span = float(1u << Level);
+        float2 c = (j + (float2(a, b) + 0.5) / S) * span;   // level 0 texels
+        float sub[MAX_DECORATORS];
+        uint subRow, subSlot;
+        DecoCoverage(c * invTexels, decoCount, true, at.y * S + b, sub, subRow, subSlot);
+        for (uint d = 0; d < decoCount; d++) gsDecoCoverage[local][s][d] = sub[d];
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (!valid || s != 0) return;
+
+    float coverage[MAX_DECORATORS];
+    for (uint z = 0; z < MAX_DECORATORS; z++) coverage[z] = 0;
+    for (uint n = 0; n < COARSE_SAMPLES; n++)
+        for (uint d2 = 0; d2 < decoCount; d2++) coverage[d2] += gsDecoCoverage[local][n][d2];
+    for (uint d3 = 0; d3 < decoCount; d3++) coverage[d3] *= 1.0 / float(COARSE_SAMPLES);
+
+    uint4 packed0, packed1;
+    PackTop8(coverage, decoCount, 0, COVERAGE_ALL_TARGETS, packed0, packed1);
+    RWTexture2DArray<uint4> controlTex = ResourceDescriptorHeap[ControlUAVIdx];
+    uint2 to = uint2(OutX, OutY) + at;
+    controlTex[uint3(to, OutSlice)] = packed0;
+    controlTex[uint3(to, OutSlice + 1)] = packed1;
 }
 
 // The whole-map bake before 5c (Y-flipped against terrain UV, row 0 at the far edge), over a region, written from the

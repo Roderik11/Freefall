@@ -1209,7 +1209,12 @@ namespace Freefall.Components
 
             IReadOnlyList<Graphics.PageBake> bakes;
             using (_paintResidencyMarker.Auto())
-                bakes = PaintResidency.Update(CameraTexels(texels), pagesPerSide, Math.Max(1, Engine.Settings.TerrainPaintBakesPerFrame));
+            {
+                // What the slices of a few frames ago took on the GPU, for this frame's time budget
+                TakeBakeTimes(_baker.PaintTimer, PaintResidency);
+                bakes = PaintResidency.Update(CameraTexels(texels), pagesPerSide, Math.Max(1, Engine.Settings.TerrainPaintBakesPerFrame),
+                    Engine.Settings.TerrainPaintBakeMs);
+            }
             if (bakes.Count == 0 && !_paintPool.Slots.TableDirty) return;
 
             var pages = new Graphics.PageBake[bakes.Count];
@@ -1231,7 +1236,8 @@ namespace Freefall.Components
                 if (_decoPlan != null && b.Level == 0 && !_paintPool.Slots.Written(b.Slot))   // arrived: nothing wrote the slot yet
                 {
                     float m = Graphics.PaintPool.PageTexels / (float)texels;
-                    MarkDecoOver(new Vector2(b.Px * m, b.Py * m), new Vector2((b.Px + 1) * m, (b.Py + 1) * m), 0, 0);
+                    // No edit: in the decoration bakes' time budget, not at once (it was up to four whole pages a frame)
+                    MarkDecoOver(new Vector2(b.Px * m, b.Py * m), new Vector2((b.Px + 1) * m, (b.Py + 1) * m), 0, 0, edit: false);
                 }
             }
             SplatBakeTexels = bakeTexels;
@@ -1286,7 +1292,11 @@ namespace Freefall.Components
 
             IReadOnlyList<Graphics.PageBake> bakes;
             using (_decoResidencyMarker.Auto())
-                bakes = DecoResidency.Update(CameraTexels(texels), pagesPerSide, Math.Max(1, Engine.Settings.TerrainDecoBakesPerFrame));
+            {
+                TakeBakeTimes(_baker.DecoTimer, DecoResidency);
+                bakes = DecoResidency.Update(CameraTexels(texels), pagesPerSide, Math.Max(1, Engine.Settings.TerrainDecoBakesPerFrame),
+                    Engine.Settings.TerrainDecoBakeMs);
+            }
             if (bakes.Count == 0 && !_decoPool.Slots.TableDirty) return;
 
             var pages = new Graphics.PageBake[bakes.Count];
@@ -1315,7 +1325,7 @@ namespace Freefall.Components
         }
 
         // The decoration pages over this ground (terrain UV) bake again, at the levels from minLevel to maxLevel
-        private void MarkDecoOver(Vector2 uvMin, Vector2 uvMax, int minLevel, int maxLevel = int.MaxValue)
+        private void MarkDecoOver(Vector2 uvMin, Vector2 uvMax, int minLevel, int maxLevel = int.MaxValue, bool edit = true)
         {
             if (_decoPool.Control == null) return;
             int texels = _decoPool.Texels;
@@ -1323,7 +1333,7 @@ namespace Freefall.Components
             int x1 = Math.Clamp((int)MathF.Ceiling(uvMax.X * texels) + 1, 0, texels);
             int z0 = Math.Clamp((int)MathF.Floor(uvMin.Y * texels) - 1, 0, texels);
             int z1 = Math.Clamp((int)MathF.Ceiling(uvMax.Y * texels) + 1, 0, texels);
-            DecoResidency.MarkDirty(x0, z0, x1, z1, minLevel, maxLevel);
+            DecoResidency.MarkDirty(x0, z0, x1, z1, minLevel, maxLevel, edit);
         }
 
         // The camera in level 0 texels of a map of this many texels a side (terrain UV × texels)
@@ -1331,6 +1341,15 @@ namespace Freefall.Components
         {
             var local = CameraLocal();
             return new Vector2(local.X / Terrain.TerrainSize.X * texels, local.Y / Terrain.TerrainSize.Y * texels);
+        }
+
+        // The slices a timer timed whose lists have run, to their residency (its time budget)
+        private readonly List<Graphics.PageBakeTimer.Sample> _bakeTimes = new();
+        private void TakeBakeTimes(Graphics.PageBakeTimer timer, Graphics.TerrainMapResidency residency)
+        {
+            _bakeTimes.Clear();
+            timer.Take(_bakeTimes);
+            foreach (var s in _bakeTimes) residency.Report(s.Level, s.Px, s.Py, s.Slot, s.Rows, s.Ms);
         }
 
         // GetLayer's copies of the pages it asked about: those whose lists have run are taken, and the pages asked about whose

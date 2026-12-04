@@ -20,6 +20,7 @@
 // array, kept only for Check Paint Pages (every level 0 page equal to it, to the texel). Both composite through Composite().
 
 #pragma kernel CS_SplatBakePage
+#pragma kernel CS_SplatBakePageCoarse
 #pragma kernel CS_SplatBakeFlat
 
 #include "terrain_stamp_common.hlsli"
@@ -253,6 +254,87 @@ void CS_SplatBakePage(uint3 dtid : SV_DispatchThreadID)
     {
         RWTexture2DArray<float> shapes = ResourceDescriptorHeap[ShapeIdx];
         shapes[uint3(at, OutTopSlice)] = shape;
+    }
+}
+
+// A coarser page's texels, a thread per sample (2026-12-04). A coarse texel averages the visible weights of a 4 x 4 grid
+// of points; as one thread's loop (CS_SplatBakePage's coarse branch) a slice lasted as long as that thread, however few
+// rows it had: an 8-row slice of a level 3 page over a river took 9-19 ms of GPU, ~2,100 threads on a GPU that holds
+// ~100,000 (paint_pool.md "A time budget does not cut a coarse slice"). Here a group does COARSE_TEXELS_PER_GROUP texels
+// with a thread per point; each point's visible weights go to groupshared, and the texel's first thread sums them in the
+// loop's order, stacks them back and writes the texel as the loop did. Dispatched rows x PAINT_SLOT_TEXELS /
+// COARSE_TEXELS_PER_GROUP groups (TerrainBaker.BakeSplatPages: CoarseTexelsPerGroup), the slice's texels row by row from
+// RowStart.
+#define COARSE_SAMPLES 16
+#define COARSE_TEXELS_PER_GROUP 4
+
+groupshared float gsSplatVisible[COARSE_TEXELS_PER_GROUP][COARSE_SAMPLES][MAX_LAYERS];
+groupshared float gsSplatShape[COARSE_TEXELS_PER_GROUP][COARSE_SAMPLES];
+
+[numthreads(COARSE_SAMPLES, COARSE_TEXELS_PER_GROUP, 1)]
+void CS_SplatBakePageCoarse(uint3 groupId : SV_GroupID, uint3 inGroup : SV_GroupThreadID)
+{
+    uint rows = RowCount != 0 ? RowCount : PAINT_SLOT_TEXELS;
+    uint texel = groupId.x * COARSE_TEXELS_PER_GROUP + inGroup.y;
+    uint2 at = uint2(texel % PAINT_SLOT_TEXELS, texel / PAINT_SLOT_TEXELS + RowStart);   // in the slot
+    bool valid = texel < rows * PAINT_SLOT_TEXELS && at.y < PAINT_SLOT_TEXELS;
+    uint s = inGroup.x, local = inGroup.y;
+    uint layerCount = min(LayerCount, (uint)MAX_LAYERS);
+
+    // This thread's point of the grid, as the loop's (b, a) = (s / 4, s % 4)
+    if (valid)
+    {
+        const uint S = 4;
+        uint a = s % S, b = s / S;
+        float2 j = float2(int2(PageX, PageY) * PAINT_PAGE_TEXELS + int2(at) - PAINT_BORDER);   // level L texel
+        float span = float(1u << Level);
+        float invTexels = 1.0 / float(Resolution);
+        float2 c = (j + (float2(a, b) + 0.5) / S) * span;   // level 0 texels
+        float sub[MAX_LAYERS];
+        Composite(c * invTexels, layerCount, true, at.y * S + b, sub);
+        gsSplatShape[local][s] = ShapeAt(LoadTerrain(TerrainPagesIdx), c * invTexels) / float(S * S);
+        float cover = 1.0;
+        for (int k = int(layerCount) - 1; k >= 0; k--)
+        {
+            gsSplatVisible[local][s][k] = sub[k] * cover;
+            cover *= (1.0 - sub[k]);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (!valid || s != 0) return;
+
+    // The texel: its points summed in the loop's order, then back into the stack
+    float visible[MAX_LAYERS];
+    for (uint z = 0; z < MAX_LAYERS; z++) visible[z] = 0;
+    float shape = 0;
+    for (uint n = 0; n < COARSE_SAMPLES; n++)
+    {
+        shape += gsSplatShape[local][n];
+        for (uint kk = 0; kk < layerCount; kk++) visible[kk] += gsSplatVisible[local][n][kk];
+    }
+    float raw[MAX_LAYERS];
+    float remaining = 1.0;
+    for (int k2 = int(MAX_LAYERS) - 1; k2 >= 0; k2--)
+    {
+        float v = uint(k2) < layerCount ? visible[k2] / float(COARSE_SAMPLES) : 0.0;
+        raw[k2] = remaining > 1e-5 ? saturate(v / remaining) : 0.0;
+        remaining = max(remaining - v, 0.0);
+    }
+
+    RWTexture2DArray<float4> output = ResourceDescriptorHeap[OutputIdx];
+    uint2 to = uint2(OutX, OutY) + at;
+    uint sliceCount = min(SliceCount, 8u);
+    for (uint sl = 0; sl < sliceCount; sl++)
+        output[uint3(to, OutSlice + sl)] = float4(raw[sl * 4], raw[sl * 4 + 1], raw[sl * 4 + 2], raw[sl * 4 + 3]);
+    if (TopLayerIdx != 0)
+    {
+        RWTexture2DArray<uint> topLayer = ResourceDescriptorHeap[TopLayerIdx];
+        topLayer[uint3(to, OutTopSlice)] = TopOf(raw, layerCount);
+    }
+    if (ShapeIdx != 0)
+    {
+        RWTexture2DArray<float> shapes = ResourceDescriptorHeap[ShapeIdx];
+        shapes[uint3(to, OutTopSlice)] = shape;
     }
 }
 
