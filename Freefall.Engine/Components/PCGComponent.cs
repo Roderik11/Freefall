@@ -121,7 +121,8 @@ namespace Freefall.Components
 
             ExecuteCount++;
 
-            // 1. Destroy previous output
+            // 1. Destroy previous output (where it reached is kept: whoever read it there reads this run's instead)
+            var reachedBefore = _reached;
             using (_destroyMarker.Auto())
                 DestroyOutput();
 
@@ -138,6 +139,7 @@ namespace Freefall.Components
 
             // 3. Inject context into nodes that need it (in a scene load, the placements are taken down for the next load)
             var sink = PlacementSink();
+            bool intoCells = sink is Freefall.World.WorldCells.Sink;
             var recorder = PCGCache.Record(this, sink);
             if (recorder != null) sink = recorder;
             InjectContext(sink);
@@ -154,7 +156,7 @@ namespace Freefall.Components
 
             int childCount = OutputEntity.Transform.GetChildCount();
             Debug.Log($"[PCG] '{Entity?.Name}' ran '{Graph.Name}' (tick {Engine.TickCount}): {Graph.Nodes.Count} nodes, {childCount} children spawned." +
-                      (sink is Freefall.World.WorldCells.Sink ? $" {Freefall.World.WorldCells.RecordsOf(this)} records in the world cells." : "") +
+                      (intoCells ? $" {Freefall.World.WorldCells.RecordsOf(this)} records in the world cells." : "") +
                       (TraceNodes ? " Points per node: " + DescribeNodeOutputs() : ""));
 
             // What the nodes put out was taken during the run: the graph (an asset all its users share) holds none of it
@@ -162,11 +164,52 @@ namespace Freefall.Components
             foreach (var node in Graph.Nodes)
                 node.ReleaseOutputs();
 
-            // 5. Whoever takes this output into account is out of date now
+            // 5. Whoever takes this output into account, where it reached before or now, is out of date now
             using (_outputChangedMarker.Auto())
-                PCGScheduler.OutputChanged(this);
+            {
+                _reached = Reached();
+                PCGScheduler.SetReader(this, ReadsScene);
+                PCGScheduler.OutputChanged(this, reachedBefore.Union(_reached));
+            }
 
             MessageDispatcher.Send(EngineMsg.PCGExecuted, this);
+        }
+
+        // Where the output last put out reaches (None: nothing out there)
+        private OutputArea _reached = OutputArea.None;
+        private OutputArea _reachedBeforeRestore = OutputArea.None;
+
+        /// <summary>
+        /// Where this generator's output reaches now: its area (the spline and 15 m) and what its output stands on, a placed
+        /// rock's far side included (<see cref="Freefall.World.WorldCells.TryGetExtentXZ"/>; for output that is not in the
+        /// cells, the renderers under it). Everywhere without a spline.
+        /// </summary>
+        private OutputArea Reached()
+        {
+            if (!TryGetRegion(out var min, out var max)) return OutputArea.All;
+            if (Freefall.World.WorldCells.TryGetExtentXZ(this, out var cmin, out var cmax))
+            {
+                min = Vector2.Min(min, cmin);
+                max = Vector2.Max(max, cmax);
+            }
+            else if (OutputEntity != null)
+                AddRenderers(OutputEntity.Transform, ref min, ref max);
+            return new OutputArea(min, max, false);
+        }
+
+        private static void AddRenderers(Transform t, ref Vector2 min, ref Vector2 max)
+        {
+            if (t.Entity != null)
+                foreach (var component in t.Entity.Components)
+                    if (component is PersistentRenderer r && r.BoundingSphere.Radius > 0f)
+                    {
+                        var c = r.BoundingSphere.Center;
+                        float rad = r.BoundingSphere.Radius;
+                        min = Vector2.Min(min, new Vector2(c.X - rad, c.Z - rad));
+                        max = Vector2.Max(max, new Vector2(c.X + rad, c.Z + rad));
+                    }
+            for (int i = 0; i < t.Count; i++)
+                if (t.GetChild(i) is { } child) AddRenderers(child, ref min, ref max);
         }
 
         /// <summary>
@@ -181,6 +224,7 @@ namespace Freefall.Components
             PCGScheduler.Cancel(this);
             if (PlacementSink() is not Freefall.World.WorldCells.Sink sink) return false;
 
+            _reachedBeforeRestore = _reached;
             using (_destroyMarker.Auto())
                 DestroyOutput();
             OutputEntity = new Entity("PCG_Output");
@@ -197,7 +241,12 @@ namespace Freefall.Components
         {
             Debug.Log($"[PCG] '{Entity?.Name}' restored '{Graph?.Name}' (tick {Engine.TickCount}): {Freefall.World.WorldCells.RecordsOf(this)} records in the world cells.");
             using (_outputChangedMarker.Auto())
-                PCGScheduler.OutputChanged(this);
+            {
+                _reached = Reached();
+                PCGScheduler.SetReader(this, ReadsScene);
+                PCGScheduler.OutputChanged(this, _reachedBeforeRestore.Union(_reached));
+                _reachedBeforeRestore = OutputArea.None;
+            }
             MessageDispatcher.Send(EngineMsg.PCGExecuted, this);
         }
 
@@ -236,6 +285,8 @@ namespace Freefall.Components
         public void DestroyOutput()
         {
             Freefall.World.WorldCells.Clear(this);
+            PCGScheduler.SetReader(this, false);
+            _reached = OutputArea.None;
             if (OutputEntity == null) return;
 
             _generators.Remove(OutputEntity);
@@ -365,7 +416,7 @@ namespace Freefall.Components
         {
             if (OutputEntity == null) return;
 
-            PCGScheduler.OutputChanged(this);
+            PCGScheduler.OutputChanged(this, _reached.Union(Reached()));
             DestroyOutput();
         }
 
@@ -417,8 +468,20 @@ namespace Freefall.Components
                 && TryGetRegion(out var min, out var max) && !change.Overlaps(min, max))
                 return;
 
-            foreach (var node in Graph.Nodes)
-                if (node is ExcludeStamps) { Invalidate(); return; }
+            if (ReadsPaint) Invalidate();
+        }
+
+        /// <summary>The graph keeps clear of painted ground (an <see cref="ExcludeStamps"/> node): what it puts out hangs on the
+        /// splat stamps round it.</summary>
+        internal bool ReadsPaint
+        {
+            get
+            {
+                if (Graph == null) return false;
+                foreach (var node in Graph.Nodes)
+                    if (node is ExcludeStamps) return true;
+                return false;
+            }
         }
 
         private void OnSplineChanged(Message msg)
@@ -443,6 +506,7 @@ namespace Freefall.Components
         {
             if (msg.Data != Graph) return; // not our graph
             _readsSceneNodes = -1;         // a node setting may have changed what the graph reads
+            PCGScheduler.OrderChanged();   // and so where it stands in the order
             Invalidate();
         }
 

@@ -55,6 +55,15 @@ namespace Freefall.PCG
         /// <summary>The generator was among those last looked ahead at (whether or not it had anything to sample).</summary>
         internal static bool Covers(PCGComponent component) => s_covered.Contains(component);
 
+        static PCGAhead()
+        {
+            // What the nodes worked out ahead read the ground as it was (the rock dresser's tiles read heights): a change
+            // during a load (a stamp made in it) lets it go, and those nodes work it out in their own runs. The samplers'
+            // results read only outlines, settings and seeds, which their stamps check when taken.
+            MessageDispatcher.AddListener(EngineMsg.TerrainHeightsChanged, _ => s_readyNodes.Clear());
+            MessageDispatcher.AddListener(EngineMsg.TerrainPaintChanged, _ => s_readyNodes.Clear());
+        }
+
         /// <summary>
         /// Samples the areas of these generators, the next of the order, side by side. Back when all are done. What
         /// was worked out for an earlier lot and not taken is let go.
@@ -179,8 +188,8 @@ namespace Freefall.PCG
 
         /// <summary>
         /// What a node that works ahead (IWorksAhead) worked out for this generator's run, or null: the node works it out
-        /// itself. Handed out once. Nothing it reads changes between the look ahead and the run: both are in one flush,
-        /// or in the slices of a load with the world paused.
+        /// itself. Handed out once. Both are in one flush, or in the slices of a load with the world paused; a change of
+        /// the terrain's heights or paint between them lets everything worked out go (the static constructor).
         /// </summary>
         internal static object TakeNode(PCGComponent component, Node node)
         {

@@ -21,8 +21,17 @@ namespace Freefall.PCG
     /// </summary>
     public static class PCGScheduler
     {
-        private static readonly List<PCGComponent> _dirty = new();
+        // The queue, and the same in CompareOrder: sorted again only when something was added or a queued component's
+        // stage may have changed, never per pick (a load queues ~3,600 generators: picking each by a scan of all was
+        // quadratic). The sorted list may hold components no longer queued; the cursor passes over those at its front.
+        private static readonly HashSet<PCGComponent> _dirty = new();
+        private static readonly List<PCGComponent> _sorted = new();
+        private static int _sortedFrom;
+        private static bool _sortStale;
         private static readonly HashSet<PCGComponent> _ranThisFlush = new();
+
+        // Components that read other generators' output and have output of their own: what OutputChanged looks through
+        private static readonly HashSet<PCGComponent> _readers = new();
         private static readonly List<Func<bool>> _holdConditions = new();
         private static int _holds;
 
@@ -92,6 +101,11 @@ namespace Freefall.PCG
             // A pause belongs to the edits in one scene: the next scene (or play mode, or Stop) generates as usual
             SceneManager.LoadStarted += _ =>
             {
+                // The old scene's components are not held on to by the sorted queue or the readers
+                _sorted.Clear();
+                _sortedFrom = 0;
+                _sortStale = true;
+                _readers.Clear();
                 Freefall.Components.TerrainRenderer.ReleaseBakeHolds();     // a load's bakes are never held either
                 if (_paused)
                 {
@@ -103,14 +117,56 @@ namespace Freefall.PCG
 
         public static void Request(PCGComponent component)
         {
-            if (!_dirty.Contains(component))
-                _dirty.Add(component);
+            if (_dirty.Add(component)) _sortStale = true;
             // A run queueing the components after it is part of the same change: it does not restart the wait
             if (!_flushing)
                 _lastRequest = System.Diagnostics.Stopwatch.GetTimestamp();
         }
 
         public static void Cancel(PCGComponent component) => _dirty.Remove(component);
+
+        /// <summary>A component's <see cref="PCGComponent.ReadStage"/> may have changed (its graph did): the queue is sorted again.</summary>
+        internal static void OrderChanged() => _sortStale = true;
+
+        // The queue in CompareOrder, from the first component still queued
+        private static List<PCGComponent> Sorted()
+        {
+            if (_dirty.Count == 0)
+            {
+                // Nothing queued: what was sorted is let go (a load's ~3,600 generators until the next request)
+                _sorted.Clear();
+                _sortedFrom = 0;
+                _sortStale = false;
+                return _sorted;
+            }
+            if (_sortStale)
+            {
+                _sorted.Clear();
+                _sorted.AddRange(_dirty);
+                _sorted.Sort(PCGComponent.CompareOrder);
+                _sortedFrom = 0;
+                _sortStale = false;
+            }
+            while (_sortedFrom < _sorted.Count && !_dirty.Contains(_sorted[_sortedFrom])) _sortedFrom++;
+            if (_sortedFrom > 1024 && _sortedFrom > _sorted.Count / 2)
+            {
+                _sorted.RemoveRange(0, _sortedFrom);
+                _sortedFrom = 0;
+            }
+            return _sorted;
+        }
+
+        // The first queued component in the order that `skip` does not hold (it ran already this flush or round), or null
+        private static PCGComponent? NextQueued(HashSet<PCGComponent> skip)
+        {
+            var sorted = Sorted();
+            for (int i = _sortedFrom; i < sorted.Count; i++)
+            {
+                var c = sorted[i];
+                if (_dirty.Contains(c) && !skip.Contains(c)) return c;
+            }
+            return null;
+        }
 
         /// <summary>
         /// Keep queued components waiting for as long as the condition returns true (e.g. "a gizmo handle is
@@ -187,13 +243,7 @@ namespace Freefall.PCG
             {
                 while (true)
                 {
-                    PCGComponent? next = null;
-                    foreach (var component in _dirty)
-                    {
-                        if (_ranThisFlush.Contains(component)) continue;
-                        if (next == null || PCGComponent.CompareOrder(component, next) < 0)
-                            next = component;
-                    }
+                    var next = NextQueued(_ranThisFlush);
                     if (next == null) break;
 
                     _ranThisFlush.Add(next);
@@ -233,13 +283,15 @@ namespace Freefall.PCG
         private static List<PCGComponent> Upcoming(PCGComponent first, HashSet<PCGComponent> ran)
         {
             _upcoming.Clear();
-            foreach (var component in _dirty)
-                if (!component.IsDestroyed && !ran.Contains(component) && component != first && !PCGCache.WillRestore(component))
+            _upcoming.Add(first);
+            var sorted = Sorted();
+            for (int i = _sortedFrom; i < sorted.Count && _upcoming.Count < PCGAhead.Chunk; i++)
+            {
+                var component = sorted[i];
+                if (_dirty.Contains(component) && !component.IsDestroyed && !ran.Contains(component) && component != first
+                    && !PCGCache.WillRestore(component))
                     _upcoming.Add(component);
-            _upcoming.Sort(PCGComponent.CompareOrder);
-            int most = PCGAhead.Chunk - 1;
-            if (_upcoming.Count > most) _upcoming.RemoveRange(most, _upcoming.Count - most);
-            _upcoming.Insert(0, first);
+            }
             return _upcoming;
         }
 
@@ -261,13 +313,7 @@ namespace Freefall.PCG
                 {
                     if (TerrainHeightsPending) return false;
 
-                    PCGComponent? next = null;
-                    foreach (var component in _dirty)
-                    {
-                        if (ran.Contains(component)) continue;
-                        if (next == null || PCGComponent.CompareOrder(component, next) < 0)
-                            next = component;
-                    }
+                    var next = NextQueued(ran);
                     if (next == null)
                     {
                         ran.Clear();   // all that is left ran already: a new round
@@ -323,15 +369,13 @@ namespace Freefall.PCG
         // to PCGCache.BatchMax: none of them reads another's output (a first-stage reader reads only the stage before)
         private static List<PCGComponent> HitsFrom(PCGComponent first, HashSet<PCGComponent> ran)
         {
-            _upcoming.Clear();
-            foreach (var component in _dirty)
-                if (!component.IsDestroyed && !ran.Contains(component) && component != first)
-                    _upcoming.Add(component);
-            _upcoming.Sort(PCGComponent.CompareOrder);
             var batch = new List<PCGComponent> { first };
-            foreach (var c in _upcoming)
+            var sorted = Sorted();
+            for (int i = _sortedFrom; i < sorted.Count && batch.Count < PCGCache.BatchMax; i++)
             {
-                if (batch.Count >= PCGCache.BatchMax || c.ReadStage != first.ReadStage || !PCGCache.IsHit(c)) break;
+                var c = sorted[i];
+                if (!_dirty.Contains(c) || c.IsDestroyed || ran.Contains(c) || c == first) continue;
+                if (c.ReadStage != first.ReadStage || !PCGCache.IsHit(c)) break;
                 batch.Add(c);
             }
             return batch;
@@ -394,14 +438,13 @@ namespace Freefall.PCG
         }
 
         /// <summary>
-        /// A component's output changed (it ran, or went away). Components that run after it, read the scene
-        /// and work in the same area took the old output into account: queue them.
+        /// A component's output changed (it ran, or went away). Components that run after it, read the scene and work
+        /// where its output reached, before or now (<paramref name="reached"/>: its area and everything its output stands
+        /// on, a rock mass's far side included), took the old output into account: queue them.
         /// </summary>
-        internal static void OutputChanged(PCGComponent source)
+        internal static void OutputChanged(PCGComponent source, in OutputArea reached)
         {
-            bool bounded = source.TryGetRegion(out var min, out var max);
-
-            foreach (var other in ComponentCache<PCGComponent>.All)
+            foreach (var other in _readers)   // Request touches only the queue
             {
                 // A component that has not run yet depends on nothing; it runs when it is asked to
                 if (other == source || other.IsDestroyed || !other.HasOutput || !other.ReadsScene) continue;
@@ -409,12 +452,43 @@ namespace Freefall.PCG
                 // A component of the second stage reads the first stage only (PCGComponent.Sees)
                 if (other.ReadStage == 1 && source.ReadStage != 0) continue;
 
-                if (bounded && other.TryGetRegion(out var otherMin, out var otherMax)
-                    && (otherMax.X < min.X || otherMin.X > max.X || otherMax.Y < min.Y || otherMin.Y > max.Y))
+                if (!reached.Everywhere && other.TryGetRegion(out var otherMin, out var otherMax) && !reached.Overlaps(otherMin, otherMax))
                     continue;
 
                 Request(other);
             }
         }
+
+        /// <summary>Whether the component reads other generators' output and has output of its own now (after a run or a
+        /// restore, and when its output goes): OutputChanged looks only through those.</summary>
+        internal static void SetReader(PCGComponent component, bool reader)
+        {
+            if (reader) _readers.Add(component);
+            else _readers.Remove(component);
+        }
+    }
+
+    /// <summary>The world XZ a generator's output reached, or everywhere (a generator without a spline).</summary>
+    internal readonly struct OutputArea
+    {
+        public readonly System.Numerics.Vector2 Min, Max;
+        public readonly bool Everywhere;
+
+        public OutputArea(System.Numerics.Vector2 min, System.Numerics.Vector2 max, bool everywhere)
+        {
+            Min = min;
+            Max = max;
+            Everywhere = everywhere;
+        }
+
+        public static OutputArea None => new(new System.Numerics.Vector2(float.MaxValue), new System.Numerics.Vector2(float.MinValue), false);
+        public static OutputArea All => new(default, default, true);
+
+        public OutputArea Union(in OutputArea other) =>
+            Everywhere || other.Everywhere ? All
+            : new OutputArea(System.Numerics.Vector2.Min(Min, other.Min), System.Numerics.Vector2.Max(Max, other.Max), false);
+
+        public bool Overlaps(System.Numerics.Vector2 min, System.Numerics.Vector2 max) =>
+            Everywhere || !(max.X < Min.X || min.X > Max.X || max.Y < Min.Y || min.Y > Max.Y);
     }
 }

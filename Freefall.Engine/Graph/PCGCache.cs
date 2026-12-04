@@ -8,6 +8,7 @@ using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using Freefall.Assets;
 using Freefall.Base;
@@ -109,19 +110,23 @@ namespace Freefall.PCG
         private static bool s_player;      // a published game's load: read only, its own ground and reads checked
         private static bool s_keep;        // this load writes the file (the editor, the scene as saved)
         private static string? s_path;
-        private static Task<(Stamp? Stamp, Dictionary<ulong, Entry>? Entries)>? s_reading;
+        private static Task<(Stamp? Stamp, Dictionary<ulong, Entry>? Entries, double Ms)>? s_reading;
         private static Task? s_writing;
         private static Dictionary<ulong, Entry>? s_old;
+        private static Stamp? s_oldStamp;   // what the file read was keyed from
+        private static Dictionary<string, ulong>? s_oldVersions;   // its asset versions by GUID (a published game's prefabs in the reads)
         private static ulong s_sceneHash;
         private static readonly Dictionary<Type, string> s_codeUsed = new();
         private static readonly Dictionary<PCGComponent, Key?> s_keys = new();
         private static readonly Dictionary<PCGComponent, (Vector2 Min, Vector2 Max, bool Bounded)> s_regions = new();
-        private static readonly List<PCGComponent> s_order = new();
+        private static readonly List<PCGComponent> s_order = new();          // every generator of this load that a reader may read
+        private static readonly HashSet<PCGComponent> s_registered = new();  // and as a set
         private static readonly Dictionary<PCGComponent, Entry> s_hits = new();
         private static readonly HashSet<PCGComponent> s_maybe = new();     // readers expected back, decided in their turn
-        private static readonly HashSet<PCGComponent> s_turned = new();    // generators that ran in this load
+        private static readonly HashSet<PCGComponent> s_turned = new();    // generators that ran or were put back in this load
         private static readonly Dictionary<ulong, Entry> s_next = new();
         private static readonly HashSet<ulong> s_clean = new();   // generators whose output in this load is all in the world cells (restored, or a run that could be replayed)
+        private static readonly List<TerrainHeightsChange?> s_paintChanges = new();   // paint changed during the load (null: all of it)
         private static Env? s_env;
         private static byte[]? s_yaml;
         private static bool s_listening;
@@ -129,7 +134,8 @@ namespace Freefall.PCG
         // For the load's summary
         private static int s_restored, s_ran, s_kept, s_missed, s_dropped;
         private static long s_restoredPlacements;
-        private static double s_readMs, s_keysMs, s_restoreMs, s_writeMs, s_readsMs;
+        private static double s_readMs, s_keysMs, s_restoreMs, s_readsMs;
+        private static double s_lastWriteMs;   // the last file write (on a worker, after its load's summary)
         private static readonly Dictionary<string, int> s_notKept = new();
 
         /// <summary>Whether this load restores PCG output (the setting, a project or a game, a saved scene). The editor also
@@ -173,16 +179,23 @@ namespace Freefall.PCG
             {
                 writing?.Wait();   // the last load's file first
                 var sw = Stopwatch.StartNew();
-                var read = Read(path);
-                s_readMs = sw.Elapsed.TotalMilliseconds;
-                return read;
+                var (stamp, entries) = Read(path);
+                return (stamp, entries, sw.Elapsed.TotalMilliseconds);
             });
             if (!s_listening)
             {
                 s_listening = true;
-                MessageDispatcher.AddListener(EngineMsg.TerrainHeightsChanged, OnGroundChanged);
-                MessageDispatcher.AddListener(EngineMsg.TerrainPaintChanged, OnGroundChanged);
+                MessageDispatcher.AddListener(EngineMsg.TerrainHeightsChanged, OnHeightsChanged);
+                MessageDispatcher.AddListener(EngineMsg.TerrainPaintChanged, OnPaintChanged);
             }
+        }
+
+        /// <summary>The last load's file write, if it is still going: waited for (a scene load compacts the heap after it, and
+        /// the write holds the file it read).</summary>
+        internal static void WaitForWrite()
+        {
+            try { s_writing?.Wait(); }
+            catch (Exception) { }   // its own warning says why
         }
 
         /// <summary>
@@ -193,13 +206,26 @@ namespace Freefall.PCG
         {
             if (s_reading == null) return;
             var sw = Stopwatch.StartNew();
-            try { s_old = s_reading.Result.Entries; }
+            try
+            {
+                var read = s_reading.Result;
+                s_old = read.Entries;
+                s_oldStamp = read.Stamp;
+                s_readMs = read.Ms;
+            }
             catch (Exception ex)
             {
                 Debug.LogWarning("PCGCache", $"Reading '{s_path}' failed: {ex.GetBaseException().Message}");
                 s_old = null;
+                s_oldStamp = null;
             }
             s_reading = null;
+            // The file's placements are read as WorldCells.BulkPlacement without a copy
+            if (Unsafe.SizeOf<WorldCells.BulkPlacement>() != PlacementBytes)
+            {
+                Debug.LogWarning("PCGCache", $"WorldCells.BulkPlacement is {Unsafe.SizeOf<WorldCells.BulkPlacement>()} bytes, the file's placements {PlacementBytes}: nothing is restored or kept");
+                return;
+            }
             s_active = true;
             s_trace = Trace ? new StringBuilder() : null;
             if (s_player)
@@ -263,10 +289,9 @@ namespace Freefall.PCG
             order.Sort(PCGComponent.CompareOrder);
             foreach (var c in order)
             {
-                s_order.Add(c);
                 if (c.Entity == null || c.Graph == null) continue;
-                bool bounded = c.TryGetRegion(out var min, out var max);
-                s_regions[c] = (min, max, bounded);
+                Register(c);
+                var (min, max, bounded) = s_regions[c];
                 if (!s_old.TryGetValue(c.UID, out var entry)) continue;
                 var parts = entry.Parts;
                 parts.Ground = s_env.Ground(bounded, min - new Vector2(EnvPadding), max + new Vector2(EnvPadding));
@@ -383,6 +408,9 @@ namespace Freefall.PCG
                         using (s_beginMarker.Auto()) begun = decoded && c.RestoreBegin();
                         if (!begun) { failed.Add(c); continue; }
                         int count = BitConverter.ToInt32(entry.Data, at);
+                        // The placements end where the entry ends: the span is over the whole file
+                        if (count < 0 || at + 4 + (long)count * PlacementBytes > (long)entry.Offset + entry.Length)
+                            throw new InvalidDataException($"{count} placements do not fit its entry of {entry.Length} bytes");
                         var placements = MemoryMarshal.Cast<byte, WorldCells.BulkPlacement>(
                             new ReadOnlySpan<byte>(entry.Data, at + 4, count * PlacementBytes));
                         using (s_placeMarker.Auto())
@@ -404,6 +432,7 @@ namespace Freefall.PCG
                 foreach (var (c, entry) in done)
                 {
                     c.RestoreEnd();
+                    s_turned.Add(c);   // a run after this in the same load works its key out again (Record)
                     s_next[c.UID] = entry;
                     s_clean.Add(c.UID);
                     s_restored++;
@@ -425,6 +454,12 @@ namespace Freefall.PCG
         {
             if (!s_active) return null;
             s_ran++;
+            // Readers after it read what it puts out, whatever kind of load this is (a generator that woke late too)
+            Register(c);
+            // A key says what the run it is kept with read (and a reader reads a generator kept outside the cells by its
+            // key). One that ran or was put back before in this load runs again because something it reads changed since
+            // (a generator before it, the ground under it): worked out anew
+            if (!s_turned.Add(c)) Forget(c);
             if (sink is not WorldCells.Sink)
             {
                 s_clean.Remove(c.UID);
@@ -434,10 +469,27 @@ namespace Freefall.PCG
             // A load that writes nothing (a published game, Play, Stop) still notes whether the run went all into the
             // world cells: the readers after it then read its placements round them, not its whole key
             if (!s_keep) return new Recorder(sink, writes: false);
-            // A reader that runs again in this load (what it reads ran again) reads what is there now
-            if (!s_turned.Add(c) && c.ReadStage > 0) s_keys.Remove(c);
             if (KeyOf(c) == null) NotKept("no key");
             return new Recorder(sink, writes: true);
+        }
+
+        // A generator a reader may read: in the list ReadsOf walks, with its area
+        private static void Register(PCGComponent c)
+        {
+            if (!s_registered.Add(c)) return;
+            s_order.Add(c);
+            if (!s_regions.ContainsKey(c))
+            {
+                bool bounded = c.TryGetRegion(out var min, out var max);
+                s_regions[c] = (min, max, bounded);
+            }
+        }
+
+        // Its key and parts are worked out again when next asked for
+        private static void Forget(PCGComponent c)
+        {
+            s_keys.Remove(c);
+            s_parts.Remove(c);
         }
 
         /// <summary>The recorded run is done: kept for the next load if nothing else came of it.</summary>
@@ -455,6 +507,13 @@ namespace Freefall.PCG
                 return;
             }
             s_clean.Add(c.UID);
+            // Paint that changed during the load (a stamp made in it) is in no key: a run that read it is not kept
+            if (PaintChangedRound(c))
+            {
+                if (s_keep) NotKept("paint changed round it during the load");
+                s_next.Remove(c.UID);
+                return;
+            }
             if (!recorder.Writes || KeyOf(c) is not { } key) return;
             var data = recorder.ToArray();
             s_next[c.UID] = new Entry { Uid = c.UID, Key = key, Parts = s_parts[c], Data = data, Offset = 0, Length = data.Length, Placements = recorder.Count };
@@ -469,8 +528,35 @@ namespace Freefall.PCG
             string summary = "";
             if (s_active)
             {
+                string file = "";
+                if (write && s_keep && s_path != null)
+                {
+                    var stamp = StampOfLoad();
+                    // Nothing new kept, every entry of the file put back, and keyed from the same scene, assets and code: the
+                    // file stays as it is (a stamp that differs, the scene saved with a change no generator reads, must be
+                    // written, or the next publish leaves the file out)
+                    if (s_kept == 0 && s_old != null && s_next.Count == s_old.Count && s_oldStamp != null && SameStamp(stamp, s_oldStamp))
+                        file = ", file unchanged";
+                    else
+                    {
+                        var entries = new List<Entry>(s_next.Values);
+                        var path = s_path;
+                        var before = s_writing;
+                        file = ", file written";
+                        s_writing = Task.Run(() =>
+                        {
+                            before?.Wait();
+                            var sw = Stopwatch.StartNew();
+                            try { Write(path, stamp, entries); }
+                            catch (Exception ex) { Debug.LogWarning("PCGCache", $"Writing '{path}' failed: {ex.Message}"); }
+                            finally { entries.Clear(); }   // the entries put back hold the whole file read
+                            s_lastWriteMs = sw.Elapsed.TotalMilliseconds;
+                        });
+                    }
+                }
                 summary = $"; PCG cache: {s_restored} of {s_missed} generators restored ({s_restoredPlacements:N0} placements, {s_restoreMs:F0} ms), {s_ran} ran" +
                           $" ({s_kept} kept), keys {s_keysMs:F0} ms and {s_readsMs:F0} ms in readers' turns (env {s_env?.BuildMs ?? 0:F0}: reach {s_env?.ReachMs ?? 0:F0}, entities and assets {s_env?.ItemsMs ?? 0:F0}, pages {s_env?.PagesMs ?? 0:F0}), file read {s_readMs:F0} ms" +
+                          (s_lastWriteMs > 0 ? $" (the last write {s_lastWriteMs:F0} ms)" : "") + file +
                           (s_dropped > 0 ? $", {s_dropped} dropped by a ground change" : "") +
                           (s_changed.Count > 0 ? "; ran for a change of " + string.Join(", ", ToList(s_changed)) : "") +
                           (!s_keep && !s_player ? "; nothing kept: the scene as it was in memory (Play, Stop), not as saved" : "") +
@@ -480,24 +566,19 @@ namespace Freefall.PCG
                     try { File.WriteAllText(Path.ChangeExtension(s_path, ".trace.txt"), s_trace.ToString()); }
                     catch (IOException) { }
                 }
-                if (write && s_keep && s_path != null)
-                {
-                    var entries = new List<Entry>(s_next.Values);
-                    var stamp = StampOfLoad();
-                    var path = s_path;
-                    var before = s_writing;
-                    s_writing = Task.Run(() =>
-                    {
-                        before?.Wait();
-                        var sw = Stopwatch.StartNew();
-                        try { Write(path, stamp, entries); }
-                        catch (Exception ex) { Debug.LogWarning("PCGCache", $"Writing '{path}' failed: {ex.Message}"); }
-                        s_writeMs = sw.Elapsed.TotalMilliseconds;
-                    });
-                }
             }
             Reset();
             return summary;
+        }
+
+        private static bool SameStamp(Stamp a, Stamp b)
+        {
+            if (a.Scene != b.Scene || a.Assets.Count != b.Assets.Count || a.Code.Count != b.Code.Count) return false;
+            for (int i = 0; i < a.Assets.Count; i++)
+                if (a.Assets[i].Version != b.Assets[i].Version || !string.Equals(a.Assets[i].Guid, b.Assets[i].Guid, StringComparison.OrdinalIgnoreCase)) return false;
+            for (int i = 0; i < a.Code.Count; i++)
+                if (a.Code[i] != b.Code[i]) return false;
+            return true;
         }
 
         private static IEnumerable<string> ToList(Dictionary<string, int> counts)
@@ -515,12 +596,16 @@ namespace Freefall.PCG
             s_path = null;
             s_reading = null;
             s_old = null;
+            s_oldStamp = null;
+            s_oldVersions = null;
             s_keys.Clear();
             s_parts.Clear();
             s_changed.Clear();
             s_trace = null;
             s_regions.Clear();
             s_order.Clear();
+            s_registered.Clear();
+            s_paintChanges.Clear();
             s_hits.Clear();
             s_maybe.Clear();
             s_firstStageSettled = false;
@@ -536,24 +621,47 @@ namespace Freefall.PCG
             s_notKept.Clear();
         }
 
-        // Heights or paint changed during the load (a generated stamp): the generators still to come round it run, since
-        // their keys were worked out from the ground before
-        private static void OnGroundChanged(Message msg)
+        private static void OnHeightsChanged(Message msg) => GroundChanged(msg.Data as TerrainHeightsChange, paint: false);
+        private static void OnPaintChanged(Message msg) => GroundChanged(msg.Data as TerrainHeightsChange, paint: true);
+
+        // Heights or paint changed during the load (a stamp made in it). Every generator still to come round it was keyed
+        // from the ground before: those that would have been put back run, and their keys are worked out anew, now that
+        // the pages that changed are hashed again. Paint is in no key (it comes from the stamps), so a run round a paint
+        // change is not kept (Ran), and only generators that read paint (ExcludeStamps) are dropped for it. A generator
+        // that already ran or was put back is sent to run again by its own listener if the change concerns it (Record then
+        // forgets its key).
+        private static void GroundChanged(TerrainHeightsChange? change, bool paint)
         {
-            if (!s_active || s_hits.Count == 0) return;
-            if (msg.Data is not TerrainHeightsChange change || change.All)
-            {
-                s_dropped += s_hits.Count;
-                s_hits.Clear();
-                return;
-            }
+            if (!s_active) return;
+            bool all = change == null || change.All;
+            if (paint) s_paintChanges.Add(all ? null : change);
+            else s_env?.PagesChanged();
+
+            var pad = new Vector2(EnvPadding);
             List<PCGComponent>? drop = null;
-            foreach (var c in s_hits.Keys)
-                if (!s_regions.TryGetValue(c, out var r) || !r.Bounded || change.Overlaps(r.Min, r.Max))
+            foreach (var c in s_parts.Keys)
+            {
+                if (s_turned.Contains(c) || (paint && !c.ReadsPaint)) continue;
+                if (all || !s_regions.TryGetValue(c, out var r) || !r.Bounded || change!.Overlaps(r.Min - pad, r.Max + pad))
                     (drop ??= new()).Add(c);
+            }
             if (drop == null) return;
-            foreach (var c in drop) s_hits.Remove(c);
-            s_dropped += drop.Count;
+            foreach (var c in drop)
+            {
+                if (s_hits.Remove(c) | s_maybe.Remove(c)) s_dropped++;
+                Forget(c);
+            }
+        }
+
+        // A paint change of this load reaches the generator's surroundings, and it reads paint
+        private static bool PaintChangedRound(PCGComponent c)
+        {
+            if (s_paintChanges.Count == 0 || !c.ReadsPaint) return false;
+            if (!s_regions.TryGetValue(c, out var r) || !r.Bounded) return true;
+            var pad = new Vector2(EnvPadding);
+            foreach (var change in s_paintChanges)
+                if (change == null || change.Overlaps(r.Min - pad, r.Max + pad)) return true;
+            return false;
         }
 
         // ── Keys ──
@@ -584,7 +692,7 @@ namespace Freefall.PCG
             }
 
             public void Add(int v) => Add((ulong)(uint)v);
-            public void Add(float v) => Add((ulong)BitConverter.SingleToUInt32Bits(v));
+            public void Add(float v) => Add((ulong)BitConverter.SingleToUInt32Bits(v == 0f ? 0f : v));   // -0 as 0
             public void Add(Key k) { Add(k.A); Add(k.B); }
 
             public void Add(ReadOnlySpan<byte> bytes)
@@ -672,7 +780,7 @@ namespace Freefall.PCG
             try { parts = Compute(c); }
             catch (Exception ex) { Debug.LogWarning("PCGCache", $"'{c.Entity?.Name}': no key ({ex.Message})"); }
             if (parts is { } p) s_parts[c] = p;
-            s_order.Add(c);
+            Register(c);
             return parts;
         }
 
@@ -690,23 +798,32 @@ namespace Freefall.PCG
             var (min, max, bounded) = s_regions.TryGetValue(c, out var r) ? r : (default, default, false);
             var lo = min - new Vector2(ReadsPadding);
             var hi = max + new Vector2(ReadsPadding);
-            var reads = Hasher.Start();
+            // Each generator read is hashed on its own and the hashes summed: the same whatever order they ran or were
+            // registered in (one that woke late is last in the list)
+            ulong sum = 0, count = 0;
             foreach (var u in s_order)
             {
                 if (u == c || u.IsDestroyed || !c.Sees(u)) continue;
                 var (umin, umax, ubounded) = s_regions.TryGetValue(u, out var ur) ? ur : (default, default, false);
                 if (bounded && ubounded && (umax.X < lo.X || umin.X > hi.X || umax.Y < lo.Y || umin.Y > hi.Y)) continue;
-                reads.Add(u.UID);
-                if (!u.HasOutput) { reads.Add(1UL); continue; }   // nothing put out
-                if (s_clean.Contains(u.UID))
+                var one = Hasher.Start();
+                one.Add(u.UID);
+                if (!u.HasOutput) one.Add(1UL);   // nothing put out
+                else if (s_clean.Contains(u.UID))
                 {
                     // Its output is all in the world cells (kept or restored in this load): what of it lies round the reader
-                    if (WorldCells.OwnerOf(u) is { } o) reads.Add(PlacedIn(o, bounded, lo, hi));
-                    else reads.Add(2UL);
+                    if (WorldCells.OwnerOf(u) is { } o) one.Add(PlacedIn(o, bounded, lo, hi));
+                    else one.Add(2UL);
                 }
-                else if (s_keys.TryGetValue(u, out var uk) && uk is { } k) reads.Add(k);
+                // Not all in the cells: by its whole key (the editor's; a published game has none and runs the reader)
+                else if (!s_player && KeyOf(u) is { } k) one.Add(k);
                 else return null;
+                sum += one.Finish64();
+                count++;
             }
+            var reads = Hasher.Start();
+            reads.Add(sum);
+            reads.Add(count);
             return reads.Finish64() | 1UL;   // never 0, which stands for none
         }
 
@@ -740,7 +857,8 @@ namespace Freefall.PCG
                 var p = e.Transform.WorldPosition;
                 if (bounded && (p.X < lo.X || p.X > hi.X || p.Z < lo.Y || p.Z > hi.Y)) continue;
                 var h = Hasher.Start();
-                h.Add(e.Prefab?.Guid ?? e.Name);
+                if (e.Prefab != null) h.Add(PrefabHash(e.Prefab));
+                else h.Add(e.Name);
                 h.Add(e.Transform.Matrix);
                 sum += h.Finish64();
                 count++;
@@ -752,12 +870,30 @@ namespace Freefall.PCG
             return t.Finish64();
         }
 
+        // A prefab as a reader reads it: its GUID and its version, since what a reader keeps clear of is its shape. Placed
+        // the same by a generator that ran again over a changed mesh, its readers still run again. A published game takes
+        // the version from the stamp its file came with (the build holds what was published); a prefab not in it counts
+        // as 0, which no editor version is, so the reader runs.
         private static ulong PrefabHash(Prefab prefab)
         {
             if (s_prefabHashes.TryGetValue(prefab, out var known)) return known;
             var h = Hasher.Start();
             h.Add(prefab.Guid);
+            h.Add(VersionInReads(prefab.Guid));
             return s_prefabHashes[prefab] = h.Finish64();
+        }
+
+        private static ulong VersionInReads(string? guid)
+        {
+            if (string.IsNullOrEmpty(guid)) return 0;
+            if (!s_player) return s_env?.Assets.VersionOf(guid) ?? 0;
+            if (s_oldVersions == null)
+            {
+                s_oldVersions = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase);
+                if (s_oldStamp != null)
+                    foreach (var (g, v) in s_oldStamp.Assets) s_oldVersions[g] = v;
+            }
+            return s_oldVersions.GetValueOrDefault(guid);
         }
 
         /// <summary>What a key is made of, kept with each entry so a load can say which part changed for a generator it ran.</summary>
@@ -886,12 +1022,13 @@ namespace Freefall.PCG
         /// </summary>
         private sealed class Env
         {
-            public readonly AssetVersions Assets = new();
+            public readonly AssetVersions Assets = new(AssetVersions.DirtyNow());
             public double BuildMs, ReachMs, ItemsMs, PagesMs;
-            private readonly List<ulong> _global = new();
-            private readonly Dictionary<(int, int), List<ulong>> _cells = new();
-            private readonly Dictionary<(int, int), ulong> _cellHashes = new();
+            // Each item's hash summed, per cell and for the global ones: the same whatever order the file has them in
+            private (ulong Sum, ulong Count) _global;
+            private readonly Dictionary<(int, int), (ulong Sum, ulong Count)> _cells = new();
             private readonly List<(Vector2 Origin, Vector2 Size, int Resolution, TerrainPages Pages, ulong[] PageHashes)> _terrains = new();
+            private bool _pagesStale;
 
             public static Env Build(byte[] yaml, List<Entity> entities)
             {
@@ -902,7 +1039,10 @@ namespace Freefall.PCG
                     if (e != null) byUid.TryAdd(e.UID, e);
 
                 var reach = new Reach();
-                foreach (var (uid, start, length) in Groups(yaml))
+                var groups = new List<(ulong Uid, int Start, int Length)>(Groups(yaml));
+                var saved = new HashSet<ulong>(groups.Count);   // entities the file holds: each an item of its own
+                foreach (var group in groups) saved.Add(group.Uid);
+                foreach (var (uid, start, length) in groups)
                 {
                     if (!byUid.TryGetValue(uid, out var entity) || entity.Transform == null || entity.IsBeingDestroyed) continue;
                     long r0 = Stopwatch.GetTimestamp();
@@ -910,24 +1050,34 @@ namespace Freefall.PCG
                     env.ReachMs += Stopwatch.GetElapsedTime(r0).TotalMilliseconds;
                     if (!box.Any) continue;   // the sun, the sky, managers: nothing of theirs stands anywhere
 
-                    var span = new ReadOnlySpan<byte>(yaml, start, length);
+                    // Its documents but a generator's own (a neighbour reads what a generator puts out through ReadsOf, and
+                    // only if it sees it: a wood's seed changes nothing round it). Its spline and stamps stay: a neighbour
+                    // that keeps off painted ground reads a wood's forest floor
                     var h = Hasher.Start();
-                    h.Add(span);
                     long a0 = Stopwatch.GetTimestamp();
-                    foreach (var guid in Guids.In(span)) h.Add(env.Assets.VersionOf(guid));
+                    foreach (var (docStart, docLength) in DocumentsOf(yaml, start, length))
+                    {
+                        var doc = new ReadOnlySpan<byte>(yaml, docStart, docLength);
+                        h.Add(doc);
+                        foreach (var guid in Guids.In(doc)) h.Add(env.Assets.VersionOf(guid));
+                    }
+                    // and the code of the scripts that make what stands below it at the load (a house's walls, a street's
+                    // stamps): on it and on what below it the file does not hold
+                    ulong code = reach.CodeOf(entity.Transform, saved);
+                    h.Add(code);
                     env.ItemsMs += Stopwatch.GetElapsedTime(a0).TotalMilliseconds;
                     ulong item = h.Finish64();
-                    s_trace?.Append($"item {uid} '{entity.Name}' {item:x16} {(box.Global ? "global" : $"{box.Min} {box.Max}")}\n");
+                    s_trace?.Append($"item {uid} '{entity.Name}' {item:x16} code {code:x16} {(box.Global ? "global" : $"{box.Min} {box.Max}")}\n");
 
-                    if (box.Global) { env._global.Add(item); continue; }
+                    if (box.Global) { env._global = (env._global.Sum + item, env._global.Count + 1); continue; }
                     var (x0, z0) = CellOf(box.Min);
                     var (x1, z1) = CellOf(box.Max);
-                    if ((long)(x1 - x0 + 1) * (z1 - z0 + 1) > 16384) { env._global.Add(item); continue; }
+                    if ((long)(x1 - x0 + 1) * (z1 - z0 + 1) > 16384) { env._global = (env._global.Sum + item, env._global.Count + 1); continue; }
                     for (int z = z0; z <= z1; z++)
                         for (int x = x0; x <= x1; x++)
                         {
-                            if (!env._cells.TryGetValue((x, z), out var list)) env._cells[(x, z)] = list = new List<ulong>(2);
-                            list.Add(item);
+                            var cell = env._cells.GetValueOrDefault((x, z));
+                            env._cells[(x, z)] = (cell.Sum + item, cell.Count + 1);
                         }
                 }
 
@@ -946,9 +1096,14 @@ namespace Freefall.PCG
                 return env;
             }
 
+            /// <summary>Heights changed during the load: the pages are hashed again when a key next reads them.</summary>
+            public void PagesChanged() => _pagesStale = true;
+
             private void AddGround()
             {
                 var env = this;
+                _terrains.Clear();
+                _pagesStale = false;
                 long p0 = Stopwatch.GetTimestamp();
                 foreach (var renderer in ComponentCache<TerrainRenderer>.All)
                 {
@@ -968,7 +1123,7 @@ namespace Freefall.PCG
                     if (s_trace != null) for (int i = 0; i < hashes.Length; i++) s_trace.Append($"page {i % pages.PagesAcross},{i / pages.PagesAcross} {hashes[i]:x16}\n");
                     env._terrains.Add((new Vector2(p.X, p.Z), renderer.Terrain.TerrainSize, pages.Resolution, pages, hashes));
                 }
-                env.PagesMs = Stopwatch.GetElapsedTime(p0).TotalMilliseconds;
+                env.PagesMs += Stopwatch.GetElapsedTime(p0).TotalMilliseconds;
             }
 
             private static (int, int) CellOf(Vector2 p) => ((int)MathF.Floor(p.X / CellSize), (int)MathF.Floor(p.Y / CellSize));
@@ -977,12 +1132,13 @@ namespace Freefall.PCG
             public Key Around(bool bounded, Vector2 min, Vector2 max)
             {
                 var h = Hasher.Start();
-                foreach (var g in _global) h.Add(g);
+                h.Add(_global.Sum);
+                h.Add(_global.Count);
                 if (!bounded)
                 {
                     var keys = new List<(int, int)>(_cells.Keys);
                     keys.Sort();
-                    foreach (var k in keys) { h.Add(k.Item1); h.Add(k.Item2); h.Add(CellHash(k)); }
+                    foreach (var k in keys) { h.Add(k.Item1); h.Add(k.Item2); h.Add(_cells[k].Sum); h.Add(_cells[k].Count); }
                 }
                 else
                 {
@@ -990,7 +1146,7 @@ namespace Freefall.PCG
                     var (x1, z1) = CellOf(max);
                     for (int z = z0; z <= z1; z++)
                         for (int x = x0; x <= x1; x++)
-                            if (_cells.ContainsKey((x, z))) { h.Add(x); h.Add(z); h.Add(CellHash((x, z))); }
+                            if (_cells.TryGetValue((x, z), out var cell)) { h.Add(x); h.Add(z); h.Add(cell.Sum); h.Add(cell.Count); }
                 }
                 return h.Finish();
             }
@@ -998,6 +1154,7 @@ namespace Freefall.PCG
             /// <summary>The terrains' height and hole pages under an area (or all of them when it has none).</summary>
             public ulong Ground(bool bounded, Vector2 min, Vector2 max)
             {
+                if (_pagesStale) AddGround();
                 var h = Hasher.Start();
                 foreach (var (origin, size, resolution, pages, hashes) in _terrains)
                 {
@@ -1021,12 +1178,28 @@ namespace Freefall.PCG
                 return h.Finish64();
             }
 
-            private ulong CellHash((int, int) cell)
+            /// <summary>The documents of a group (from a "---" line to the next), a generator's own left out.</summary>
+            private static IEnumerable<(int Start, int Length)> DocumentsOf(byte[] yaml, int start, int length)
             {
-                if (_cellHashes.TryGetValue(cell, out var known)) return known;
-                var h = Hasher.Start();
-                foreach (var item in _cells[cell]) h.Add(item);
-                return _cellHashes[cell] = h.Finish64();
+                int end = start + length;
+                int docStart = start;
+                bool skip = false;
+                int i = start;
+                while (i < end)
+                {
+                    int lineEnd = Array.IndexOf(yaml, (byte)'\n', i, end - i);
+                    if (lineEnd < 0) lineEnd = end;
+                    bool separator = lineEnd - i >= 3 && yaml[i] == '-' && yaml[i + 1] == '-' && yaml[i + 2] == '-'
+                                     && (lineEnd - i == 3 || yaml[i + 3] == '\r');
+                    if (separator && i > docStart)
+                    {
+                        if (!skip) yield return (docStart, i - docStart);
+                        docStart = i;
+                    }
+                    if (separator) skip = StartsWith(yaml, lineEnd + 1, "PCGComponent:");
+                    i = lineEnd + 1;
+                }
+                if (end > docStart && !skip) yield return (docStart, end - docStart);
             }
 
             /// <summary>Each entity's document group in the file: its Entity document and the component documents after it.</summary>
@@ -1106,6 +1279,59 @@ namespace Freefall.PCG
 
             private readonly Dictionary<Transform, Box> _known = new();
             private readonly Dictionary<Component, WorldCells.Owner> _owners = new();
+            private readonly Dictionary<Type, ulong> _scripts = new();
+            private readonly HashSet<Type> _types = new();
+
+            /// <summary>
+            /// The project scripts that make what stands below an entity at the load (a block's houses, a street's stamps,
+            /// which its saved settings do not show): each distinct script type on it and on its descendants the file does
+            /// not hold, hashed with its version and summed once. A saved descendant is an item of its own, so a folder over
+            /// the whole map carries none of its towns' code; types, not components, so how many pieces a builder made
+            /// changes nothing. Only these types go into the stamp. Bodies made at the load and PCG outputs are left out.
+            /// </summary>
+            public ulong CodeOf(Transform t, HashSet<ulong> saved)
+            {
+                _types.Clear();
+                CollectTypes(t, saved);
+                ulong sum = 0;
+                foreach (var type in _types) sum += ScriptCode(type);
+                return sum;
+            }
+
+            private void CollectTypes(Transform t, HashSet<ulong> saved)
+            {
+                var e = t.Entity;
+                if (e == null || MadeAtLoad(e)) return;
+                foreach (var component in e.Components) _types.Add(component.GetType());
+                for (int i = 0; i < t.Count; i++)
+                {
+                    var child = t.GetChild(i);
+                    if (child?.Entity == null || PCGComponent.IsOutput(child.Entity) || saved.Contains(child.Entity.UID)) continue;
+                    CollectTypes(child, saved);
+                }
+            }
+
+            // A body made at the load (a settlement's people, a herd's animals): it stands wherever it was put this time
+            private static bool MadeAtLoad(Entity e) =>
+                e.DontSave && (e.GetComponent<Animator>() != null || e.GetComponent<NavMeshAgent>() != null);
+
+            // A project script's type and version, hashed (0 for an engine or editor type), and noted for the stamp. Engine
+            // code outside the PCG namespaces is Version's, as for the generators themselves
+            private ulong ScriptCode(Type type)
+            {
+                if (_scripts.TryGetValue(type, out var known)) return known;
+                ulong v = 0;
+                if (type.Assembly != typeof(PCGCache).Assembly && type.FullName is { } name && ScriptType?.Invoke(name) == type)
+                {
+                    var version = Code.VersionOf(type);
+                    s_codeUsed[type] = version;
+                    var h = Hasher.Start();
+                    h.Add(name);
+                    h.Add(version);
+                    v = h.Finish64();
+                }
+                return _scripts[type] = v;
+            }
 
             public Reach()
             {
@@ -1120,7 +1346,7 @@ namespace Freefall.PCG
                 var e = t.Entity;
                 // A body made at the load (a settlement's people, a herd's animals) stands wherever it was put this time:
                 // where the entity above it reaches must be the same in every load
-                if (e != null && e.DontSave && (e.GetComponent<Animator>() != null || e.GetComponent<NavMeshAgent>() != null))
+                if (e != null && MadeAtLoad(e))
                 {
                     _known[t] = box;
                     return box;
@@ -1205,31 +1431,138 @@ namespace Freefall.PCG
         private sealed class AssetVersions
         {
             private readonly Dictionary<string, ulong> _known = new(StringComparer.OrdinalIgnoreCase);
+            private readonly HashSet<string> _dirty;
+            private readonly ulong _nonce;
+            private static long s_nonces = Random.Shared.NextInt64();
+
+            /// <param name="dirty">The GUIDs of assets edited in memory and not saved (<see cref="DirtyNow"/>).</param>
+            public AssetVersions(HashSet<string> dirty)
+            {
+                _dirty = dirty;
+                _nonce = (ulong)Interlocked.Increment(ref s_nonces) * 0x9E3779B97F4A7C15UL;
+            }
 
             /// <summary>Every version worked out (an asset, and what it references), for the stamp.</summary>
             public IEnumerable<KeyValuePair<string, ulong>> Known => _known;
 
+            /// <summary>Whether the asset is edited in memory and not saved.</summary>
+            public bool IsDirty(string guid) => _dirty.Contains(guid);
+
+            /// <summary>The GUIDs of the loaded assets edited in memory and not saved: their files are not what a run reads.</summary>
+            public static HashSet<string> DirtyNow() => Engine.Assets?.DirtyGuids() ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
             public ulong VersionOf(string guid)
             {
                 if (_known.TryGetValue(guid, out var known)) return known;
-                _known[guid] = 0;   // a reference back to itself counts for nothing
+                Connect(guid);
+                return _known[guid];
+            }
+
+            // The asset itself: its meta, and for one edited in memory and not saved a number of this load's own, which no
+            // other load's version has (its file is not what a run reads: Play after an unsaved graph edit ran with it)
+            private ulong Own(string guid)
+            {
                 var h = Hasher.Start();
-                h.Add(guid);
-                var meta = AssetDatabase.GetMeta(guid);
-                // A terrain's heights are read from its pages (Env); its asset is saved whenever they are
-                if (meta != null && AssetDatabase.GetAssetTypeName(guid) != "Terrain")
+                h.Add(guid.ToLowerInvariant());
+                if (References(guid, out var meta) is not null && meta != null)
                 {
                     h.Add(meta.Guid);
                     h.Add((ulong)meta.LastImported.Ticks);
                     h.Add((ulong)meta.FileSize);
                     h.Add(meta.ImporterSettings);
+                    if (_dirty.Contains(guid) || _dirty.Contains(meta.Guid)) h.Add(_nonce);
+                }
+                return h.Finish64();
+            }
+
+            // What it references: every GUID in its text (a graph, a prefab, a material), never itself. Empty for a binary
+            // file or a missing asset; null for none at all (no meta, or a terrain, whose heights are read from its pages
+            // and whose asset is saved whenever they are)
+            private readonly Dictionary<string, (List<string>? Refs, MetaFile? Meta)> _refs = new(StringComparer.OrdinalIgnoreCase);
+
+            private List<string>? References(string guid, out MetaFile? meta)
+            {
+                if (_refs.TryGetValue(guid, out var known)) { meta = known.Meta; return known.Refs; }
+                meta = AssetDatabase.GetMeta(guid);
+                List<string>? refs = null;
+                if (meta != null && AssetDatabase.GetAssetTypeName(guid) != "Terrain")
+                {
+                    refs = new List<string>();
                     if (ReadText(meta) is { } text)
                         foreach (var reference in Guids.In(text))
                             if (!string.Equals(reference, guid, StringComparison.OrdinalIgnoreCase)
                                 && !string.Equals(reference, meta.Guid, StringComparison.OrdinalIgnoreCase))
-                                h.Add(VersionOf(reference));
+                                refs.Add(reference);
                 }
-                return _known[guid] = h.Finish64();
+                _refs[guid] = (refs, meta);
+                return refs;
+            }
+
+            // Tarjan's strongly connected components over the references. Assets that reference each other in a ring get one
+            // version together, from all their own and everything the ring references outside it: the same whichever of
+            // them is asked for first (a load asks in the scene's order, the publish check in the GUIDs' order). An asset in
+            // no ring gets its own and the versions of what it references, in no order.
+            private readonly Dictionary<string, (int Index, int Low)> _visit = new(StringComparer.OrdinalIgnoreCase);
+            private readonly Stack<string> _stack = new();
+            private readonly HashSet<string> _onStack = new(StringComparer.OrdinalIgnoreCase);
+            private int _index;
+
+            private void Connect(string guid)
+            {
+                int index = _index++;
+                _visit[guid] = (index, index);
+                _stack.Push(guid);
+                _onStack.Add(guid);
+                if (References(guid, out _) is { } refs)
+                    foreach (var r in refs)
+                    {
+                        if (_known.ContainsKey(r)) continue;
+                        if (!_visit.TryGetValue(r, out var rv))
+                        {
+                            Connect(r);
+                            Lower(guid, _visit[r].Low);
+                        }
+                        else if (_onStack.Contains(r)) Lower(guid, rv.Index);
+                    }
+                var (own, low) = _visit[guid];
+                if (low != own) return;   // in a ring whose root is further up
+
+                var ring = new List<string>();
+                string member;
+                do
+                {
+                    member = _stack.Pop();
+                    _onStack.Remove(member);
+                    ring.Add(member);
+                } while (!string.Equals(member, guid, StringComparison.OrdinalIgnoreCase));
+                var inRing = new HashSet<string>(ring, StringComparer.OrdinalIgnoreCase);
+                ulong owns = 0, outside = 0, outsideCount = 0;
+                foreach (var m in ring)
+                {
+                    owns += Own(m);
+                    if (References(m, out _) is { } mrefs)
+                        foreach (var r in mrefs)
+                            if (!inRing.Contains(r)) { outside += _known[r]; outsideCount++; }
+                }
+                var h = Hasher.Start();
+                h.Add(owns);
+                h.Add((ulong)ring.Count);
+                h.Add(outside);
+                h.Add(outsideCount);
+                ulong version = h.Finish64();
+                foreach (var m in ring)
+                {
+                    var mh = Hasher.Start();
+                    mh.Add(version);
+                    mh.Add(m.ToLowerInvariant());
+                    _known[m] = mh.Finish64();
+                }
+            }
+
+            private void Lower(string guid, int to)
+            {
+                var v = _visit[guid];
+                if (to < v.Low) _visit[guid] = (v.Index, to);
             }
 
             private readonly Dictionary<string, byte[]?> _texts = new(StringComparer.OrdinalIgnoreCase);
@@ -1571,7 +1904,7 @@ namespace Freefall.PCG
             var stamp = new Stamp { Scene = s_sceneHash };
             if (s_env != null)
                 foreach (var (guid, version) in s_env.Assets.Known)
-                    stamp.Assets.Add((guid, version));
+                    stamp.Assets.Add((guid.ToLowerInvariant(), version));
             foreach (var (type, version) in s_codeUsed)
                 stamp.Code.Add((type.FullName ?? type.Name, version));
             stamp.Assets.Sort((a, b) => string.CompareOrdinal(a.Guid, b.Guid));
@@ -1689,6 +2022,7 @@ namespace Freefall.PCG
         /// </summary>
         public static string? CheckForBuild(string sceneGuid, byte[] sceneYaml)
         {
+            WaitForWrite();   // a load that just ended may still be writing the file
             var path = PathOf(sceneGuid);
             Stamp? stamp;
             try { stamp = ReadStamp(path); }
@@ -1699,10 +2033,12 @@ namespace Freefall.PCG
             scene.Add(sceneYaml);
             if (scene.Finish64() != stamp.Scene) return "the scene was saved, or last loaded unsaved (Play, Stop), after its last load";
 
-            var assets = new AssetVersions();
+            var assets = new AssetVersions(AssetVersions.DirtyNow());
             foreach (var (guid, version) in stamp.Assets)
                 if (assets.VersionOf(guid) != version)
-                    return $"{AssetDatabase.ResolveFriendlyName(guid) ?? guid} changed after its last load";
+                    // An unsaved one never matches (a terrain counts by its pages, never its file, so it may be unsaved)
+                    return $"{AssetDatabase.ResolveFriendlyName(guid) ?? guid} " +
+                           (assets.IsDirty(guid) ? "has changes that are not saved" : "changed after its last load");
 
             foreach (var (name, version) in stamp.Code)
             {

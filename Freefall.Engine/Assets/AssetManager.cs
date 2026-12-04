@@ -91,6 +91,17 @@ namespace Freefall.Assets
             return guids;
         }
 
+        /// <summary>The GUIDs of the loaded assets edited in memory and not saved (<see cref="Asset.IsDirty"/>), in one pass
+        /// over the cache: what the PCG cache must not take by their files (any thread).</summary>
+        public HashSet<string> DirtyGuids()
+        {
+            var dirty = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var asset in _assets.Values)
+                if (asset != null && asset.IsDirty && !string.IsNullOrEmpty(asset.Guid))
+                    dirty.Add(asset.Guid);
+            return dirty;
+        }
+
         public Asset FindByGuid(string guid)
         {
             if (string.IsNullOrEmpty(guid)) return null;

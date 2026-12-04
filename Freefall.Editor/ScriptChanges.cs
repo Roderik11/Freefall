@@ -156,7 +156,9 @@ namespace Freefall.Editor
             }
         }
 
-        private static readonly Dictionary<Type, string?> s_versions = new();
+        // By module and name, never the Type: a script type held here would keep its assembly from unloading after a reload
+        private static readonly Dictionary<(Guid, string), string?> s_versions = new();
+        private static (Guid, string) KeyOf(Type type) => (type.Module.ModuleVersionId, type.FullName ?? type.Name);
 
         /// <summary>
         /// A script type's version for <see cref="Freefall.PCG.PCGCache"/>: its own source and that of every type whose change
@@ -169,7 +171,7 @@ namespace Freefall.Editor
             var last = s_last;
             if (last == null) return null;
             lock (s_versions)
-                if (s_versions.TryGetValue(type, out var known)) return known;
+                if (s_versions.TryGetValue(KeyOf(type), out var known)) return known;
 
             var top = type;
             while (top.DeclaringType != null) top = top.DeclaringType;
@@ -197,7 +199,7 @@ namespace Freefall.Editor
                 using var sha = SHA1.Create();
                 version = Convert.ToHexString(sha.ComputeHash(Encoding.UTF8.GetBytes(text.ToString())));
             }
-            lock (s_versions) s_versions[type] = version;
+            lock (s_versions) s_versions[KeyOf(type)] = version;
             return version;
         }
 

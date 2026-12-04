@@ -87,6 +87,7 @@ namespace Freefall.World
             public int Profile;                 // FarTier.ProfileFor(Ring)
             public float CullTerm;              // its renderers' largest radius / LODCullScreenSize: × scale × LODScale × √FoVFactor = where the GPU stops drawing it; 0 = never
             public float MaxScale;              // its placements' largest axis scale (in the output frame)
+            public float Reach;                 // metres its renderers reach from its pivot at scale 1, in the prefab's frame
             public bool Coarse;                 // the ring is where its mesh ends by its own distance: where its impostor takes over, or its coarsest LOD starts, which its far form draws as it is
             public bool Stateful;               // its prefab keeps state of its own (IRecordState): its records have ids
             public MaterialSwap? Swap;          // materials it draws with in place of its prefab's (a house's palette)
@@ -323,7 +324,7 @@ namespace Freefall.World
             if (!o.KindIndex.TryGetValue(key, out int index))
             {
                 index = o.Kinds.Count;
-                o.Kinds.Add(new Kind { Prefab = prefab, RingSet = kindRing, Far = kindFar, CullTerm = CullTermOf(prefab), Stateful = PrefabShapes.IsStateful(prefab), Swap = swap });
+                o.Kinds.Add(new Kind { Prefab = prefab, RingSet = kindRing, Far = kindFar, CullTerm = CullTermOf(prefab), Reach = ReachOf(prefab), Stateful = PrefabShapes.IsStateful(prefab), Swap = swap });
                 o.KindIndex[key] = index;
             }
             o.Kinds[index].MaxScale = MathF.Max(o.Kinds[index].MaxScale, MathF.Max(MathF.Abs(scale.X), MathF.Max(MathF.Abs(scale.Y), MathF.Abs(scale.Z))));
@@ -381,7 +382,7 @@ namespace Freefall.World
                     if (!o.KindIndex.TryGetValue(key, out index))
                     {
                         index = o.Kinds.Count;
-                        o.Kinds.Add(new Kind { Prefab = prefab, RingSet = kindRing, Far = kindFar, CullTerm = CullTermOf(prefab), Stateful = PrefabShapes.IsStateful(prefab), Swap = swap });
+                        o.Kinds.Add(new Kind { Prefab = prefab, RingSet = kindRing, Far = kindFar, CullTerm = CullTermOf(prefab), Reach = ReachOf(prefab), Stateful = PrefabShapes.IsStateful(prefab), Swap = swap });
                         o.KindIndex[key] = index;
                     }
                     kindOf[(p.Prefab, p.Swap, p.Ring, p.Far)] = index;
@@ -525,6 +526,21 @@ namespace Freefall.World
                 term = MathF.Max(term, radius / Mesh.LODCullScreenSize);
             }
             return term;
+        }
+
+        // How far a prefab's renderers reach from its pivot, in its frame: each one's box centre's distance and radius
+        private static float ReachOf(Prefab prefab)
+        {
+            float reach = 0f;
+            foreach (var rd in PrefabShapes.RenderersOf(prefab))
+            {
+                if (!rd.Enabled || rd.Mesh == null) continue;
+                var box = rd.Mesh.BoundingBox;
+                var centre = (box.Min + box.Max) * 0.5f;
+                float radius = Vector3.Distance(box.Max, centre) * MaxAxisScale(rd.ToRoot);
+                reach = MathF.Max(reach, Vector3.Transform(centre, rd.ToRoot).Length() + radius);
+            }
+            return reach;
         }
 
         private static float MaxAxisScale(in Matrix4x4 m) => PrefabShapes.MaxAxisScale(m);
@@ -1004,6 +1020,44 @@ namespace Freefall.World
                 max = Vector2.Max(max, slice.Max);
             }
             return min.X <= max.X;
+        }
+
+        /// <summary>
+        /// The world XZ an owner's output reaches: its records' places (<see cref="TryGetBoundsXZ"/>) widened by the farthest
+        /// any of its kinds reaches from its pivot at its largest scale (a rock mass 110 m across reaches 55 m past where it
+        /// stands), and the renderers of its live prefabs. False when it has neither.
+        /// </summary>
+        internal static bool TryGetExtentXZ(Component owner, out Vector2 min, out Vector2 max)
+        {
+            min = new Vector2(float.MaxValue);
+            max = new Vector2(float.MinValue);
+            if (owner == null || !s_owners.TryGetValue(owner.UID, out var o)) return false;
+            if (TryGetBoundsXZ(o, out var rmin, out var rmax))
+            {
+                float reach = 0f;
+                foreach (var k in o.Kinds) reach = MathF.Max(reach, k.Reach * k.MaxScale);
+                var pad = new Vector2(reach * o.FrameScale);
+                min = rmin - pad;
+                max = rmax + pad;
+            }
+            foreach (var e in o.Live)
+                if (e != null && !e.IsBeingDestroyed && e.Transform != null) AddRenderers(e.Transform, ref min, ref max);
+            return min.X <= max.X;
+        }
+
+        private static void AddRenderers(Transform t, ref Vector2 min, ref Vector2 max)
+        {
+            if (t.Entity != null)
+                foreach (var component in t.Entity.Components)
+                    if (component is PersistentRenderer r && r.BoundingSphere.Radius > 0f)
+                    {
+                        var c = r.BoundingSphere.Center;
+                        float rad = r.BoundingSphere.Radius;
+                        min = Vector2.Min(min, new Vector2(c.X - rad, c.Z - rad));
+                        max = Vector2.Max(max, new Vector2(c.X + rad, c.Z + rad));
+                    }
+            for (int i = 0; i < t.Count; i++)
+                if (t.GetChild(i) is { } child) AddRenderers(child, ref min, ref max);
         }
 
         /// <summary>

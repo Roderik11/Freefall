@@ -491,7 +491,12 @@ namespace Freefall.Base
             if (_texturesAtStart > 0)
                 text.Append($"; {_texturesAtStart} textures waited for over {_textureFrames} frames ({Stopwatch.GetElapsedTime(_textureWaitStart).TotalSeconds:F1} s)");
             _work.Clear();   // a script's work is not kept (the last load stays referenced: SceneManager.LastLoad)
-            if (Error == null && !Superseded) text.Append(CompactHeap());
+            if (Error == null && !Superseded)
+            {
+                // A PCG cache write holds the whole file it read (~120 MB on the large object heap) until it is done
+                PCGCache.WaitForWrite();
+                text.Append(CompactHeap());
+            }
             var waited = _waits.ConvertAll(w => w.What);
             waited.AddRange(_workDone);
             if (waited.Count > 0) text.Append($"; waited for {string.Join(", ", waited)}");
