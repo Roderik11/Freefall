@@ -18,11 +18,18 @@
   <ItemGroup>
     <ProjectReference Include="..\..\..\Squid\Squid.csproj" />
     <ProjectReference Include="..\Freefall.Engine\Freefall.Engine.csproj" />
+    <!-- The command server (Kestrel, REST, MCP), shared with Freefall.Server; it brings ModelContextProtocol.AspNetCore -->
+    <ProjectReference Include="..\Freefall.Hosting\Freefall.Hosting.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Commands and MCP tools use the engine's command types and the host's MCP bridge everywhere -->
+    <Using Include="Freefall.Commands" />
+    <Using Include="Freefall.Hosting" />
   </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.13.0" />
-    <PackageReference Include="ModelContextProtocol.AspNetCore" Version="2.2.0" />
     <PackageReference Include="Vortice.WinForms" Version="3.8.2" />
     <PackageReference Include="PhysX.Net" Version="5.0.1-release4" GeneratePathProperty="true" />
   </ItemGroup>

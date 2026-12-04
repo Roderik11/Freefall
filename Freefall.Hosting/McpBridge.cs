@@ -1,12 +1,9 @@
-using System;
-using System.Collections.Generic;
-using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using System.Threading.Tasks;
+using Freefall.Commands;
 using ModelContextProtocol.Protocol;
 
-namespace Freefall.Editor.Mcp
+namespace Freefall.Hosting
 {
     public static class McpJson
     {
@@ -24,9 +21,8 @@ namespace Freefall.Editor.Mcp
     }
 
     /// <summary>
-    /// Forwards MCP tool calls to the existing EditorCommand routes on the main thread and turns
-    /// the CommandResult into a tool result. Non-2xx results become isError tool results so the
-    /// model sees the message instead of a protocol failure.
+    /// Forwards MCP tool calls to the host's command routes on the main thread and turns the CommandResult into a tool
+    /// result. Non-2xx results become isError tool results so the model sees the message instead of a protocol failure.
     /// </summary>
     public static class McpBridge
     {
@@ -38,8 +34,8 @@ namespace Freefall.Editor.Mcp
 
         public static async Task<CallToolResult> Call(string method, string path, object? body)
         {
-            var server = EditorCommandServer.Instance
-                ?? throw new InvalidOperationException("Editor command server is not running.");
+            var host = CommandHost.Current
+                ?? throw new InvalidOperationException("The command server is not running.");
 
             string? json = body switch
             {
@@ -48,11 +44,11 @@ namespace Freefall.Editor.Mcp
                 _ => JsonSerializer.Serialize(body, McpJson.Options),
             };
 
-            var result = await server.DispatchAsync(method, path, json);
+            var result = await host.DispatchAsync(method, path, json);
             return ToToolResult(result);
         }
 
-        public static CallToolResult ToToolResult(Commands.CommandResult result)
+        public static CallToolResult ToToolResult(CommandResult result)
         {
             bool ok = result.StatusCode is >= 200 and < 300;
             string text = result.Body ?? (result.BinaryBody != null ? $"<{result.BinaryBody.Length} bytes {result.ContentType}>" : "");

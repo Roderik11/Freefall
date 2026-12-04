@@ -1,5 +1,6 @@
 <Solution>
   <Project Path="Freefall.Engine/Freefall.Engine.csproj" />
+  <Project Path="Freefall.Hosting/Freefall.Hosting.csproj" />
   <Folder Name="/Tools/">
     <Project Path="Tools/FreefallMcp/FreefallMcp.csproj" />
   </Folder>
