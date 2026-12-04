@@ -219,10 +219,16 @@ namespace Freefall.Components
         {
             EnsureParamMap();
             if (_paramMap != null && _paramMap.TryGetValue(name, out var param))
-            {
-                Playback.Set(PK.Param(param.Index), value);
-                if (_recordTriggers && param.IsTrigger && value != 0f) _firedTriggers!.Add(param.Index);
-            }
+                Set(param, value);
+        }
+
+        // A parameter's new value, and a trigger that goes from 0 to set recorded when asked (RecordTriggers)
+        private void Set(AnimationParameter param, float value)
+        {
+            var key = PK.Param(param.Index);
+            if (_recordTriggers && param.IsTrigger && value != 0f && Playback.Get(key, param.DefaultValue) == 0f)
+                _firedTriggers!.Add(param.Index);
+            Playback.Set(key, value);
         }
 
         // --- By index: what a proxy of another machine's character mirrors (Freefall.Net) ---
@@ -256,18 +262,19 @@ namespace Freefall.Components
         {
             var list = Animation?.Parameters;
             if (list == null || (uint)index >= (uint)list.Count) return;
-            var param = list[index];
-            Playback.Set(PK.Param(param.Index), value);
-            if (_recordTriggers && param.IsTrigger && value != 0f) _firedTriggers!.Add(param.Index);
+            Set(list[index], value);
         }
 
         private bool _recordTriggers;
         private List<int>? _firedTriggers;
 
         /// <summary>
-        /// Keep a list of the triggers set (by name or index, to a value other than 0) until <see cref="TakeFiredTriggers"/>
-        /// takes them: what the owner of a character sends as events, without instrumenting every write in its controller.
-        /// Off by default; on, a set costs one more test and a list append. Turned off, the list is cleared.
+        /// Keep a list of the triggers set (by name or index) until <see cref="TakeFiredTriggers"/> takes them: what the owner
+        /// of a character sends as events, without instrumenting every write in its controller. A trigger counts once, when it
+        /// goes from 0 to a value other than 0: set again while it is still pending (a controller that sets it every frame
+        /// until a transition takes it) it is not recorded again, since a trigger is a flag and a proxy gains nothing from the
+        /// repeats, which would each be a reliable message. Off by default; on, a trigger's set reads its value first and may
+        /// append to the list. Turned off, the list is cleared.
         /// </summary>
         public bool RecordTriggers
         {
