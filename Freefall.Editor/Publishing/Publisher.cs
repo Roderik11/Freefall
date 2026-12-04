@@ -20,14 +20,22 @@ namespace Freefall.Editor.Publishing
         public bool? Installer;
         /// <summary>Push to itch.io (true) or not (false) whatever the profile says; null = the profile's UploadToItch.</summary>
         public bool? Itch;
+        /// <summary>
+        /// Build this instead of the profile's Target; null = the profile's. Another target than the profile's goes, unless
+        /// <see cref="Output"/> says otherwise, to the profile's folder with the target's name after it
+        /// (<see cref="BuildProfile.OutputFolderFor"/>), so the game's folder is never replaced by its server.
+        /// </summary>
+        public BuildTarget? Target;
     }
 
     /// <summary>What a publish gave.</summary>
     public sealed class PublishResult
     {
         public string Product = "", Output = "", Exe = "", Report = "";
+        public BuildTarget Target;
         public PackResult Packs = new();
         public int Scripts;
+        /// <summary>The player's files beside Data/, or the server's for a server build.</summary>
         public int PlayerFiles;
         public long PlayerBytes;
         /// <summary>The version of the Visual C++ runtime copied beside the exe (<see cref="VCRuntime"/>).</summary>
@@ -69,6 +77,9 @@ namespace Freefall.Editor.Publishing
     /// <item>Building the installer (worker), when the profile asks for one (MakeInstaller): <see cref="InstallerBuild"/>.</item>
     /// <item>Uploading to itch.io (worker), when the profile asks for it (UploadToItch): <see cref="ItchUpload"/>.</item>
     /// </list>
+    /// A server build (<see cref="BuildTarget.Server"/>) scans for what a server reads, builds and copies Freefall.Server
+    /// instead of the player (<see cref="ServerBuild"/>: its exe keeps its name, the VC++ runtime beside it, no upscalers),
+    /// writes the packs and the engine pack (its compute shaders) the same way, and never makes an installer or pushes.
     /// The editor shows a modal progress popup (ModalDialogs, the landing page's) whoever started it, the profile's
     /// button or MCP game_publish. A failure shows a message popup. The summary goes to the console and the end of the
     /// build report. See .agent/knowledge/engine_internals/publishing.md.
@@ -80,13 +91,16 @@ namespace Freefall.Editor.Publishing
 
         const string Checking = "Checking and scanning", Scripts = "Compiling scripts", Player = "Building the player",
                      Copying = "Copying the player", Packs = "Writing packs", Verifying = "Verifying packs",
-                     Installer = "Building the installer", Itch = "Uploading to itch.io";
+                     Installer = "Building the installer", Itch = "Uploading to itch.io",
+                     Server = "Building the server", CopyingServer = "Copying the server";
 
         // Seconds measured on Freefall-Solid's Game profile (4.7 GB), as weights for the overall fraction; the packs'
-        // weights are set from their size once the scan is done. The upload's is a guess: it is only what changed
+        // weights are set from their size once the scan is done. The upload's is a guess: it is only what changed. The
+        // server's are the player's: the same build and nearly the same files
         static readonly Dictionary<string, double> Weights = new()
         {
             [Checking] = 0.6, [Scripts] = 3, [Player] = 13, [Copying] = 2, [Packs] = 24, [Verifying] = 13, [Installer] = 20, [Itch] = 30,
+            [Server] = 13, [CopyingServer] = 2,
         };
         const double WriteBytesPerSecond = 200e6, VerifyBytesPerSecond = 370e6, InstallerBytesPerSecond = 150e6;
 
@@ -132,23 +146,29 @@ namespace Freefall.Editor.Publishing
             if (ProgressJob.Running is { } running) throw new InvalidOperationException($"Wait for it to finish: {running.Title} is running");
             if (!Program.IsProjectOpen || Engine.Project == null) throw new InvalidOperationException("No project is open");
             if (profile.Scenes.All(s => s == null)) throw new InvalidOperationException($"The profile {profile.Name} has no scenes");
-            var playerProject = PlayerBuild.FindProject() ?? throw new InvalidOperationException(
-                "Publishing builds the player from the engine's source (Freefall.Player), and no folder above the editor's holds it");
+            var target = options.Target ?? profile.Target;
+            bool server = target == BuildTarget.Server;
+            var exeProject = server
+                ? ServerBuild.FindProject() ?? throw new InvalidOperationException(
+                    "Publishing a server builds it from the engine's source (Freefall.Server), and no folder above the editor's holds it")
+                : PlayerBuild.FindProject() ?? throw new InvalidOperationException(
+                    "Publishing builds the player from the engine's source (Freefall.Player), and no folder above the editor's holds it");
             var runtime = VCRuntime.Find() ?? throw new InvalidOperationException(
                 $"The game carries the Visual C++ runtime PhysX needs ({string.Join(", ", VCRuntime.Files)}), copied from Visual Studio's " +
                 "C++ redist, and no Visual Studio here has it: add \"Desktop development with C++\" (or install the Build Tools), " +
                 "or set FREEFALL_VCREDIST to a folder that holds those files");
 
-            var output = Path.GetFullPath(string.IsNullOrWhiteSpace(options.Output) ? profile.ResolvedOutputFolder : options.Output.Trim());
+            var output = Path.GetFullPath(string.IsNullOrWhiteSpace(options.Output) ? profile.OutputFolderFor(target) : options.Output.Trim());
             var product = profile.ResolvedProductName;
             CheckOutputFolder(output, Engine.Project.RootDirectory);
+            // A server is copied to its machine by hand: no installer and no push to testers, whatever the profile says
             string? iscc = null;
-            if (options.Installer ?? profile.MakeInstaller)
+            if (!server && (options.Installer ?? profile.MakeInstaller))
                 iscc = InstallerBuild.FindCompiler() ?? throw new InvalidOperationException(
                     "The profile makes an installer, and Inno Setup 6 is not installed: install it (jrsoftware.org, or " +
                     "winget install JRSoftware.InnoSetup), set FREEFALL_ISCC to its ISCC.exe, or turn MakeInstaller off");
             string? butler = null;
-            if (options.Itch ?? profile.UploadToItch)
+            if (!server && (options.Itch ?? profile.UploadToItch))
             {
                 butler = ItchUpload.FindButler() ?? throw new InvalidOperationException(
                     "The profile uploads to itch.io, and there is no butler: install the itch app (it brings butler), put butler.exe on the PATH, " +
@@ -168,14 +188,15 @@ namespace Freefall.Editor.Publishing
                 profile.Version = ItchUpload.NextVersion(profile.Version);
                 SaveProfile(profile);
             }
-            var steps = new List<string> { Checking, Scripts, Player, Copying, Packs };
+            var steps = new List<string> { Checking, Scripts, server ? Server : Player, server ? CopyingServer : Copying, Packs };
             if (options.Verify) steps.Add(Verifying);
             if (iscc != null) steps.Add(Installer);
             if (butler != null) steps.Add(Itch);
-            var progress = ProgressJob.Start($"Publishing {product}", "Publish", steps.Select(s => (s, Weights[s])).ToArray());
+            var progress = ProgressJob.Start(server ? $"Publishing the {product} server" : $"Publishing {product}", "Publish",
+                                             steps.Select(s => (s, Weights[s])).ToArray());
             string scripts = Path.Combine(Engine.Project.LibraryDirectory, "Installer");
             string snapshotPath = BuildSnapshot.PathFor(profile, Engine.Project.LibraryDirectory);
-            _completion = Task.Run(() => RunAsync(profile, options, output, playerProject, runtime, progress, iscc, scripts, butler, bumpedFrom, snapshotPath));
+            _completion = Task.Run(() => RunAsync(profile, target, options, output, exeProject, runtime, progress, iscc, scripts, butler, bumpedFrom, snapshotPath));
             return _completion;
         }
 
@@ -191,11 +212,12 @@ namespace Freefall.Editor.Publishing
             Engine.Assets.SaveAsset(profile, Path.Combine(Engine.Project.AssetsDirectory, path));
         }
 
-        static async Task<PublishResult> RunAsync(BuildProfile profile, PublishOptions options, string output, string playerProject,
+        static async Task<PublishResult> RunAsync(BuildProfile profile, BuildTarget target, PublishOptions options, string output, string exeProject,
                                                   (string Folder, string Version) runtime, ProgressJob progress, string? iscc, string installerScripts,
                                                   string? butler, string? bumpedFrom, string snapshotPath)
         {
-            var result = new PublishResult { Product = profile.ResolvedProductName, Output = output, Report = BuildProfile.ReportPathFor(output) };
+            bool server = target == BuildTarget.Server;
+            var result = new PublishResult { Product = profile.ResolvedProductName, Target = target, Output = output, Report = BuildProfile.ReportPathFor(output) };
             BuildSnapshot? next = null;
             bool pushed = false;
             void Report(string detail, float fraction) => progress.Report(detail, fraction);
@@ -208,8 +230,8 @@ namespace Freefall.Editor.Publishing
                 string assets = "", staging = "";
                 await Step(Checking, async () =>
                 {
-                    Report("Following the references from the scenes", 0f);
-                    var scan = await Task.Run(() => DependencyScanner.Scan(profile));
+                    Report(server ? "Following the references from the scenes, for a server and for the game" : "Following the references from the scenes", 0f);
+                    var scan = await Task.Run(() => DependencyScanner.Scan(profile, target));
 
                     bool saved = false;
                     await Engine.RunOnMainThreadAsync(() =>
@@ -225,12 +247,12 @@ namespace Freefall.Editor.Publishing
                             saved = true;
                         }
                         assets = Engine.Project.AssetsDirectory;
-                        staging = PlayerBuild.StagingFolder(Engine.Project.LibraryDirectory);
+                        staging = server ? ServerBuild.StagingFolder(Engine.Project.LibraryDirectory) : PlayerBuild.StagingFolder(Engine.Project.LibraryDirectory);
                     });
                     if (saved)
                     {
                         Report("Following the references again: assets were saved", 0.4f);
-                        scan = await Task.Run(() => DependencyScanner.Scan(profile));   // what was saved: the baked maps' sizes may differ
+                        scan = await Task.Run(() => DependencyScanner.Scan(profile, target));   // what was saved: the baked maps' sizes may differ
                     }
 
                     Report("The build report and the packed metas", 0.8f);
@@ -245,7 +267,7 @@ namespace Freefall.Editor.Publishing
 
                         scan.Textures = profile.MeasureTextures(scan);
                         scan.WriteReport(result.Report, published: true);
-                        BuildScanJob.Store(profile, scan);
+                        BuildScanJob.Store(profile, scan);   // kept only when it is for the profile's own target
                         result.Warnings.AddRange(scan.Warnings);
                         job = PackBuilder.Prepare(profile, scan);
 
@@ -284,19 +306,23 @@ namespace Freefall.Editor.Publishing
                 }));
 
                 string publish = "";
-                await Step(Player, () => Task.Run(() => publish = PlayerBuild.Build(playerProject, staging, Report)));
+                await Step(server ? Server : Player, () => Task.Run(() =>
+                    publish = server ? ServerBuild.Build(exeProject, staging, Report) : PlayerBuild.Build(exeProject, staging, Report)));
 
-                await Step(Copying, () => Task.Run(() =>
+                await Step(server ? CopyingServer : Copying, () => Task.Run(() =>
                 {
-                    result.Exe = Path.Combine(output, ExeName(result.Product));
-                    (result.PlayerFiles, result.PlayerBytes) = PlayerBuild.Copy(publish, output, Path.GetFileName(result.Exe), Report);
+                    // The server keeps its own exe name: it is started by whoever runs the machine, not from a shortcut
+                    result.Exe = Path.Combine(output, server ? ServerBuild.AppHost : ExeName(result.Product));
+                    (result.PlayerFiles, result.PlayerBytes) = server
+                        ? PlayerBuild.Copy(publish, output, ServerBuild.AppHost, Report, ServerBuild.AppHost, ServerBuild.LeaveOut)
+                        : PlayerBuild.Copy(publish, output, Path.GetFileName(result.Exe), Report);
                     Report($"Visual C++ runtime {runtime.Version}", 1f);
                     result.PlayerBytes += VCRuntime.Copy(runtime.Folder, output);
                     result.PlayerFiles += VCRuntime.Files.Length;
                     result.Runtime = runtime.Version;
-                    result.Upscalers = UpscalerFiles.Check(output, result.Warnings);
-                    result.Notices = ThirdPartyNotices.Write(Path.GetDirectoryName(Path.GetDirectoryName(playerProject)!)!, output,
-                                                             result.Product, result.Warnings);
+                    result.Upscalers = server ? "none (a server draws nothing)" : UpscalerFiles.Check(output, result.Warnings);
+                    result.Notices = ThirdPartyNotices.Write(Path.GetDirectoryName(Path.GetDirectoryName(exeProject)!)!, output,
+                                                             result.Product, result.Warnings, server ? ServerBuild.AppHost : PlayerBuild.AppHost);
                 }));
 
                 await Step(Packs, () => Task.Run(() =>
@@ -305,7 +331,7 @@ namespace Freefall.Editor.Publishing
                     result.Packs = PackBuilder.Write(data, job, (detail, f) => Report(detail, 0.98f * f));
                     result.Warnings.AddRange(result.Packs.Problems);
                     (result.EngineFiles, result.EngineBytes) = PackBuilder.WriteEngineFiles(
-                        PlayerBuild.EngineResources(playerProject), data, PlayerBuild.UnusedResources, (detail, f) => Report(detail, 0.98f + 0.02f * f));
+                        PlayerBuild.EngineResources(exeProject), data, PlayerBuild.UnusedResources, (detail, f) => Report(detail, 0.98f + 0.02f * f));
                 }));
 
                 if (options.Verify)
@@ -320,7 +346,7 @@ namespace Freefall.Editor.Publishing
                     await Step(Installer, () => Task.Run(() =>
                     {
                         result.Installer = InstallerBuild.Build(iscc, profile, result.Product, output, Path.GetFileName(result.Exe), installerScripts,
-                                                                PlayerBuild.AppIcon(playerProject), Report);
+                                                                PlayerBuild.AppIcon(exeProject), Report);
                         var folder = Path.GetDirectoryName(result.Installer)!;
                         result.InstallerBytes = Directory.GetFiles(folder, InstallerBuild.SetupName(result.Product) + "*").Sum(f => new FileInfo(f).Length);
                     }));
@@ -336,11 +362,11 @@ namespace Freefall.Editor.Publishing
                 result.Elapsed = progress.Elapsed;
                 result.Steps = progress.StepTimes;
                 File.AppendAllText(result.Report, Summary(result));
-                Debug.LogAlways($"[Publish] {result.Product}: {BuildScan.Size(result.Packs.Bytes)} in {result.Packs.Packs.Count} packs, " +
-                                $"player {BuildScan.Size(result.PlayerBytes)}, {result.Warnings.Count} warnings, " +
+                Debug.LogAlways($"[Publish] {result.Product}{(server ? " server" : "")}: {BuildScan.Size(result.Packs.Bytes)} in {result.Packs.Packs.Count} packs, " +
+                                $"{(server ? "server" : "player")} {BuildScan.Size(result.PlayerBytes)}, {result.Warnings.Count} warnings, " +
                                 $"{result.Elapsed.TotalSeconds:0} s ({string.Join(", ", result.Steps.Select(s => $"{s.Step} {s.Seconds:0.0} s"))}): {result.Exe}");
 
-                await progress.Finish($"Published {result.Product}");
+                await progress.Finish(server ? $"Published the {result.Product} server" : $"Published {result.Product}");
                 if (options.Run)
                     Process.Start(new ProcessStartInfo(result.Exe) { WorkingDirectory = output, UseShellExecute = true });
                 return result;
@@ -420,9 +446,10 @@ namespace Freefall.Editor.Publishing
             var sb = new StringBuilder();
             sb.AppendLine();
             sb.AppendLine($"Publish ({DateTime.Now:yyyy-MM-dd HH:mm:ss}): {r.Elapsed.TotalSeconds:0.0} s");
+            sb.AppendLine($"  Target: {r.Target}");
             sb.AppendLine($"  Output: {r.Output}");
             sb.AppendLine($"  Exe: {Path.GetFileName(r.Exe)}");
-            sb.AppendLine($"  Player: {r.PlayerFiles:N0} files, {BuildScan.Size(r.PlayerBytes)}");
+            sb.AppendLine($"  {(r.Target == BuildTarget.Server ? "Server" : "Player")}: {r.PlayerFiles:N0} files, {BuildScan.Size(r.PlayerBytes)}");
             sb.AppendLine($"  Visual C++ runtime: {r.Runtime}, beside the exe ({string.Join(", ", VCRuntime.Files)})");
             sb.AppendLine($"  Upscalers: {r.Upscalers}");
             sb.AppendLine($"  Third-party notices: {(r.Notices.Count > 0 ? string.Join(", ", r.Notices) + $" in {ThirdPartyNotices.FileName}" : "none")}");

@@ -48,7 +48,16 @@ namespace Freefall.Editor.Publishing
         /// <paramref name="report"/> gets the build's lines and a rough share done (each project built counts).
         /// Throws with the build's errors.
         /// </summary>
-        public static string Build(string project, string staging, Action<string, float> report)
+        public static string Build(string project, string staging, Action<string, float> report) =>
+            Publish(project, staging, AppHost, "the player", report);
+
+        /// <summary>
+        /// Worker: <c>dotnet publish</c> of an exe project of the checkout (the player, or the server: <see cref="ServerBuild"/>)
+        /// into <paramref name="staging"/>/publish, Release, win-x64, self-contained, with its own artifacts path in
+        /// <paramref name="staging"/>/build. Returns the publish folder; throws with the build's errors, or when it wrote no
+        /// <paramref name="appHost"/>. <paramref name="what"/> names it in those ("the server").
+        /// </summary>
+        internal static string Publish(string project, string staging, string appHost, string what, Action<string, float> report)
         {
             var publish = Path.Combine(staging, "publish");
             // dotnet publish -o adds to the folder and never takes anything out, so a file an earlier build had would ship
@@ -73,7 +82,7 @@ namespace Freefall.Editor.Publishing
                 info.ArgumentList.Add(arg);
             info.Environment["DOTNET_CLI_UI_LANGUAGE"] = "en";
 
-            // Squid, the engine, the player, then the publish itself: one " -> " line each
+            // Squid, the engine, the player (or the server), then the publish itself: one " -> " line each
             const int Outputs = 4;
             int outputs = 0;
             var errors = new List<string>();
@@ -96,26 +105,31 @@ namespace Freefall.Editor.Publishing
             if (process.ExitCode != 0)
             {
                 var first = errors.Distinct().Take(5).ToList();
-                throw new InvalidOperationException($"Building the player failed (dotnet publish exited with {process.ExitCode})" +
+                throw new InvalidOperationException($"Building {what} failed (dotnet publish exited with {process.ExitCode})" +
                     (first.Count > 0 ? ":\n" + string.Join("\n", first) : ""));
             }
-            if (!File.Exists(Path.Combine(publish, AppHost)))
-                throw new InvalidOperationException($"The player build wrote no {AppHost} into {publish}");
+            if (!File.Exists(Path.Combine(publish, appHost)))
+                throw new InvalidOperationException($"The build of {what} wrote no {appHost} into {publish}");
             return publish;
         }
 
         /// <summary>
         /// Worker: the published player into the game's folder, its exe renamed to <paramref name="exeName"/> (the apphost
         /// finds Freefall.Player.dll by the name built into it, so only the exe changes). Returns the files and bytes copied.
+        /// <paramref name="appHost"/> is the exe as built (the server's: <see cref="ServerBuild.AppHost"/>), and files named in
+        /// <paramref name="leaveOut"/> at the top of the publish stay behind (the server's upscalers).
         /// </summary>
-        public static (int Files, long Bytes) Copy(string publish, string output, string exeName, Action<string, float> report)
+        public static (int Files, long Bytes) Copy(string publish, string output, string exeName, Action<string, float> report,
+                                                   string appHost = AppHost, IReadOnlyCollection<string>? leaveOut = null)
         {
-            var files = Directory.GetFiles(publish, "*", SearchOption.AllDirectories);
+            var files = Directory.GetFiles(publish, "*", SearchOption.AllDirectories)
+                .Where(f => leaveOut == null || !leaveOut.Contains(Path.GetRelativePath(publish, f), StringComparer.OrdinalIgnoreCase))
+                .ToArray();
             long bytes = 0;
             for (int i = 0; i < files.Length; i++)
             {
                 var relative = Path.GetRelativePath(publish, files[i]);
-                var target = Path.Combine(output, relative.Equals(AppHost, StringComparison.OrdinalIgnoreCase) ? exeName : relative);
+                var target = Path.Combine(output, relative.Equals(appHost, StringComparison.OrdinalIgnoreCase) ? exeName : relative);
                 report(relative, i / (float)files.Length);
                 Directory.CreateDirectory(Path.GetDirectoryName(target)!);
                 File.Copy(files[i], target, overwrite: true);

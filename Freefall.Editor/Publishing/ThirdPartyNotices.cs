@@ -30,7 +30,7 @@ namespace Freefall.Editor.Publishing
     {
         public const string FileName = "ThirdPartyNotices.txt";
 
-        private sealed record Context(string Checkout, string Output, string Product, List<string> Warnings);
+        private sealed record Context(string Checkout, string Output, string Product, List<string> Warnings, string AppHost);
 
         // A component: its title, the file patterns that ship it, and the text under its file list
         private sealed record Component(string Title, string[] Files, Func<Context, string> Text);
@@ -64,11 +64,12 @@ namespace Freefall.Editor.Publishing
 
         /// <summary>
         /// Worker, after the player is copied into <paramref name="output"/>: writes the file for the components there and
-        /// returns their titles. <paramref name="checkout"/> is the engine's source checkout the player was built from.
+        /// returns their titles. <paramref name="checkout"/> is the engine's source checkout the player was built from;
+        /// <paramref name="appHost"/> the exe as built, whose deps.json names the runtime packs (the server's for a server).
         /// </summary>
-        public static List<string> Write(string checkout, string output, string product, List<string> warnings)
+        public static List<string> Write(string checkout, string output, string product, List<string> warnings, string appHost = PlayerBuild.AppHost)
         {
-            var context = new Context(checkout, output, product, warnings);
+            var context = new Context(checkout, output, product, warnings, appHost);
             var shipped = new List<string>();
             var text = new StringBuilder();
             text.AppendLine($"Third-party software in {product}");
@@ -127,7 +128,7 @@ namespace Freefall.Editor.Publishing
             string? version = null;
             try
             {
-                using var deps = JsonDocument.Parse(File.ReadAllText(Path.Combine(c.Output, Path.ChangeExtension(PlayerBuild.AppHost, ".deps.json"))));
+                using var deps = JsonDocument.Parse(File.ReadAllText(Path.Combine(c.Output, Path.ChangeExtension(c.AppHost, ".deps.json"))));
                 foreach (var library in deps.RootElement.GetProperty("libraries").EnumerateObject())
                     if (library.Name.StartsWith($"runtimepack.{id}/", StringComparison.OrdinalIgnoreCase))
                         version = library.Name[(library.Name.IndexOf('/') + 1)..];
@@ -135,7 +136,7 @@ namespace Freefall.Editor.Publishing
             catch (Exception ex) when (ex is IOException or JsonException or KeyNotFoundException) { }
             if (version == null)
             {
-                c.Warnings.Add($"The player's deps.json names no {id}, so {FileName} lacks its licence");
+                c.Warnings.Add($"{Path.ChangeExtension(c.AppHost, ".deps.json")} names no {id}, so {FileName} lacks its licence");
                 return "";
             }
 
