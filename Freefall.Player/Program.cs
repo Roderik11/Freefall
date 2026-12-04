@@ -31,6 +31,12 @@ namespace Freefall.Player
     /// scene of the build's instead of its first), <c>--remove-device &lt;seconds&gt;</c> (remove the GPU device that long after
     /// the first scene is ready, to test how a GPU hang is reported), <c>--dred</c> (D3D12's device-removed breadcrumbs and
     /// page-fault report, as <c>FREEFALL_DRED=1</c>: a GPU hang then names the pass and the resource in player.log).
+    /// Network (SERVER_PLAN.md step 4): <c>--connect host[:port]</c> (a client of a dedicated server, port 21740 by default:
+    /// Startup and the menu are skipped, the server's scene is loaded), <c>--name &lt;name&gt;</c> (the player's, the Windows
+    /// user's by default), <c>--user &lt;folder&gt;</c> (a user folder of its own for the save, the options and player.log:
+    /// %LOCALAPPDATA%\&lt;Product&gt;\Users\&lt;folder&gt;, or the path given; two games on one PC), <c>--netsim ms,loss%</c>
+    /// (LiteNetLib's simulated latency and loss on what this client receives), <c>--net-test protocol|build|fingerprint</c>
+    /// (claims another one: the server's refusal is tested).
     /// </summary>
     static class Program
     {
@@ -50,6 +56,12 @@ namespace Freefall.Player
         static double screenshotAfter = double.NaN, quitAfter = -1, removeDeviceAfter = -1;
         static string? screenshotFile;
         static string? startSceneName;  // --scene: start in this scene of the game's instead of its first (tests)
+        static string? connectTo;       // --connect host:port: a client of a dedicated server, in the server's scene
+        static string playerName = Environment.UserName;   // --name: what the server and the others call this player
+        static string? userArg;         // --user: a user folder of its own (saves, options, log), for two games on one PC
+        static int netLatencyMs, netLossPercent;   // --netsim latency,loss: LiteNetLib's simulation of a slow, lossy line
+        static bool everJoined;         // --connect: the server let this client in at some point
+        static bool closeAfterTick;     // --connect could not join: the window closes once the tick is done
         static readonly System.Diagnostics.Stopwatch sinceStart = new();    // from the start scene being ready
         static readonly System.Diagnostics.Stopwatch sinceWindow = new();   // from the first frame
 
@@ -58,13 +70,16 @@ namespace Freefall.Player
         {
             Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
             ParseArgs(args);
-            UserFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), ProductName());
+            ProductFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), ProductName());
+            // --user: a folder of its own under the product's (or the path given), so a second game on this PC keeps its
+            // own save, options and log. The shader cache stays the product's: it belongs to the computer, not the player
+            UserFolder = userArg != null ? Path.GetFullPath(Path.Combine(ProductFolder, "Users", userArg)) : ProductFolder;
             StartLog();
 
             try
             {
                 Run();
-                return 0;
+                return exitCode;
             }
             catch (Exception ex)
             {
@@ -92,6 +107,9 @@ namespace Freefall.Player
         /// </summary>
         static string UserFolder = "";
 
+        /// <summary>%LOCALAPPDATA%\&lt;Product&gt;: the user folder unless <c>--user</c> names another; the shader cache is always here.</summary>
+        static string ProductFolder = "";
+
         // The device-removed reason when the GPU device is gone (0 when it is fine or was never made)
         static int DeviceRemovedCode()
         {
@@ -106,7 +124,7 @@ namespace Freefall.Player
         // No shader compiled yet for this game on this computer: its first start (or one after the cache was cleared)
         static bool FirstStart()
         {
-            var cache = Path.Combine(UserFolder, "ShaderCache");
+            var cache = Path.Combine(ProductFolder, "ShaderCache");
             try { return !Directory.Exists(cache) || !Directory.EnumerateFiles(cache, "*.cso").Any(); }
             catch (Exception) { return false; }
         }
@@ -152,12 +170,14 @@ namespace Freefall.Player
 
             // Its own shader cache, not the editor's, and the engine's files from their pack: before the engine compiles its
             // first shader (Engine.Initialize)
-            ShaderCache.SetRoot(Path.Combine(UserFolder, "ShaderCache"));
+            ShaderCache.SetRoot(Path.Combine(ProductFolder, "ShaderCache"));
             if (!string.IsNullOrEmpty(manifest.EnginePack))
                 EngineFiles.Mount(PackSet.Open(new[] { Path.Combine(dataFolder, manifest.EnginePack) }));
 
             Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
-            form = new RenderForm { Text = product, BackColor = System.Drawing.Color.Black, StartPosition = FormStartPosition.CenterScreen };
+            // A client names its player in the title: two games on one PC are told apart
+            var title = connectTo != null ? $"{product} ({playerName})" : product;
+            form = new RenderForm { Text = title, BackColor = System.Drawing.Color.Black, StartPosition = FormStartPosition.CenterScreen };
             if (windowed) form.ClientSize = windowSize;
             else Fullscreen(true);
             form.Show();
@@ -224,21 +244,21 @@ namespace Freefall.Player
             // Each load's steps and the component types it wakes, line by line: a native crash (a driver, PhysX, the
             // audio under Proton) leaves nothing else, and the last line says where it was
             SceneLoad.LogSteps = true;
-            SceneAsset? start = null;
-            if (startSceneName != null)
+            if (connectTo != null)
+                Connect();
+            else
             {
-                start = manifest.Scenes.Select(guid => Engine.Assets.LoadByGuid<SceneAsset>(guid))
-                    .FirstOrDefault(scene => string.Equals(scene?.Name, startSceneName, StringComparison.OrdinalIgnoreCase));
-                if (start == null) Log($"[Player] --scene {startSceneName}: the game has no such scene, starting with its first");
+                SceneAsset? start = null;
+                if (startSceneName != null)
+                {
+                    start = manifest.Scenes.Select(guid => Engine.Assets.LoadByGuid<SceneAsset>(guid))
+                        .FirstOrDefault(scene => string.Equals(scene?.Name, startSceneName, StringComparison.OrdinalIgnoreCase));
+                    if (start == null) Log($"[Player] --scene {startSceneName}: the game has no such scene, starting with its first");
+                }
+                start ??= Engine.Assets.LoadByGuid<SceneAsset>(manifest.Scenes[0])
+                    ?? throw new InvalidDataException($"The start scene {manifest.Scenes[0]} is not in the packs");
+                SceneManager.LoadAsync(start).Completed += StartSceneReady;
             }
-            start ??= Engine.Assets.LoadByGuid<SceneAsset>(manifest.Scenes[0])
-                ?? throw new InvalidDataException($"The start scene {manifest.Scenes[0]} is not in the packs");
-            var load = SceneManager.LoadAsync(start);
-            load.Completed += done =>
-            {
-                Log($"[Player] {done.Name} ready {sinceWindow.Elapsed.TotalSeconds:0.0} s after the window opened");
-                sinceStart.Start();
-            };
             view.OnAfterRender = DrawUI;
             sinceWindow.Start();
 
@@ -251,6 +271,50 @@ namespace Freefall.Player
             ui.Dispose();
             Engine.Shutdown();
         }
+
+        // The start scene, or the server's, is ready: --screenshot and --quit count from here
+        static void StartSceneReady(SceneLoad done)
+        {
+            if (done.Superseded) return;
+            Log($"[Player] {done.Name} ready {sinceWindow.Elapsed.TotalSeconds:0.0} s after the window opened");
+            sinceStart.Start();
+        }
+
+        /// <summary>
+        /// --connect: a client of a dedicated server. Startup and the main menu are skipped: the engine connects, takes the
+        /// welcome, loads the server's scene (as --scene loads one) and reports its world fingerprint (Freefall.Net.Net). A
+        /// refusal, or a connection lost before the world was loaded, ends the game with the reason in player.log.
+        /// </summary>
+        static void Connect()
+        {
+            var at = connectTo!;
+            int colon = at.LastIndexOf(':');
+            string host = colon > 0 ? at[..colon] : at;
+            int port = colon > 0 && int.TryParse(at[(colon + 1)..], out int p) ? p : Freefall.Net.Net.DefaultPort;
+
+            Freefall.Net.Net.JoinLoadStarted += load =>
+            {
+                Log($"[Player] Loading the server's scene {load.Name}");
+                load.Completed += StartSceneReady;
+            };
+            Freefall.Net.Net.Disconnected += reason =>
+            {
+                // Once in, a lost connection leaves the world running here (step 4 has nothing else to go back to)
+                if (everJoined)
+                {
+                    Log($"[Player] The connection is gone ({reason}): the world goes on here alone");
+                    return;
+                }
+                Log($"[Player] Could not join {at}: {reason}");
+                exitCode = 3;
+                // After the tick: this runs inside it (Net.Poll), and the rest of the tick still draws into the window
+                closeAfterTick = true;
+            };
+            Freefall.Net.Net.Connect(host, port, playerName, netLatencyMs, netLossPercent);
+        }
+
+        /// <summary>The process's exit code: 0, or 3 when --connect could not join.</summary>
+        static int exitCode;
 
         /// <summary>The project's scripts (FreefallScripts.dll in the game folder), registered like the editor registers them; plugin DLLs resolve from the same folder.</summary>
         static void LoadScripts()
@@ -275,6 +339,13 @@ namespace Freefall.Player
         static void Tick()
         {
             Engine.Tick();
+            everJoined |= Freefall.Net.Net.HasJoined;
+            if (closeAfterTick)
+            {
+                closeAfterTick = false;
+                form.Close();
+                return;
+            }
 
             double t = sinceStart.Elapsed.TotalSeconds;
             if (screenshotFile != null && !double.IsNaN(screenshotAfter)
@@ -413,6 +484,25 @@ namespace Freefall.Player
                     case "--dred":
                         // What FREEFALL_DRED=1 does (read when the device is made), as a switch a tester can put on a shortcut
                         Environment.SetEnvironmentVariable("FREEFALL_DRED", "1");
+                        break;
+                    case "--connect" when i + 1 < args.Length:
+                        connectTo = args[++i];
+                        break;
+                    case "--name" when i + 1 < args.Length:
+                        playerName = args[++i];
+                        break;
+                    case "--user" when i + 1 < args.Length:
+                        userArg = args[++i];
+                        break;
+                    case "--netsim" when i + 1 < args.Length:
+                        // latency ms, loss percent: what this client receives is delayed and dropped (LiteNetLib's simulation)
+                        var sim = args[++i].Split(',');
+                        netLatencyMs = int.Parse(sim[0], CultureInfo.InvariantCulture);
+                        netLossPercent = sim.Length > 1 ? int.Parse(sim[1], CultureInfo.InvariantCulture) : 0;
+                        break;
+                    case "--net-test" when i + 1 < args.Length:
+                        // Tests of the server's refusals: "protocol", "build" or "fingerprint" claims a different one
+                        Freefall.Net.Net.TestMismatch = args[++i];
                         break;
                 }
             }

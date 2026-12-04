@@ -47,6 +47,9 @@ namespace Freefall.Net
         /// <summary>A client joined: the server's welcome has arrived (it may still be loading the server's scene).</summary>
         public static bool IsConnected { get; private set; }
 
+        /// <summary>A client: the server let it in (its world fingerprint was taken); false again when the connection ends.</summary>
+        public static bool HasJoined { get; private set; }
+
         /// <summary>A client's own player, after the welcome.</summary>
         public static NetPlayer? Local { get; private set; }
 
@@ -595,6 +598,7 @@ namespace Freefall.Net
         private static void OnJoined(NetPlayer? _, JoinedMessage joined)
         {
             if (Role != NetRole.Client) return;
+            HasJoined = true;
             Debug.LogAlways($"[Net] Joined: {joined.Players} player{(joined.Players == 1 ? "" : "s")} on the server");
         }
 
@@ -675,6 +679,7 @@ namespace Freefall.Net
             Debug.LogAlways($"[Net] Disconnected: {reason}");
             _server = null;
             IsConnected = false;
+            HasJoined = false;
             var others = _players.ToArray();
             _players.Clear();
             foreach (var player in others) Raise(PlayerLeft, player);
