@@ -465,6 +465,10 @@ namespace Freefall.Components
         /// </summary>
         public void Invalidate()
         {
+            // A dedicated server draws nothing: there a renderer is its mesh and bounds (colliders, PCG and hull shapes read
+            // them) and never registers draws. CommandBuffer's queue of renderers to refresh is drained only by a view's
+            // render, so on a server it kept every renderer that ever woke (the world cells' near copies come and go)
+            if (!Engine.IsClient) return;
             if (Interlocked.Exchange(ref _refreshQueued, 1) == 0)
                 CommandBuffer.Invalidate(this);
         }
