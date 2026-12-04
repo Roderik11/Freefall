@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Server Admin</title>
+  <link rel="stylesheet" href="admin.css">
+</head>
+<body>
+  <!-- The Freefall server's admin page, served by its admin host on localhost (reach it through an SSH tunnel).
+       Plain HTML and JS: the routes it calls are the server's /api, the live parts come over /ws. -->
+  <header>
+    <div class="title">
+      <h1 id="product">Freefall server</h1>
+      <span id="build" class="muted"></span>
+    </div>
+    <div class="state">
+      <span id="pill" class="pill">Connecting</span>
+      <span id="uptime" class="muted"></span>
+    </div>
+  </header>
+
+  <main>
+    <section class="cards">
+      <div class="card">
+        <h2>Scene</h2>
+        <div id="scene" class="big">-</div>
+        <div id="sceneInfo" class="muted small"></div>
+        <div id="loadBar" class="bar hidden"><div></div></div>
+      </div>
+      <div class="card">
+        <h2>Ticks</h2>
+        <div class="big"><span id="rate">-</span> <span class="muted small">/ <span id="hz">-</span> Hz</span></div>
+        <div class="muted small">avg <span id="avg">-</span> ms, max <span id="max">-</span> ms, late <span id="late">-</span></div>
+        <div class="muted small">10 s: avg <span id="avg10">-</span> ms, max <span id="max10">-</span> ms</div>
+      </div>
+      <div class="card">
+        <h2>World</h2>
+        <div class="big"><span id="entities">-</span> <span class="muted small">entities</span></div>
+        <div class="muted small"><span id="viewerCount">-</span> viewers, <span id="vicinity">-</span></div>
+      </div>
+      <div class="card">
+        <h2>Memory</h2>
+        <div class="big"><span id="ws">-</span> <span class="muted small">MB working set</span></div>
+        <div class="muted small">private <span id="private">-</span> MB, heap <span id="heap">-</span> MB, GC <span id="gc">-</span></div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Tick time</h2>
+        <span class="legend"><i class="sw avg"></i>mean <i class="sw max"></i>longest <i class="sw budget"></i>budget, per second, last 10 minutes</span>
+      </div>
+      <canvas id="chart" height="180"></canvas>
+    </section>
+
+    <div class="columns">
+      <section class="panel">
+        <div class="panel-head"><h2>Viewers</h2><span class="muted small">stand-ins for players: the world follows them</span></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Id</th><th>Name</th><th>x</th><th>y</th><th>z</th><th></th></tr></thead>
+            <tbody id="viewers"></tbody>
+          </table>
+        </div>
+        <form id="addViewer" class="row">
+          <input name="name" placeholder="name" size="10">
+          <input name="x" placeholder="x" required inputmode="decimal" size="6">
+          <input name="z" placeholder="z" required inputmode="decimal" size="6">
+          <input name="y" placeholder="y (ground)" inputmode="decimal" size="8">
+          <button type="submit">Add viewer</button>
+        </form>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head"><h2>Server</h2></div>
+        <form id="loadScene" class="row">
+          <select id="scenes" name="scene"></select>
+          <button type="submit">Load scene</button>
+        </form>
+        <form id="shutdown" class="row">
+          <input name="seconds" value="60" inputmode="decimal" size="5"> <span class="muted small">s</span>
+          <input name="reason" placeholder="reason" size="14">
+          <button type="submit" class="danger">Shut down</button>
+          <button type="button" id="cancelShutdown">Cancel</button>
+        </form>
+        <div id="shutdownInfo" class="warn small"></div>
+        <div id="message" class="small"></div>
+      </section>
+    </div>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Log</h2>
+        <div class="row tight">
+          <input id="filter" placeholder="filter" size="16">
+          <label class="small"><input type="checkbox" id="follow" checked> follow</label>
+          <span id="logCount" class="muted small"></span>
+        </div>
+      </div>
+      <div id="log" class="log"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Audit</h2>
+        <button type="button" id="refreshAudit">Refresh</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>When (UTC)</th><th>Who</th><th>What</th><th>Arguments</th><th>Status</th></tr></thead>
+          <tbody id="audit"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script src="admin.js"></script>
+</body>
+</html>

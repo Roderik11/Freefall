@@ -15,6 +15,16 @@
   <ItemGroup>
     <ProjectReference Include="..\..\..\Squid\Squid.csproj" />
     <ProjectReference Include="..\Freefall.Engine\Freefall.Engine.csproj" />
+    <!-- The admin host (REST, MCP, the WebSocket and the page on localhost), shared with the editor -->
+    <ProjectReference Include="..\Freefall.Hosting\Freefall.Hosting.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The admin page, served by the host from next to the exe -->
+    <Content Include="wwwroot\**\*">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
   </ItemGroup>
 
   <ItemGroup>

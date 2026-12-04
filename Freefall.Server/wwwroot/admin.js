@@ -1,0 +1,367 @@
+// The server's admin page: status, viewers, scene loads and shutdown over the server's REST routes; the log and the
+// status live over /ws (a backlog on connecting, then every line and the status once a second). No build step.
+'use strict';
+
+const $ = id => document.getElementById(id);
+const MAX_LOG_LINES = 3000;
+const CHART_SECONDS = 600;
+
+let lastSeq = -1;          // the newest log line shown
+let hz = 60;
+let points = [];           // {t, avg, max} per second for the chart
+let socket = null;
+let connected = false;
+
+// --- REST ---
+
+async function api(method, path, body) {
+  const options = { method, headers: {} };
+  if (body !== undefined) {
+    options.headers['Content-Type'] = 'application/json';
+    options.body = JSON.stringify(body);
+  }
+  const response = await fetch(path, options);
+  const text = await response.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+  if (!response.ok) throw new Error((data && data.error) || `HTTP ${response.status}`);
+  return data;
+}
+
+function say(text, ok) {
+  const m = $('message');
+  m.textContent = text;
+  m.className = 'small ' + (ok ? 'ok' : 'bad');
+}
+
+async function act(method, path, body, done) {
+  try {
+    const result = await api(method, path, body);
+    if (done) say(done(result), true);
+    refreshAudit();
+    return result;
+  } catch (e) {
+    say(e.message, false);
+    return null;
+  }
+}
+
+// --- Status ---
+
+function fixed(v, n) { return v === null || v === undefined ? '-' : Number(v).toFixed(n); }
+
+function duration(seconds) {
+  seconds = Math.floor(seconds);
+  const d = Math.floor(seconds / 86400), h = Math.floor(seconds / 3600) % 24, m = Math.floor(seconds / 60) % 60, s = seconds % 60;
+  return (d ? d + 'd ' : '') + (d || h ? h + 'h ' : '') + (d || h || m ? m + 'm ' : '') + s + 's';
+}
+
+function showStatus(s) {
+  hz = s.tick.hz;
+  $('product').textContent = s.product || 'Freefall server';
+  $('build').textContent = (s.buildVersion ? 'build ' + s.buildVersion + ', ' : '') + 'pid ' + s.pid;
+  document.title = (s.product || 'Server') + ' Admin';
+  $('uptime').textContent = 'up ' + duration(s.uptime);
+
+  const pill = $('pill');
+  if (s.shutdown) { pill.textContent = 'Stopping in ' + Math.ceil(s.shutdown.inSeconds) + ' s'; pill.className = 'pill bad'; }
+  else if (s.loading) { pill.textContent = 'Loading ' + Math.round(s.loading.progress * 100) + '%'; pill.className = 'pill loading'; }
+  else { pill.textContent = connected ? 'Running' : 'Running (no live feed)'; pill.className = 'pill ok'; }
+
+  if (s.loading) {
+    $('scene').textContent = s.loading.name;
+    $('sceneInfo').textContent = s.loading.step + ': ' + s.loading.activity + ' (' + fixed(s.loading.seconds, 0) + ' s)';
+    $('loadBar').classList.remove('hidden');
+    $('loadBar').firstElementChild.style.width = Math.round(s.loading.progress * 100) + '%';
+  } else {
+    $('scene').textContent = s.scene ? s.scene.name : '-';
+    $('sceneInfo').textContent = s.lastLoadError ? 'last load failed: ' + s.lastLoadError
+      : s.scene && s.scene.loadSeconds != null ? 'loaded in ' + fixed(s.scene.loadSeconds, 1) + ' s, ready at ' + duration(s.scene.readyAt) : '';
+    $('loadBar').classList.add('hidden');
+  }
+
+  $('rate').textContent = s.tick.rate;
+  $('hz').textContent = fixed(s.tick.hz, 0);
+  $('avg').textContent = fixed(s.tick.avgMs, 2);
+  $('max').textContent = fixed(s.tick.maxMs, 1);
+  $('late').textContent = s.tick.late;
+  $('avg10').textContent = fixed(s.tick.avgMs10s, 2);
+  $('max10').textContent = fixed(s.tick.maxMs10s, 1);
+
+  $('entities').textContent = s.entities.toLocaleString();
+  $('viewerCount').textContent = s.engineViewers;
+  $('vicinity').textContent = s.vicinity.active + ' of ' + s.vicinity.registered + ' things near them';
+  $('ws').textContent = fixed(s.memory.workingSetMB, 0);
+  $('private').textContent = fixed(s.memory.privateMB, 0);
+  $('heap').textContent = fixed(s.memory.heapMB, 0);
+  $('gc').textContent = s.memory.collections.join(' / ');
+
+  $('shutdownInfo').textContent = s.shutdown
+    ? 'Shutdown in ' + Math.ceil(s.shutdown.inSeconds) + ' s' + (s.shutdown.reason ? ': ' + s.shutdown.reason : '') : '';
+
+  showViewers(s.viewers);
+}
+
+function showViewers(viewers) {
+  const body = $('viewers');
+  body.replaceChildren();
+  for (const v of viewers) {
+    const tr = document.createElement('tr');
+    for (const value of [v.id, v.name, fixed(v.x, 1), (v.onGround ? 'ground ' : '') + fixed(v.y, 1), fixed(v.z, 1)]) {
+      const td = document.createElement('td');
+      td.textContent = value;
+      tr.appendChild(td);
+    }
+    const actions = document.createElement('td');
+    const move = document.createElement('button');
+    move.textContent = 'Move';
+    move.onclick = () => moveViewer(v);
+    const remove = document.createElement('button');
+    remove.textContent = 'Remove';
+    remove.className = 'danger';
+    remove.onclick = () => act('POST', `/api/server/viewers/${v.id}/remove`, {}, () => `Viewer ${v.id} removed`).then(refreshStatus);
+    actions.append(move, ' ', remove);
+    tr.appendChild(actions);
+    body.appendChild(tr);
+  }
+  if (!viewers.length) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 6;
+    td.className = 'muted';
+    td.textContent = 'No test viewers';
+    tr.appendChild(td);
+    body.appendChild(tr);
+  }
+}
+
+function moveViewer(v) {
+  const to = prompt(`Move viewer ${v.id} (${v.name}) to x, z or x, y, z`, `${v.x.toFixed(1)}, ${v.z.toFixed(1)}`);
+  if (!to) return;
+  const p = to.split(',').map(s => parseFloat(s.trim()));
+  if (p.some(isNaN) || (p.length !== 2 && p.length !== 3)) { say('Give x, z or x, y, z', false); return; }
+  const body = p.length === 3 ? { x: p[0], y: p[1], z: p[2] } : { x: p[0], z: p[1] };
+  act('POST', `/api/server/viewers/${v.id}/move`, body, () => `Viewer ${v.id} moved`).then(refreshStatus);
+}
+
+async function refreshStatus() {
+  try { showStatus(await api('GET', '/api/server/status')); } catch (e) { /* the feed or the next poll will show it */ }
+}
+
+// --- Chart ---
+
+function addPoint(t, avg, max) {
+  if (points.length && t <= points[points.length - 1].t) return;
+  points.push({ t, avg, max });
+  if (points.length > CHART_SECONDS) points.splice(0, points.length - CHART_SECONDS);
+  drawChart();
+}
+
+function cssVar(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+
+function drawChart() {
+  const canvas = $('chart');
+  const ratio = window.devicePixelRatio || 1;
+  const width = canvas.clientWidth, height = 180;
+  if (canvas.width !== Math.round(width * ratio)) { canvas.width = Math.round(width * ratio); canvas.height = Math.round(height * ratio); }
+  const g = canvas.getContext('2d');
+  g.setTransform(ratio, 0, 0, ratio, 0, 0);
+  g.clearRect(0, 0, width, height);
+
+  const budget = 1000 / hz;
+  const top = Math.max(budget * 1.25, ...points.map(p => p.max)) * 1.05;
+  const left = 34, bottom = height - 16, plotW = width - left - 6;
+  const x = i => left + (points.length <= 1 ? plotW : (i / (CHART_SECONDS - 1)) * plotW + (CHART_SECONDS - points.length) / (CHART_SECONDS - 1) * plotW);
+  const y = ms => bottom - (ms / top) * (bottom - 6);
+
+  // grid and axis labels
+  g.strokeStyle = cssVar('--line');
+  g.fillStyle = cssVar('--muted');
+  g.font = '11px system-ui, sans-serif';
+  g.lineWidth = 1;
+  const step = top > 100 ? 50 : top > 40 ? 10 : top > 20 ? 5 : top > 8 ? 2 : 1;
+  for (let ms = 0; ms <= top; ms += step) {
+    g.beginPath(); g.moveTo(left, y(ms)); g.lineTo(width - 6, y(ms)); g.stroke();
+    g.fillText(ms + '', 4, y(ms) + 4);
+  }
+  g.fillText('-10 min', left, height - 2);
+  g.fillText('now', width - 28, height - 2);
+
+  // the tick's budget at the target rate
+  g.strokeStyle = cssVar('--budget');
+  g.setLineDash([4, 4]);
+  g.beginPath(); g.moveTo(left, y(budget)); g.lineTo(width - 6, y(budget)); g.stroke();
+  g.setLineDash([]);
+
+  const line = (key, color, widthPx) => {
+    if (points.length < 2) return;
+    g.strokeStyle = color;
+    g.lineWidth = widthPx;
+    g.lineJoin = 'round';
+    g.beginPath();
+    points.forEach((p, i) => i ? g.lineTo(x(i), y(p[key])) : g.moveTo(x(i), y(p[key])));
+    g.stroke();
+  };
+  line('max', cssVar('--accent-soft'), 1.5);
+  line('avg', cssVar('--accent'), 2);
+}
+
+async function loadHistory() {
+  try {
+    const history = await api('GET', `/api/server/ticks?seconds=${CHART_SECONDS}&ticks=0`);
+    hz = history.hz;
+    points = history.seconds.map(s => ({ t: s.t, avg: s.avg, max: s.max }));
+    drawChart();
+  } catch (e) { /* no history yet */ }
+}
+
+// --- Log ---
+
+function lineClass(text) {
+  if (/^\[Admin\]/.test(text)) return 'admin';
+  if (/error|exception|failed/i.test(text)) return 'err';
+  if (/warn/i.test(text)) return 'warnline';
+  return '';
+}
+
+function addLine(line) {
+  if (line.seq <= lastSeq) return;   // the backlog and the live lines may overlap
+  lastSeq = line.seq;
+  const log = $('log');
+  const div = document.createElement('div');
+  div.textContent = line.text;
+  div.className = lineClass(line.text);
+  div.dataset.text = line.text.toLowerCase();
+  const filter = $('filter').value.trim().toLowerCase();
+  if (filter && !div.dataset.text.includes(filter)) div.hidden = true;
+  log.appendChild(div);
+  while (log.childElementCount > MAX_LOG_LINES) log.firstElementChild.remove();
+}
+
+function afterLines() {
+  const log = $('log');
+  $('logCount').textContent = log.childElementCount + ' lines';
+  if ($('follow').checked) log.scrollTop = log.scrollHeight;
+}
+
+$('filter').addEventListener('input', () => {
+  const filter = $('filter').value.trim().toLowerCase();
+  for (const div of $('log').children) div.hidden = !!filter && !div.dataset.text.includes(filter);
+});
+
+// --- The live feed ---
+
+let pending = [];          // live lines that came before the backlog
+let haveBacklog = false;
+
+function connect() {
+  const url = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
+  socket = new WebSocket(url);
+  haveBacklog = false;
+  pending = [];
+  socket.onopen = () => { connected = true; };
+  socket.onmessage = event => {
+    const message = JSON.parse(event.data);
+    if (message.type === 'backlog') {
+      message.lines.forEach(addLine);
+      pending.sort((a, b) => a.seq - b.seq).forEach(addLine);
+      pending = [];
+      haveBacklog = true;
+      afterLines();
+    } else if (message.type === 'log') {
+      if (!haveBacklog) pending.push(message.line);
+      else { addLine(message.line); afterLines(); }
+    } else if (message.type === 'status') {
+      showStatus(message.status);
+      addPoint(message.status.uptime, message.status.tick.avgMs, message.status.tick.maxMs);
+    }
+  };
+  socket.onclose = () => {
+    connected = false;
+    $('pill').textContent = 'Disconnected';
+    $('pill').className = 'pill bad';
+    setTimeout(connect, 2000);
+  };
+}
+
+// --- Actions ---
+
+$('addViewer').addEventListener('submit', e => {
+  e.preventDefault();
+  const f = e.target;
+  const body = { x: parseFloat(f.x.value), z: parseFloat(f.z.value) };
+  if (f.y.value.trim()) body.y = parseFloat(f.y.value);
+  if (f.name.value.trim()) body.name = f.name.value.trim();
+  if (isNaN(body.x) || isNaN(body.z)) { say('Give x and z', false); return; }
+  act('POST', '/api/server/viewers', body, r => `Viewer ${r.id} added`).then(refreshStatus);
+});
+
+$('loadScene').addEventListener('submit', e => {
+  e.preventDefault();
+  const scene = $('scenes').value;
+  if (!scene || !confirm(`Load ${scene}? The scene now loaded goes.`)) return;
+  act('POST', '/api/server/scene/load', { scene }, r => `Loading ${r.scene}`).then(refreshStatus);
+});
+
+$('shutdown').addEventListener('submit', e => {
+  e.preventDefault();
+  const seconds = parseFloat(e.target.seconds.value) || 0;
+  const reason = e.target.reason.value.trim() || undefined;
+  if (!confirm(`Shut the server down in ${seconds} s?`)) return;
+  act('POST', '/api/server/shutdown', { seconds, reason }, () => `Shutting down in ${seconds} s`).then(refreshStatus);
+});
+
+$('cancelShutdown').addEventListener('click', () =>
+  act('POST', '/api/server/shutdown/cancel', {}, () => 'Shutdown cancelled').then(refreshStatus));
+
+async function loadScenes() {
+  try {
+    const data = await api('GET', '/api/server/scenes');
+    const select = $('scenes');
+    select.replaceChildren();
+    for (const s of data.scenes) {
+      const option = document.createElement('option');
+      option.value = s.name;
+      option.textContent = s.name + (s.name === data.current ? ' (loaded)' : '');
+      select.appendChild(option);
+    }
+  } catch (e) { /* the server may still be starting */ }
+}
+
+async function refreshAudit() {
+  try {
+    const data = await api('GET', '/api/server/audit?count=20');
+    const body = $('audit');
+    body.replaceChildren();
+    for (const entry of data.entries.reverse()) {
+      const tr = document.createElement('tr');
+      const cells = [
+        entry.time.replace('T', ' ').slice(0, 19),
+        entry.who + ' ' + entry.via,
+        entry.method + ' ' + entry.path,
+        entry.args === undefined || entry.args === null ? '' : JSON.stringify(entry.args),
+        entry.status,
+      ];
+      cells.forEach((value, i) => {
+        const td = document.createElement('td');
+        td.textContent = value;
+        if (i === 3) td.className = 'args';
+        if (i === 1 && entry.agent) td.title = entry.agent;
+        tr.appendChild(td);
+      });
+      body.appendChild(tr);
+    }
+  } catch (e) { /* no audit log */ }
+}
+
+$('refreshAudit').addEventListener('click', refreshAudit);
+window.addEventListener('resize', drawChart);
+
+// While the feed is down, the status still comes by polling
+setInterval(() => { if (!connected) refreshStatus(); }, 2000);
+
+refreshStatus();
+loadHistory();
+loadScenes();
+refreshAudit();
+connect();

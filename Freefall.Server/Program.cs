@@ -6,8 +6,9 @@ using Freefall;
 using Freefall.Assets;
 using Freefall.Assets.Packs;
 using Freefall.Base;
-using Freefall.Components;
 using Freefall.Graphics;
+using Freefall.Hosting;
+using Freefall.Server.Admin;
 
 namespace Freefall.Server
 {
@@ -16,10 +17,12 @@ namespace Freefall.Server
     /// names): Data/ with game.manifest and the packs, and FreefallScripts.dll. It starts the engine with a GPU device and no
     /// window (<see cref="Engine.InitializeServer"/>), opens the packs, loads the scripts, loads one scene of the build and
     /// ticks at a fixed rate. Every player will be a viewer of the world; until clients connect, <c>--viewer x,z</c> stands one
-    /// in. Writes server.log into %LOCALAPPDATA%\&lt;Product&gt; Server.
+    /// in. Writes server.log into %LOCALAPPDATA%\&lt;Product&gt; Server. Answers REST, MCP and its admin page on localhost
+    /// (<see cref="AdminHost"/>).
     /// Switches: <c>--game &lt;folder&gt;</c>, <c>--scene &lt;name&gt;</c> (default: the build's last scene),
     /// <c>--viewer x,z</c> or <c>x,y,z</c>, <c>--tick &lt;hz&gt;</c> (60), <c>--quit &lt;seconds&gt;</c> (after the scene is ready),
-    /// <c>--status &lt;seconds&gt;</c> (a status line that often, 10), <c>--log &lt;file&gt;</c> (instead of server.log).
+    /// <c>--status &lt;seconds&gt;</c> (a status line that often, 10), <c>--log &lt;file&gt;</c> (instead of server.log),
+    /// <c>--admin-port &lt;n&gt;</c> (21730; 0 = no admin host).
     /// </summary>
     static class Program
     {
@@ -27,11 +30,19 @@ namespace Freefall.Server
         static string? sceneName;
         static Vector3? viewerAt;
         static double tickHz = 60, quitAfter = -1, statusEvery = 10;
-        static StreamWriter? log;
+        static int adminPort = AdminHost.DefaultPort;
+        static string? logPath;
         static volatile bool stopping;
-        static readonly object logLock = new();
+
+        static readonly Stopwatch started = Stopwatch.StartNew();
+        static readonly Stopwatch sinceReady = new();
+        static readonly ProfilerMarker adminMarker = ProfilerMarker.Get("Admin commands");
+        static readonly ProfilerMarker idleMarker = ProfilerMarker.Get("Idle (to the next tick)");
 
         public static string UserFolder { get; private set; } = "";
+
+        /// <summary>The admin host, or null when it is off or could not listen.</summary>
+        public static CommandHost? Host { get; private set; }
 
         static int Main(string[] args)
         {
@@ -51,6 +62,12 @@ namespace Freefall.Server
             StartLog();
             Console.CancelKeyPress += (s, e) => { e.Cancel = true; stopping = true; Log("[Server] Stopping (Ctrl+C)"); };
 
+            ServerState.Product = product;
+            ServerState.BuildVersion = manifest.BuildVersion;
+            ServerState.GameFolder = gameFolder;
+            ServerState.TickHz = tickHz;
+            ServerState.AdminPort = adminPort;
+
             try
             {
                 Run(dataFolder, manifest);
@@ -63,7 +80,8 @@ namespace Freefall.Server
             }
             finally
             {
-                log?.Dispose();
+                Host?.Dispose();
+                ServerLog.Close();
             }
         }
 
@@ -77,51 +95,40 @@ namespace Freefall.Server
             if (!string.IsNullOrEmpty(manifest.EnginePack))
                 EngineFiles.Mount(PackSet.Open(new[] { Path.Combine(dataFolder, manifest.EnginePack) }));
 
-            var started = Stopwatch.StartNew();
+            var engineUp = Stopwatch.StartNew();
             Engine.InitializeServer();
             Engine.UserFolder = UserFolder;
             Time.Initialize();
-            Log($"[Server] Engine up in {started.Elapsed.TotalSeconds:0.0} s");
+            Log($"[Server] Engine up in {engineUp.Elapsed.TotalSeconds:0.0} s");
 
             Engine.OpenGame(dataFolder, manifest);
             LoadScripts();
             // Created now: a server never draws, and nothing updates while it loads (Systems.CreatePending)
             Systems.CreatePending();
 
-            var scene = FindScene(manifest);
-            Log($"[Server] Loading {scene.Name}");
+            ServerState.Scenes = manifest.Scenes.Select(guid => Engine.Assets.LoadByGuid<SceneAsset>(guid)).Where(s => s != null).ToList()!;
+            var scene = FindScene();
+
+            // The admin host's commands are this assembly's (the scripts' come with LoadScripts): registered before the
+            // host looks for them
+            Freefall.Reflection.Reflector.RegisterAssemblies(typeof(Program).Assembly);
+            if (adminPort > 0)
+                Host = AdminHost.Start(adminPort);
 
             // The stand-in viewer: the world cells, the terrain's collision and the NPCs' rings follow viewers
-            Entity? viewer = null;
             if (viewerAt is { } at)
-            {
-                viewer = new Entity("Server viewer") { Flags = EntityFlags.DontDestroy | EntityFlags.DontSave };
-                viewer.Transform.Position = at;
-                Vicinity.AddViewer(viewer.Transform);
-            }
+                TestViewers.Add("--viewer", at.X, at.Z, at.Y == 0f ? null : at.Y);
 
             SceneLoad.LogSteps = true;
-            var sinceReady = new Stopwatch();
-            var load = SceneManager.LoadAsync(scene);
-            load.Completed += done =>
-            {
-                if (done.Error != null) Log($"[Server] {done.Name} failed in {done.FailedIn}: {done.Error}");
-                Log($"[Server] {done.Name} ready {started.Elapsed.TotalSeconds:0.0} s after start ({done.Seconds:0.0} s to load)");
-                if (done.Report != null) Log(done.Report);
-                if (viewer != null && viewerAt is { Y: 0f } flat)
-                {
-                    var terrain = ComponentCache<TerrainRenderer>.All.Count > 0 ? ComponentCache<TerrainRenderer>.All[0] : null;
-                    if (terrain != null)
-                        viewer.Transform.Position = new Vector3(flat.X, terrain.GetHeight(flat) + 1.8f, flat.Z);
-                }
-                sinceReady.Start();
-            };
+            Log($"[Server] Loading {scene.Name}");
+            StartLoad(scene);
 
-            // The loop: a tick, then sleep to the next one
+            // The loop: a tick, the admin commands, then sleep to the next one
             var clock = Stopwatch.StartNew();
             double period = 1.0 / tickHz, next = 0, lastStatus = 0;
             int ticks = 0;
             double tickSum = 0, tickMax = 0;
+            ServerState.Begin();
             while (!stopping)
             {
                 double t0 = clock.Elapsed.TotalSeconds;
@@ -130,6 +137,14 @@ namespace Freefall.Server
                 ticks++;
                 tickSum += ms;
                 tickMax = Math.Max(tickMax, ms);
+                ServerState.Ticked(ms);
+
+                // Between ticks, never inside one: what an admin or Claude asked for runs on the main thread here
+                if (Host != null)
+                {
+                    using (adminMarker.Auto())
+                        Host.ProcessCommands();
+                }
 
                 double now = clock.Elapsed.TotalSeconds;
                 if (statusEvery > 0 && now - lastStatus >= statusEvery)
@@ -144,26 +159,55 @@ namespace Freefall.Server
                     Log($"[Server] --quit {quitAfter:0.#}: stopping");
                     break;
                 }
+                if (ServerState.ShutdownDue())
+                {
+                    Log($"[Server] Shutting down{(ServerState.ShutdownAt?.Reason is { } reason ? $": {reason}" : "")}");
+                    break;
+                }
 
                 next = Math.Max(next + period, now - period);   // never more than one tick behind: no catch-up bursts
-                double wait = next - clock.Elapsed.TotalSeconds;
-                if (wait > 0.002) Thread.Sleep((int)((wait - 0.001) * 1000));
-                while (clock.Elapsed.TotalSeconds < next) Thread.SpinWait(50);
+                // The profiler's frame runs from one tick's end to the next, so the wait shows as a section of its own
+                using (idleMarker.Auto())
+                {
+                    double wait = next - clock.Elapsed.TotalSeconds;
+                    if (wait > 0.002) Thread.Sleep((int)((wait - 0.001) * 1000));
+                    while (clock.Elapsed.TotalSeconds < next) Thread.SpinWait(50);
+                }
             }
 
+            // The host first: its requests wait for a main thread that is about to stop ticking
+            Host?.Dispose();
+            Host = null;
             Engine.NotifyGameEnding();
             Log($"[Server] Closed after {started.Elapsed.TotalSeconds:0.0} s");
             Engine.Shutdown();
         }
 
-        static SceneAsset FindScene(PackManifest manifest)
+        /// <summary>Load a scene of the build (main thread): the first one, and those the admin host asks for.</summary>
+        public static void StartLoad(SceneAsset scene)
         {
-            var scenes = manifest.Scenes.Select(guid => Engine.Assets.LoadByGuid<SceneAsset>(guid)).Where(s => s != null).ToList();
+            var load = SceneManager.LoadAsync(scene);
+            load.Completed += done =>
+            {
+                if (done.Superseded) return;
+                if (done.Error != null) Log($"[Server] {done.Name} failed in {done.FailedIn}: {done.Error}");
+                Log($"[Server] {done.Name} ready {started.Elapsed.TotalSeconds:0.0} s after start ({done.Seconds:0.0} s to load)");
+                if (done.Report != null) Log(done.Report);
+                ServerState.LastLoad = (done.Name, done.Scene?.Guid, ServerState.Clock.Elapsed.TotalSeconds, done.Seconds, done.Error?.Message);
+                TestViewers.Ground();
+                if (!sinceReady.IsRunning) sinceReady.Start();
+                ServerState.Publish();
+            };
+        }
+
+        static SceneAsset FindScene()
+        {
+            var scenes = ServerState.Scenes;
             if (sceneName != null)
             {
-                var named = scenes.FirstOrDefault(s => string.Equals(s!.Name, sceneName, StringComparison.OrdinalIgnoreCase));
+                var named = scenes.FirstOrDefault(s => string.Equals(s.Name, sceneName, StringComparison.OrdinalIgnoreCase));
                 if (named != null) return named;
-                Log($"[Server] --scene {sceneName}: the game has no such scene ({string.Join(", ", scenes.Select(s => s!.Name))})");
+                Log($"[Server] --scene {sceneName}: the game has no such scene ({string.Join(", ", scenes.Select(s => s.Name))})");
             }
             // The build's last scene: the first ones are its startup and menu
             return scenes.LastOrDefault() ?? throw new InvalidDataException("None of the game's scenes is in its packs");
@@ -171,12 +215,12 @@ namespace Freefall.Server
 
         static void Status(int ticks, double tickSum, double tickMax, double seconds)
         {
-            using var process = Process.GetCurrentProcess();
+            var memory = ProcessMemory.Read();
             var loading = SceneManager.IsLoading ? $", loading: {SceneManager.Loading?.Activity}" : "";
             // The thread's culture is the invariant one (Main)
             Log($"[Server] {ticks / Math.Max(seconds, 1e-3):0.0} ticks/s, tick {tickSum / Math.Max(ticks, 1):0.00} ms avg {tickMax:0.0} max, " +
                 $"{EntityManager.Entities.Count:N0} entities, heap {GC.GetTotalMemory(false) / 1048576.0:0} MB, " +
-                $"working set {process.WorkingSet64 / 1048576.0:0} MB{loading}");
+                $"working set {memory.WorkingSet / 1048576.0:0} MB{loading}");
         }
 
         /// <summary>The project's scripts (FreefallScripts.dll in the game folder), registered as the player registers them.</summary>
@@ -227,6 +271,9 @@ namespace Freefall.Server
                     case "--log" when i + 1 < args.Length:
                         logPath = Path.GetFullPath(args[++i]);
                         break;
+                    case "--admin-port" when i + 1 < args.Length:
+                        adminPort = Math.Clamp(int.Parse(args[++i], CultureInfo.InvariantCulture), 0, 65535);
+                        break;
                 }
             }
         }
@@ -237,30 +284,12 @@ namespace Freefall.Server
         /// </summary>
         static void StartLog()
         {
-            var path = logPath ?? Path.Combine(UserFolder, "server.log");
-            try
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                if (logPath == null && File.Exists(path)) File.Copy(path, Path.Combine(UserFolder, "server-prev.log"), overwrite: true);
-                log = new StreamWriter(path, append: false) { AutoFlush = true };
-            }
-            catch (Exception) { log = null; }
-            Freefall.Debug.OnLog += (message, _) => Write(message, console: false);
+            ServerLog.Start(logPath, UserFolder);
+            Freefall.Debug.OnLog += (message, _) => ServerLog.Write(message, console: false);
             AppDomain.CurrentDomain.UnhandledException += (s, e) => Log($"[Server] Unhandled: {e.ExceptionObject}");
-            Log($"[Server] {DateTime.Now:yyyy-MM-dd HH:mm:ss}, game folder {gameFolder}, log {path}");
+            Log($"[Server] {DateTime.Now:yyyy-MM-dd HH:mm:ss}, game folder {gameFolder}, log {ServerLog.FilePath}");
         }
 
-        static string? logPath;
-
-        public static void Log(string line) => Write(line, console: true);
-
-        static void Write(string line, bool console)
-        {
-            lock (logLock)
-            {
-                if (console) Console.WriteLine(line);
-                log?.WriteLine(line);
-            }
-        }
+        public static void Log(string line) => ServerLog.Write(line, console: true);
     }
 }
