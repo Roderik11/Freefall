@@ -286,7 +286,8 @@ namespace Freefall.Components
             }
             Debug.LogAlways($"[SeaProbe] tick {Engine.TickCount}, {now:0.00} s: {n} places measured, " +
                             $"{low:+0.00;-0.00} .. {high:+0.00;-0.00} m; at ({at.X:0.0}, {at.Y:0.0}) {kept}; {ship}; " +
-                            $"compute frame {frameMs:0.00} ms; Camera.Main {(Camera.Main is { } eye ? $"at ({eye.Position.X:0}, {eye.Position.Z:0})" : "none")}");
+                            $"compute frame {frameMs:0.00} ms; the sea's wind {Graphics.SeaState.Strength:0.0} m/s, swell {Graphics.SeaState.Swell:0.00}; " +
+                            $"Camera.Main {(Camera.Main is { } eye ? $"at ({eye.Position.X:0}, {eye.Position.Z:0})" : "none")}");
         }
 
         // The sea's surface at a place measured lately (within 2 m of it, at most 20 ticks ago): the nearest of the places
