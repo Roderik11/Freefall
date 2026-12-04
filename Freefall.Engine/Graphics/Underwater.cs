@@ -386,12 +386,15 @@ namespace Freefall.Graphics
             PixMarker.End(list);
 
             _serverSlot = slot;
+            _serverRecorded = System.Diagnostics.Stopwatch.GetTimestamp();
             ComputeFrame.AfterCompletion(_answersOnServer ??= () =>
             {
                 TakeAnswers(_serverSlot);
-                Water.TraceServer();
+                Water.TraceServer(System.Diagnostics.Stopwatch.GetElapsedTime(_serverRecorded).TotalMilliseconds);
             });
         }
+
+        private long _serverRecorded;
 
         // RenderTexture2D.Dispose hides Texture.Dispose: wrapped, DeferDispose releases its descriptors too
         private sealed class DeferredTexture(RenderTexture2D texture) : IDisposable

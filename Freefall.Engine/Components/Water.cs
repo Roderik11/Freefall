@@ -221,14 +221,18 @@ namespace Freefall.Components
 
         private static readonly bool Trace = Environment.GetEnvironmentVariable("FREEFALL_SEA_TRACE") == "1";
         private static Vector2? _traceAt;
-        private static int _tracedTick = -1000;
+        private static float _tracedAt = float.MinValue;
 
-        /// <summary>After a server's probe handed back what it measured (Graphics.Underwater): the trace, when switched on.</summary>
-        internal static void TraceServer()
+        /// <summary>
+        /// After a server's probe handed back what it measured (Graphics.Underwater): the trace, when switched on.
+        /// <paramref name="frameMs"/>: from the probe's recording to the answers (the compute frame's submit and wait).
+        /// </summary>
+        internal static void TraceServer(double frameMs)
         {
             if (!Trace) return;
             if (_traceAt is { } keep) WatchSea(keep);   // measured from the next tick on, first of all
-            if (Engine.TickCount - _tracedTick < 60) return;
+            float now = Base.Time.TotalTime;
+            if (now - _tracedAt < 1f) return;
 
             int n;
             float low = float.MaxValue, high = float.MinValue;
@@ -244,7 +248,7 @@ namespace Freefall.Components
                 if (n > 0) first = new Vector2(_measured[0].X, _measured[0].Y);
             }
             if (n == 0) return;
-            _tracedTick = Engine.TickCount;
+            _tracedAt = now;
             if (_traceAt == null)
             {
                 _traceAt = first;
@@ -258,12 +262,31 @@ namespace Freefall.Components
             var hull = Graphics.WaterHulls.NearestWithin(new Vector3(at.X, 0f, at.Y), 300f);
             if (hull != null && System.Numerics.Matrix4x4.Invert(hull.WorldToLocal, out var toWorld))
             {
+                // Its pivot is on its waterline amidships: against the sea under it, from the nearest place measured
                 var pivot = toWorld.Translation;
-                string under = SeaWaveAt(new Vector2(pivot.X, pivot.Z), out float sea, out _) ? $"{sea:+0.000;-0.000} m" : "not measured";
+                var xz = new Vector2(pivot.X, pivot.Z);
+                string under = "not measured";
+                lock (_measuredLock)
+                {
+                    int best = -1;
+                    float bestD = float.MaxValue;
+                    for (int i = 0; i < _measuredCount; i++)
+                    {
+                        float d = Vector2.DistanceSquared(new Vector2(_measured[i].X, _measured[i].Y), xz);
+                        if (d < bestD) { bestD = d; best = i; }
+                    }
+                    if (best >= 0)
+                    {
+                        var place = new Vector2(_measured[best].X, _measured[best].Y);
+                        float sea = _measured[best].Z + Vector2.Dot(_measuredSlope[best], xz - place);
+                        under = $"{sea:+0.000;-0.000} m (from {MathF.Sqrt(bestD):0.0} m off)";
+                    }
+                }
                 ship = $"hull pivot ({pivot.X:0.0}, {pivot.Z:0.0}) at {pivot.Y:+0.000;-0.000} m, the sea under it {under}";
             }
-            Debug.LogAlways($"[SeaProbe] tick {Engine.TickCount}, {Base.Time.TotalTime:0.00} s: {n} places measured, " +
-                            $"{low:+0.00;-0.00} .. {high:+0.00;-0.00} m; at ({at.X:0.0}, {at.Y:0.0}) {kept}; {ship}");
+            Debug.LogAlways($"[SeaProbe] tick {Engine.TickCount}, {now:0.00} s: {n} places measured, " +
+                            $"{low:+0.00;-0.00} .. {high:+0.00;-0.00} m; at ({at.X:0.0}, {at.Y:0.0}) {kept}; {ship}; " +
+                            $"compute frame {frameMs:0.00} ms; Camera.Main {(Camera.Main is { } eye ? $"at ({eye.Position.X:0}, {eye.Position.Z:0})" : "none")}");
         }
 
         // The sea's surface at a place measured lately (within 2 m of it, at most 20 ticks ago): the nearest of the places

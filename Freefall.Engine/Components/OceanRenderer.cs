@@ -552,7 +552,20 @@ namespace Freefall.Components
                 _lipMaterial = new Material(new Effect("ocean_lip"));
             }
             else
+            {
                 Underwater.PrepareOnServer();   // the probe's kernels compiled during the load, not at the first tick
+                // A client's first sea mask is asked for by Draw, which runs in a load's frames; nothing draws on a server,
+                // so it is asked for once the heights are in, and the load waits for it (and the surf's warp) as a client's
+                // does: the world is ready with its sea, not 5 s later
+                if (SceneManager.Loading is { IsDone: false } load)
+                    load.HeightsIn += _ =>
+                    {
+                        _terrain ??= EntityManager.FindComponent<TerrainRenderer>();
+                        if (_seaMaskRequest != 0) return;
+                        RequestSeaMask();     // owed to the load's waiting step, which holds the load until it is baked...
+                        StartOwedSeaMask();   // ...and started now, beside the generators (the load is still in its terrain step)
+                    };
+            }
             _sunLight = EntityManager.FindComponent<DirectionalLight>()!;
             _terrain = EntityManager.FindComponent<TerrainRenderer>();
 
@@ -1172,6 +1185,7 @@ namespace Freefall.Components
         // texture: they only draw. Docs: .agent/knowledge/ocean_system/overview.md "On a dedicated server" ──
 
         private Action<ID3D12GraphicsCommandList>? _simulateFft;
+        private bool _serverSeaLogged;
 
         private void Simulate()
         {
@@ -1236,6 +1250,8 @@ namespace Freefall.Components
                 // The mask's texture and the quadtree's reach only draw (OutsideSea, the leaves): the probe measures the sea
                 // where it is asked, and the CPU's copy says where the sea is
                 if (drawn) _seaMask.Upload(seaMask);
+                else Debug.LogAlways($"[SeaMask] {seaMask.Size}² cells at sea level {seaMask.SeaLevel:0.##} m: {seaMask.SeaShare:P1} sea, " +
+                                     $"flooded in {seaMask.Milliseconds:0} ms; on the CPU only (a server draws no sea)");
                 SeaCells = new SeaPlaces(seaMask, _terrain);
                 if (drawn && seaMask.Reach != null) _quadtree.UploadReach(seaMask.Reach);
             }
@@ -1387,6 +1403,14 @@ namespace Freefall.Components
                 data.NearestDepthSRV = reflections?.NearestDepthSrv ?? 0u;
                 data.SceneColourSRV = reflections?.ColourSrv ?? 0u;
                 data.ReflectionMips = reflections != null ? (reflections.NearestDepthMips & 0xFF) | (reflections.ColourMipCount & 0xFF) << 8 : 0u;
+            }
+            else if (!_serverSeaLogged && data.ShoreWarpSRV != 0)
+            {
+                // Once, when the surf's warp is in: what a server's sea is measured from (without the terrain's pages on the
+                // GPU the shore flattens no waves, and the sea is the open sea's right up to the beach)
+                _serverSeaLogged = true;
+                Debug.LogAlways($"[Ocean] The server's sea: terrain pages {(data.TerrainPages != 0 ? "in" : "missing")}, " +
+                                $"the surf's warp {data.WarpSlots:X}, {data.MouthCount} river mouths, sea mask on the CPU {(SeaCells != null ? "in" : "missing")}");
             }
 
             // The same data for the particle kernel (ParticleEmitter shape Surf: spray and mist where the surf breaks), the
