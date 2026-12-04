@@ -462,6 +462,13 @@ namespace Freefall.Serialization
                             // only what the parse kept, so prefab templates leave it out too.
                             if (!Engine.RunsHere(type))
                             {
+                                // Said, for PrefabShapes: what a client places live is placed live here too (a type a
+                                // record stands for, as a lit window, leaves a record a record)
+                                if (!World.PrefabShapes.IsRecordType(type))
+                                {
+                                    t_skipped ??= type.Name;
+                                    if (_recording != null) _recording.Skipped ??= type.Name;
+                                }
                                 SkipToDocumentEnd(ref parser);
                                 continue;
                             }

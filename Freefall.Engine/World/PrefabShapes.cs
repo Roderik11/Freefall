@@ -186,6 +186,16 @@ namespace Freefall.World
             || c is RigidBody { IsStatic: true }
             || c.GetType().IsDefined(typeof(CellRecordAttribute), true);
 
+        /// <summary>
+        /// <see cref="IsRecordComponent"/> by type, for a component a process leaves out when it reads a prefab (a
+        /// [ClientOnly] one on a dedicated server): whether a client, which has it, would still keep the prefab a record.
+        /// A static body is told apart only on an instance; a body is never left out.
+        /// </summary>
+        internal static bool IsRecordType(Type t) =>
+            typeof(Transform).IsAssignableFrom(t) || typeof(MeshRenderer).IsAssignableFrom(t) || typeof(Collider).IsAssignableFrom(t)
+            || typeof(NavMeshBlocker).IsAssignableFrom(t) || typeof(IRecordState).IsAssignableFrom(t)
+            || t.IsDefined(typeof(CellRecordAttribute), true);
+
         public static Part[] Of(Prefab prefab)
         {
             if (s_parts.TryGetValue(prefab, out var parts)) return parts;
@@ -193,9 +203,16 @@ namespace Freefall.World
             var renderers = new List<Renderer>();
             string? live = null;
             bool plant = false;
+            Serialization.YAMLSerializer.TakeSkipped();
             var root = prefab.Instantiate();
+            // A component left out in this process (a dedicated server skips [ClientOnly] lights, sounds, emitters) makes the
+            // prefab live as it does on a client: a server and its clients then place it alike, and the PCG cache's readers,
+            // which read live placements and records apart, find the same around them (else the server ran 29 of TestWorld's
+            // generators again, and their output was not what the clients restored: the world fingerprints differed)
+            var skipped = Serialization.YAMLSerializer.TakeSkipped();
             if (root != null)
             {
+                if (skipped != null) live = skipped;
                 // Live: anything a record does not stand for, anywhere in the prefab; stateful: a component that keeps state
                 var stack = new Stack<Transform>();
                 stack.Push(root.Transform);

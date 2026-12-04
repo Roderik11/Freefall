@@ -37,6 +37,26 @@ namespace Freefall.Serialization
 
             /// <summary>Recorded in <see cref="YAMLSerializer.DuplicateMode"/> (fresh UIDs, old ones mapped): replay it the same way.</summary>
             public bool IsDuplicateMode => DuplicateMode;
+
+            /// <summary>The first component type the parse left out as not in this process (<see cref="Engine.RunsHere"/>), or null.</summary>
+            internal string? Skipped;
+        }
+
+        /// <summary>
+        /// The first component type a parse on this thread left out as not in this process (a [ClientOnly] light or sound on
+        /// a dedicated server), since <see cref="TakeSkipped"/> last cleared it; a replay of a recording that left one out
+        /// says so too. PrefabShapes reads it: a prefab a client places as a live entity is placed live on a server as well,
+        /// though its light is not there, so both hold the same world (the PCG cache's readers read live placements and
+        /// records apart).
+        /// </summary>
+        [ThreadStatic] private static string? t_skipped;
+
+        /// <summary>What <see cref="t_skipped"/> says, cleared.</summary>
+        internal static string? TakeSkipped()
+        {
+            var skipped = t_skipped;
+            t_skipped = null;
+            return skipped;
         }
 
         internal sealed class Recipe
@@ -103,6 +123,7 @@ namespace Freefall.Serialization
         {
             if (recording.DuplicateMode != DuplicateMode)
                 throw new InvalidOperationException("A recording replays only in the DuplicateMode it was recorded in");
+            if (recording.Skipped != null) t_skipped ??= recording.Skipped;
 
             var results = new List<object>(recording.Documents.Count);
             Entity? entity = null;   // the entity the documents after it belong to

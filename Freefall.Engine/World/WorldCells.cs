@@ -1508,6 +1508,20 @@ namespace Freefall.World
         }
 
         /// <summary>
+        /// For tools that compare scenes (the world fingerprint): every live placement of every owner (an entity wherever it
+        /// is placed: a door, a light, a hearth), with its owner. Placed by the generator, they are never saved.
+        /// </summary>
+        public static void VisitLive(Action<Component, Entity> visit)
+        {
+            foreach (var o in s_owners.Values)
+            {
+                if (o.Open || o.Component == null) continue;
+                foreach (var e in o.Live)
+                    if (e != null && !e.IsBeingDestroyed && e.Transform != null) visit(o.Component, e);
+            }
+        }
+
+        /// <summary>
         /// For tools that check placements on the ground (scene_ground_check): every enabled renderer of the records standing
         /// in the cells that reach into a ground box, with its owner and the world matrix its entity would have.
         /// </summary>

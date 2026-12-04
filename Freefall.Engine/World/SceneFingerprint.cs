@@ -73,6 +73,20 @@ namespace Freefall.World
                 if (top?.Entity == null || !sums.TryGetValue(top.Entity, out var sum)) return;
                 Add(sum, mesh, world);
             });
+
+            // The live placements (doors, lights, hearths: entities wherever they stand) are never saved: left out by an
+            // include that keeps to what is saved, they are the world all the same, and count under their generator
+            if (include != null)
+            {
+                WorldCells.VisitLive((owner, entity) =>
+                {
+                    if (!entity.DontSave) return;   // counted already, under its parents
+                    var top = owner?.Entity?.Transform;
+                    while (top?.Parent != null && top.Parent.Entity != under) top = top.Parent;
+                    if (top?.Entity == null || !sums.TryGetValue(top.Entity, out var sum)) return;
+                    Visit(entity.Transform, sum, null, colliders);
+                });
+            }
             return sums;
         }
 
@@ -135,8 +149,9 @@ namespace Freefall.World
                 case CapsuleCollider capsule:
                     h = Mix(h, capsule.Radius); h = Mix(h, capsule.Height);
                     break;
-                case MeshCollider mesh:
-                    h = Mix(h, Text(mesh.Mesh?.Name ?? ""));
+                case MeshCollider { Mesh: { } mesh }:
+                    // A generated mesh (a street's RuntimeMesh) is named by a new GUID in every process: by what it holds
+                    h = Mix(h, mesh.IsDynamic ? Content(mesh) : Text(mesh.Name));
                     break;
             }
             h = Mix(h, (ulong)(long)MathF.Round(m.M41 * 100f));
@@ -304,10 +319,36 @@ namespace Freefall.World
                     if (sum.Count == 0 && sum.Colliders == 0) continue;
                     text.AppendLine($"{entity.UID} {sum.Count} {sum.Coarse:x16} {sum.Exact:x16} {sum.Colliders} {sum.ColliderSum:x16} {entity.Name}");
                 }
+                // FREEFALL_FINGERPRINT_DEEP=<uid>,<uid>: every renderer and collider under those top-level entities, one a line
+                if (Environment.GetEnvironmentVariable("FREEFALL_FINGERPRINT_DEEP") is { Length: > 0 } deep)
+                {
+                    var uids = deep.Split(',').Select(s => ulong.TryParse(s.Trim(), out var u) ? u : 0).ToHashSet();
+                    foreach (var entity in sums.Keys.Where(e => uids.Contains(e.UID)))
+                        DeepDump(text, entity.Transform, entity.Name);
+                }
                 File.WriteAllText(path, text.ToString());
                 Debug.LogAlways($"[SceneFingerprint] Written to {path}");
             }
             catch (Exception e) { Debug.LogWarning("[SceneFingerprint]", $"Could not write {path}: {e.Message}"); }
+        }
+
+        private static void DeepDump(StringBuilder text, Transform transform, string path)
+        {
+            if (transform == null) return;
+            var e = transform.Entity;
+            var p = transform.WorldPosition;
+            string where = $"{p.X:0.00} {p.Y:0.00} {p.Z:0.00}";
+            string flags = (WorldCells.IsCellCopy(e) ? "copy " : "") + (e.DontSave ? "dontsave " : "") + (e.IsPrefabInstance ? "prefab " : "");
+            foreach (var c in e.Components)
+            {
+                if (c is MeshRenderer r)
+                    text.AppendLine($"  R {path} | {r.Mesh?.Name} {r.Mesh?.Positions?.Length} | {(r.Enabled ? "on" : "off")} | {where} | {flags}");
+                else if (c is Collider col and not TerrainCollider)
+                    text.AppendLine($"  C {path} | {col.GetType().Name} {(col as MeshCollider)?.Mesh?.Name} | {(col.Enabled ? "on" : "off")} | {where} | {flags}");
+            }
+            for (int i = 0; i < transform.Count; i++)
+                if (transform.GetChild(i) is { } child)
+                    DeepDump(text, child, path + "/" + child.Entity?.Name);
         }
 
         // Deterministic across runs (string.GetHashCode is not)
