@@ -269,6 +269,24 @@ namespace Freefall
         private static readonly ConcurrentDictionary<Type, bool> _runsHere = new();
 
         /// <summary>
+        /// Set what this process is: a client of a dedicated server is <c>client: true, server: false</c>
+        /// (<see cref="Freefall.Net.Net.Connect"/> sets it), so its <see cref="ServerOnlyAttribute"/> types are skipped as a
+        /// server skips client-only ones. Before the first scene is read: what was read or created under the old roles keeps
+        /// them (components already skipped, systems already made). <see cref="RunsHere"/>'s answers are worked out anew.
+        /// </summary>
+        public static void SetRoles(bool client, bool server)
+        {
+            if (!client && !server) throw new ArgumentException("A process is a client, a server or both");
+            if (IsClient == client && IsServer == server) return;
+            if (SceneManager.Current != null || SceneManager.IsLoading)
+                Debug.LogWarning("[Engine]", $"Roles set after a scene was read (client {client}, server {server}): what it holds keeps the old ones");
+            IsClient = client;
+            IsServer = server;
+            _runsHere.Clear();
+            Debug.LogAlways($"[Engine] Roles: {(client && server ? "client and server" : client ? "client of a server" : "dedicated server")}");
+        }
+
+        /// <summary>
         /// Whether this process has a component or system of <paramref name="type"/>: false for a
         /// <see cref="ClientOnlyAttribute"/> type on a server, and a <see cref="ServerOnlyAttribute"/> one on a client.
         /// </summary>
@@ -461,6 +479,11 @@ namespace Freefall
             TickCount++;
 
             Time.Update();
+
+            // What arrived from the network, first: its handlers run before the update, also while a scene loads (a
+            // client's load of the server's scene takes about 35 s, and the server goes on talking to it meanwhile)
+            Freefall.Net.Net.Poll();
+
             if (!SceneManager.IsLoading)
             {
                 GameClock.Advance(Time.Delta);
@@ -620,6 +643,9 @@ namespace Freefall
 
             Input.ClearFrameCallbacks();
 
+            // What this tick sent goes out now, not at LiteNetLib's next update
+            Freefall.Net.Net.Flush();
+
             Profiler.EndFrame();
         }
 
@@ -729,6 +755,9 @@ namespace Freefall
         public static void Shutdown()
         {
             _isRunning = false;
+
+            // A client says goodbye (the server sees it leave at once, not after a timeout); a server tells its players
+            Freefall.Net.Net.Stop();
 
             // Silent at once: the window is gone by now, and the teardown below takes seconds (music played on through it)
             AudioDevice?.StopEngine();

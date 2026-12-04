@@ -1129,6 +1129,17 @@ namespace Freefall.Components
             };
         }
 
+        /// <summary>
+        /// The waves' clock (seconds × <see cref="WaveSpeed"/>): where the FFT's phases are. Each frame adds its time. A
+        /// client of a server keeps it in step with the server's (Freefall.Net.NetWorld), since the ships float on the
+        /// server's sea and are shown where it says.
+        /// </summary>
+        public float WaveTime
+        {
+            get => _waveTime;
+            set => _waveTime = value;
+        }
+
         public void Update()
         {
             if (_oceanFFT == null || (Engine.IsClient && _material == null)) return;

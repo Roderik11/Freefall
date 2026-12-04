@@ -50,10 +50,17 @@ namespace Freefall.Base
 
         private static double _hours = 16.0;
 
+        /// <summary>
+        /// A client of a server runs its clock a little faster or slower than <see cref="GameSecondsPerSecond"/> to stay
+        /// with the server's (Freefall.Net.NetWorld): 1 on its own, between 0 (held while it is ahead) and 2. A clock is
+        /// never set back: a backward jump would make everyone who plans by the hour start their day over.
+        /// </summary>
+        public static double RateScale { get; internal set; } = 1.0;
+
         internal static void Advance(float delta)
         {
             if (!Running || (Engine.IsEditor && !RunsInEditor)) return;
-            _hours += delta * GameSecondsPerSecond / 3600.0;
+            _hours += delta * GameSecondsPerSecond * RateScale / 3600.0;
         }
     }
 }

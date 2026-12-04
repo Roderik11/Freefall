@@ -26,30 +26,71 @@ namespace Freefall.Graphics
         private const float SwellStep = 0.01f;
 
         private static bool _driven;
-        private static float _speed, _swell = 1f, _swellTurn;
+        private static float _speed, _swell = 1f, _swellTurn, _heading;
         private static Vector2 _direction = Vector2.UnitX;
+
+        // A client of a server: the server's sea holds (Freefall.Net.NetWorld), and this process's own weather does not
+        // set it. The ships float on the server's sea, so the waves drawn must be the same ones wherever the camera is
+        private static bool _fromServer;
 
         /// <summary>
         /// Set this frame's sea: the wind that raised it (m/s), the heading its waves run along (radians, 0 = +x, π/2 =
         /// +z), the swell's height as a share of the authored one and its turn (radians) off the authored heading.
+        /// Nothing changes on a client of a server, whose sea is the server's.
         /// </summary>
         public static void Set(float wind, double heading, float swell, double swellTurn)
         {
-            _driven = true;
+            if (_fromServer) return;
+            Apply(true, wind, heading, swell, swellTurn);
+        }
+
+        private static void Apply(bool driven, float wind, double heading, float swell, double swellTurn)
+        {
+            _driven = driven;
             _speed = MathF.Round(MathF.Max(wind, 0f) / SpeedStep) * SpeedStep;
             double stepped = Math.Round(heading * (180.0 / Math.PI)) * (Math.PI / 180.0);
+            _heading = (float)stepped;
             _direction = new Vector2((float)Math.Cos(stepped), (float)Math.Sin(stepped));
             _swell = MathF.Round(MathF.Max(swell, 0f) / SwellStep) * SwellStep;
             _swellTurn = (float)(Math.Round(swellTurn * (180.0 / Math.PI)) * (Math.PI / 180.0));
         }
 
-        /// <summary>Nobody drives the sea: it follows the wind at once, the swell as authored.</summary>
+        /// <summary>Nobody drives the sea: it follows the wind at once, the swell as authored. Not on a client of a server.</summary>
         public static void Release()
         {
+            if (_fromServer) return;
             _driven = false;
             _swell = 1f;
             _swellTurn = 0f;
         }
+
+        /// <summary>The sea as the server sends it: whether it is driven, its wind (m/s), heading, swell and swell's turn (radians).</summary>
+        internal static void Read(out bool driven, out float wind, out float heading, out float swell, out float swellTurn)
+        {
+            driven = _driven;
+            wind = _speed;
+            heading = _heading;
+            swell = _swell;
+            swellTurn = _swellTurn;
+        }
+
+        /// <summary>A client of a server: the server's sea from now on, until <see cref="ReleaseServer"/>.</summary>
+        internal static void HoldFromServer(bool driven, float wind, float heading, float swell, float swellTurn)
+        {
+            _fromServer = true;
+            Apply(driven, wind, heading, swell, swellTurn);
+            if (!driven)
+            {
+                _swell = 1f;
+                _swellTurn = 0f;
+            }
+        }
+
+        /// <summary>The connection is gone: the weather here drives the sea again.</summary>
+        internal static void ReleaseServer() => _fromServer = false;
+
+        /// <summary>The server's sea holds here (a client of a server).</summary>
+        public static bool FromServer => _fromServer;
 
         /// <summary>The wind the wind sea was raised by, as a velocity (xz).</summary>
         public static Vector3 Velocity
@@ -96,6 +137,7 @@ namespace Freefall.Graphics
             return new
             {
                 driven = _driven,
+                fromServer = _fromServer,
                 wind = Strength,
                 heading = MathF.Atan2(v.Z, v.X) * (180f / MathF.PI),
                 swell = _swell,

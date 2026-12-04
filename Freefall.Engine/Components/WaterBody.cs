@@ -378,6 +378,55 @@ namespace Freefall.Components
         /// </summary>
         public float Ice => Weather.ShownIce(_ice);
 
+        /// <summary>Its own ice, without Settings' override: what a server sends.</summary>
+        internal float RawIce => _ice;
+
+        // A client of a server: the server's ice holds, and this water does not step its own (Freefall.Net.NetWorld)
+        private bool _iceFromServer;
+
+        /// <summary>A client of a server: the server's ice for this water, which holds from now on.</summary>
+        internal void SetServerIce(float ice)
+        {
+            _ice = Math.Clamp(ice, 0f, 1f);
+            _iceFromServer = true;
+            _iceFresh = false;
+        }
+
+        /// <summary>The connection is gone: this water steps its own ice again, from where the server left it.</summary>
+        internal void ReleaseServerIce() => _iceFromServer = false;
+
+        /// <summary>
+        /// An id a server and its clients agree on for this water: its world position to the centimetre, its name and its
+        /// outline's point count, hashed. Waters saved in a scene keep their UIDs, but a prefab copy's children and PCG
+        /// output get new ones in every process; the place is the same everywhere, as WorldCells.IdOf takes it for records.
+        /// A water does not move. Worked out once.
+        /// </summary>
+        public ulong NetId
+        {
+            get
+            {
+                if (_netId != 0) return _netId;
+                var p = Transform != null ? Transform.WorldPosition : Vector3.Zero;
+                ulong h = 14695981039346656037UL;
+                static ulong Mix(ulong h, long v)
+                {
+                    ulong x = h * 0x9E3779B97F4A7C15UL + (ulong)v;
+                    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9UL;
+                    x = (x ^ (x >> 27)) * 0x94D049BB133111EBUL;
+                    return x ^ (x >> 31);
+                }
+                h = Mix(h, (long)MathF.Round(p.X * 100f));
+                h = Mix(h, (long)MathF.Round(p.Y * 100f));
+                h = Mix(h, (long)MathF.Round(p.Z * 100f));
+                foreach (char c in Entity?.Name ?? "") h = Mix(h, c);
+                h = Mix(h, (_spline ?? Entity?.GetComponent<Spline>())?.Points?.Count ?? -1);
+                _netId = h == 0 ? 1 : h;
+                return _netId;
+            }
+        }
+
+        private ulong _netId;
+
         /// <summary>
         /// The ice collider as it follows the ice, for diagnostics: the ice level its holes are cut for (−1 before its field
         /// is made: in play only, once the shore field is), the cells that carry a walker there, and whether it is in the
@@ -410,7 +459,11 @@ namespace Freefall.Components
             if (_iceTick != Weather.UpdatedTick)
             {
                 _iceTick = Weather.UpdatedTick;
-                if (!_icePlaced)
+                if (_iceFromServer)
+                {
+                    // (a client of a server: the server's ice, as it last sent it)
+                }
+                else if (!_icePlaced)
                 {
                     // No surface yet: nowhere to take the cold at. (Stepped from the world's origin, every lake of a
                     // frozen land started open and took four minutes to freeze)

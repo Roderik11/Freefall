@@ -35,6 +35,9 @@
     <PackageReference Include="LiteYaml" Version="0.1.1" />
     <!-- Built here in Release (ThirdParty/nuget, nuget.config): nuget.org's 5.0.1-alpha1 is a debug build -->
     <PackageReference Include="PhysX.Net" Version="5.0.1-release4" GeneratePathProperty="true" />
+    <!-- The game's network (Freefall.Net, SERVER_PLAN.md step 4): UDP with unreliable, sequenced and reliable channels,
+         pure C#, so the player, the server and the project's scripts all have it. Game code sees only Freefall.Net. -->
+    <PackageReference Include="LiteNetLib" Version="2.1.5" />
   </ItemGroup>
 
   <ItemGroup>
