@@ -21,22 +21,27 @@ namespace Freefall.Editor.Mcp
                      "(every asset with its size and the chain that reached it). Returns the totals by root, type and folder, the textures over " +
                      "the profile's TextureBudget (what capping them would save, the ones that would show coarsest), and the " +
                      "first warnings (unknown GUIDs, assets not imported). Nothing is published. Runs on workers with the editor's progress " +
-                     "popup, as the profile's Scan button does; the profile inspector's texture list shows the result.")]
+                     "popup, as the profile's Scan button does; the profile inspector's texture list shows the result. A server scan " +
+                     "(the profile's Target, or target=Server) packs no textures, audio or impostors and nothing only [ClientOnly] components " +
+                     "name; it also returns the client build of the same scenes and what the server leaves out of it.")]
         public static async Task<CallToolResult> Scan(
             [Description("The BuildProfile asset's GUID, or its path relative to Assets")] string profile,
             [Description("Also list the assets this editor has loaded that the scan did not reach. With the profile's scenes open " +
                          "(and played), that is what code loads by name or by a GUID written in it; the editor loads a few things " +
                          "for itself too (a selected asset, an open graph)")] bool compareLoaded = false,
+            [Description("Client or Server, whatever the profile's Target says; omit = the profile's. Another target's report goes next to " +
+                         "'<output folder> <target>'")] string? target = null,
             [Description("Max seconds to wait")] int waitSeconds = 120)
         {
             BuildProfile? found = null;
             Task<BuildScan> task;
             try
             {
+                var forTarget = ParseTarget(target);
                 task = await EditorCommandServer.Instance.RunOnMainThread(() =>
                 {
                     found = BuildProfile.Find(profile) ?? throw new InvalidOperationException($"No BuildProfile asset at {profile}");
-                    return BuildScanJob.Start(found, compareLoaded);
+                    return BuildScanJob.Start(found, compareLoaded, forTarget);
                 });
             }
             catch (Exception ex)
@@ -48,8 +53,28 @@ namespace Freefall.Editor.Mcp
                 return McpBridge.Error($"Still scanning after {waitSeconds} s; editor_status reports it");
             if (task.IsFaulted)
                 return McpBridge.Error("The scan failed: " + task.Exception!.GetBaseException().Message);
-            return EditorTools.Text(System.Text.Json.JsonSerializer.SerializeToNode(Commands.PublishScanCommand.Summary(found!, task.Result))!);
+            var scan = task.Result;
+            var summary = System.Text.Json.JsonSerializer.SerializeToNode(Commands.PublishScanCommand.Summary(found!, scan))!.AsObject();
+            summary["target"] = scan.Target.ToString();
+            summary["report"] = BuildScanJob.ReportPath(found!, scan.Target);
+            if (scan.Client != null)
+            {
+                summary["clientBuild"] = new JsonObject { ["assets"] = scan.Client.Artifacts.Count, ["size"] = BuildScan.Size(scan.Client.TotalBytes) };
+                summary["leftOutForServer"] = new JsonArray(scan.LeftOutForServer().Select(l => (JsonNode)new JsonObject
+                {
+                    ["why"] = l.Why, ["assets"] = l.Count, ["size"] = BuildScan.Size(l.Bytes),
+                }).ToArray());
+                summary["clientOnlyDocuments"] = new JsonObject(scan.ClientOnlyDocuments.OrderByDescending(d => d.Value)
+                    .Select(d => new System.Collections.Generic.KeyValuePair<string, JsonNode?>(d.Key, d.Value)));
+            }
+            return EditorTools.Text(summary);
         }
+
+        // "Client" or "Server" (any case) to the target; null or empty = the profile's
+        static BuildTarget? ParseTarget(string? target) =>
+            string.IsNullOrWhiteSpace(target) ? null
+            : Enum.TryParse<BuildTarget>(target.Trim(), ignoreCase: true, out var t) && Enum.IsDefined(t) ? t
+            : throw new ArgumentException($"target is Client or Server, not \"{target}\"");
 
         [McpServerTool(Name = "publish_changes", Title = "What a push to itch.io would change", Idempotent = true, OpenWorld = false)]
         [Description("What the next push of a BuildProfile to itch.io would bring testers since they last updated: the build compared with " +
@@ -133,24 +158,31 @@ namespace Freefall.Editor.Mcp
                      "its ItchTarget:ItchChannel (butler must be logged in). The editor shows its modal progress popup meanwhile, and a " +
                      "popup on failure. Everything a publish wrote in the folder before is replaced; a non-empty folder without .freefall-build " +
                      "is refused. Changed assets the build reaches stop it unless saveChanged. Gigabytes: this call waits up to waitSeconds; " +
-                     "editor_status reports the step meanwhile.")]
+                     "editor_status reports the step meanwhile. A server build (the profile's Target, or target=Server) builds Freefall.Server " +
+                     "instead of the player, packs only what a server reads, and never makes an installer or pushes to itch.io.")]
         public static async Task<CallToolResult> Publish(
             [Description("The BuildProfile asset's GUID, or its path relative to Assets")] string profile,
             [Description("Write the game here (absolute) instead of the profile's output folder")] string? output = null,
             [Description("Read every packed artifact back and compare it with its Cache file (about 13 s for 4.7 GB)")] bool verify = false,
             [Description("Save the changed assets the build reaches first (as Save Changed Assets does)")] bool saveChanged = false,
-            [Description("Start the game once it is written")] bool run = false,
+            [Description("Start the game once it is written (a server in a console window of its own)")] bool run = false,
             [Description("Make the installer (Inno Setup 6) or not, whatever the profile's MakeInstaller says; omit = the profile's setting")] bool? installer = null,
             [Description("Push to itch.io with butler or not, whatever the profile's UploadToItch says; omit = the profile's setting")] bool? itch = null,
+            [Description("Client or Server, whatever the profile's Target says; omit = the profile's. Another target than the profile's goes, " +
+                         "unless 'output' is given, to '<output folder> <target>' (the Game profile's server to Builds/Game Server)")] string? target = null,
             [Description("Max seconds to wait")] int waitSeconds = 900)
         {
             Task<PublishResult> task;
             try
             {
+                var forTarget = ParseTarget(target);
                 task = await EditorCommandServer.Instance.RunOnMainThread(() =>
                 {
                     var p = BuildProfile.Find(profile) ?? throw new InvalidOperationException($"No BuildProfile asset at {profile}");
-                    return Publisher.Start(p, new PublishOptions { Output = output, Verify = verify, SaveChanged = saveChanged, Run = run, Installer = installer, Itch = itch });
+                    return Publisher.Start(p, new PublishOptions
+                    {
+                        Output = output, Verify = verify, SaveChanged = saveChanged, Run = run, Installer = installer, Itch = itch, Target = forTarget,
+                    });
                 });
             }
             catch (Exception ex)
@@ -172,6 +204,7 @@ namespace Freefall.Editor.Mcp
             {
                 ["status"] = "published",
                 ["product"] = r.Product,
+                ["target"] = r.Target.ToString(),
                 ["output"] = r.Output,
                 ["exe"] = r.Exe,
                 ["report"] = r.Report,
@@ -180,7 +213,7 @@ namespace Freefall.Editor.Mcp
                 {
                     ["step"] = s.Step, ["seconds"] = Math.Round(s.Seconds, 1),
                 }).ToArray()),
-                ["player"] = new JsonObject { ["files"] = r.PlayerFiles, ["size"] = BuildScan.Size(r.PlayerBytes) },
+                [r.Target == BuildTarget.Server ? "server" : "player"] = new JsonObject { ["files"] = r.PlayerFiles, ["size"] = BuildScan.Size(r.PlayerBytes) },
                 ["upscalers"] = r.Upscalers,
                 ["notices"] = new JsonArray(r.Notices.Select(n => (JsonNode)n).ToArray()),
                 ["engineFiles"] = new JsonObject { ["files"] = r.EngineFiles, ["size"] = BuildScan.Size(r.EngineBytes) },
