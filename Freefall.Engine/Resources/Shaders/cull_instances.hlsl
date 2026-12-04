@@ -259,12 +259,15 @@ struct MeshPartLod
 //-----------------------------------------------------------------------------
 
 // The part of the chain whose head is partId (its entry: lod) at k. cut: the instance has a tree of the far forest
-// (IMPOSTOR_CUT_BIT), which draws it from HandK on
+// (IMPOSTOR_CUT_BIT), which draws it from HandK on: the mesh is gone where its dither-out ends (lod_fade.hlsli
+// HAND_FULL + HAND_LAG of the distance; the camera's crossfading batches dither it out before, HandFade); a chain
+// that does not dither shows it whole until there, over the impostor's dither-in
+#define HAND_END_SQ ((HAND_FULL + HAND_LAG) * (HAND_FULL + HAND_LAG))
 uint LodChainPart(StructuredBuffer<MeshPartLod> lodRegistry, uint partId, MeshPartLod lod, float k, bool cut)
 {
     if (lod.CullK > 0.0 && k > lod.CullK)
         return INVALID_PART;
-    if (cut && lod.HandK > 0.0 && k >= lod.HandK)
+    if (cut && lod.HandK > 0.0 && k >= lod.HandK * HAND_END_SQ)
         return INVALID_PART;
 
     // Walk the chain to the part of the active LOD
@@ -874,6 +877,23 @@ uint StepLodFade(inout LodFadeState state, uint instanceIdx, uint subbatchId, ro
     return part;
 }
 
+// The impostor's share of the pixels where the mesh hands over to it (lod_fade.hlsli HAND_*), in 128ths of the same
+// blue noise the LOD crossfade reads: 0 = the mesh alone, 1..126 = the mesh on the pixels the impostor leaves, 127 =
+// the impostor alone. By the instance's distance, so it needs no state: the impostor's own share is worked out the
+// same way from the far tree's (far_forest_cull.hlsl CSCullTrees), HAND_LAG earlier.
+uint HandFade(uint subbatchId, row_major float4x4 world, float maxScaleSq)
+{
+    if ((subbatchId & IMPOSTOR_CUT_BIT) == 0u)
+        return 0u;
+    StructuredBuffer<MeshPartLod> lodRegistry = ResourceDescriptorHeap[MeshLodRegistryIdx];
+    MeshPartLod lod = lodRegistry[subbatchId & SUBBATCH_PART_MASK];
+    if (lod.HandK <= 0.0)
+        return 0u;
+    float d = sqrt(LodK(lod, world, maxScaleSq) / lod.HandK);         // the distance over the hand-over's
+    float s = saturate((d - (HAND_FROM + HAND_LAG)) / (HAND_FULL - HAND_FROM));
+    return (uint)(s * 127.0 + 0.5);
+}
+
 void StoreLodFade(uint instanceIdx, LodFadeState state, uint word)
 {
     RWStructuredBuffer<LodFadeState> states = ResourceDescriptorHeap[LodFadeStateIdx];
@@ -921,7 +941,18 @@ void CSVisibility(uint3 dispatchThreadId : SV_DispatchThreadID)
     {
         RWStructuredBuffer<LodFadeState> fadeStates = ResourceDescriptorHeap[LodFadeStateIdx];
         fadeState = fadeStates[instanceIdx];
-        subBatch = StepLodFade(fadeState, instanceIdx, subbatchId, world, maxScaleSq, fromPart, share);
+        // The state follows the chain alone: its LODs crossfade by time as before, and the impostor's hand-over comes
+        // on top by distance, the mesh dithering out on the pixels the impostor's dither-in leaves (a LOD crossfade
+        // that happens to run inside that band gives way to it)
+        subBatch = StepLodFade(fadeState, instanceIdx, subbatchId & ~IMPOSTOR_CUT_BIT, world, maxScaleSq, fromPart, share);
+        uint hand = HandFade(subbatchId, world, maxScaleSq);
+        if (hand != 0u)
+        {
+            uint meshPart = subBatch != INVALID_PART ? subBatch : fromPart;
+            subBatch = INVALID_PART;
+            fromPart = hand < 127u ? meshPart : INVALID_PART;
+            share = hand < 127u && meshPart != INVALID_PART ? hand : 0u;
+        }
     }
     else
     {

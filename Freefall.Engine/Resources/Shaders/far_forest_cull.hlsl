@@ -404,8 +404,9 @@ void CSCullShadowTrees(uint3 group : SV_GroupID, uint gi : SV_GroupIndex)
         float grow = 1.0;
         if (k.HandTerm > 0.0)
         {
-            // In its mesh's place: it casts from where the mesh stops, or from where its instances end
-            bool casts = length(centre - CamPos) >= FAR_LOD_FULL * k.HandTerm * FarTreeScale(t) * LodFactor;
+            // In its mesh's place: it casts from half way through its dither-in (the mesh until half way through its
+            // dither-out, HAND_LAG later: both cast in between, never neither), or from where its instances end
+            bool casts = length(centre - CamPos) >= 0.5 * (FAR_LOD_FROM + FAR_LOD_FULL) * k.HandTerm * FarTreeScale(t) * LodFactor;
             if (!casts && k.RingTerm > 0.0)
                 casts = length(centre - CamPos) >= 0.95 * k.RingTerm * FarTreeScale(t);
             if (!casts) continue;

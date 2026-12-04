@@ -5,6 +5,8 @@
 #ifndef FAR_FOREST_HLSLI
 #define FAR_FOREST_HLSLI
 
+#include "lod_fade.hlsli"
+
 // One tree: its world position, and packed: yaw (8 bits, of a turn), scale across (7 bits) and up (7 bits, by octaves:
 // FarScaleOf), its kind (10 bits). Turn: for a kind that is turned freely (an impostor of the whole sphere, a rock), its
 // turn in place of the yaw (FarTreeTurn)
@@ -62,8 +64,8 @@ struct FarKind
 // view the rings were made for (Impostors.SetReference). A view that grew since, or a camera that zoomed in, puts
 // HandTerm's distance past it: without this the tree was gone in between. Without it the mesh is an entity, drawn at
 // any distance (World.LooseTrees).
-#define FAR_LOD_FROM 0.8
-#define FAR_LOD_FULL 0.95
+#define FAR_LOD_FROM HAND_FROM      // lod_fade.hlsli: the mesh dithers out over the same band, on the other pixels
+#define FAR_LOD_FULL HAND_FULL
 
 #define FAR_IMPOSTOR_HEMI       (1u << 8)   // views of the upper half only: it stands upright and turns about up
 #define FAR_IMPOSTOR_VEGETATION (1u << 9)   // a plant: its own tint (TreeTint), the vegetation flag and translucency
