@@ -57,6 +57,10 @@ namespace Freefall.Graphics
                 _work.Clear();
                 list.Close();
                 device.SubmitAndWait(list);
+
+                // A server presents no view, the trace's usual end of a frame: without this, a load's traced frames never
+                // ended and every tick logged its passes for good
+                FrameTrace.FrameDone("submitted");
             }
 
             for (int i = 0; i < _after.Count; i++)

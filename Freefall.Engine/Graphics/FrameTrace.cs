@@ -37,11 +37,11 @@ namespace Freefall.Graphics
             if (_framesLeft > 0) Debug.Trace($"[Trace] {_scene} world frame {_frame + 1}: {what}");
         }
 
-        /// <summary>The primary view has presented: the traced frame is done.</summary>
-        internal static void FrameDone()
+        /// <summary>The primary view has presented (a dedicated server: its compute frame was submitted): the traced frame is done.</summary>
+        internal static void FrameDone(string what = "presented")
         {
             if (_framesLeft <= 0) return;
-            Step("presented");
+            Step(what);
             _frame++;
             _framesLeft--;
         }
