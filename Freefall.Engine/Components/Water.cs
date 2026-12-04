@@ -51,8 +51,9 @@ namespace Freefall.Components
     /// Where the water is: the surface of the sea, the lakes and the rivers over a place, for whatever needs to know it on
     /// the CPU (a swimmer, the camera going under). Lakes and rivers answer from their built surface (WaterBody's lookup, made
     /// with the mesh); the sea from its sea mask, at rest, or with its waves where the underwater pass has measured them for
-    /// someone who asked (<see cref="WatchSea"/>). Any thread: what it reads is replaced, never written, while it is read.
-    /// Docs: .agent/knowledge/ocean_system/underwater.md.
+    /// someone who asked (<see cref="WatchSea"/>); on a dedicated server, which draws no view, its compute frame measures
+    /// them with the same kernel (Graphics.Underwater.MeasureOnServer). Any thread: what it reads is replaced, never written,
+    /// while it is read. Docs: .agent/knowledge/ocean_system/underwater.md.
     /// </summary>
     public static class Water
     {
@@ -114,7 +115,8 @@ namespace Freefall.Components
             => SurfaceAt(point, 0f, out var surface) ? MathF.Max(0f, surface.Height - point.Y) : 0f;
 
         // ── The sea's waves where somebody is: measured on the GPU by the underwater pass (Graphics.Underwater), read back
-        // a few frames later. A place asked for is measured from the next frame on for as long as it keeps being asked for ──
+        // a few frames later; on a dedicated server in its compute frame, read back at the end of the same tick. A place asked
+        // for is measured from the next frame on for as long as it keeps being asked for ──
 
         /// <summary>
         /// Places the sea's height is measured at, at most, per frame: swimmers, the points ships float on, the line round the
@@ -176,7 +178,7 @@ namespace Freefall.Components
             }
         }
 
-        /// <summary>The underwater pass takes this frame's places to measure (the camera's comes first, its own) and starts over.</summary>
+        /// <summary>The underwater pass (or a server's probe) takes this frame's places to measure (the camera's comes first, its own) and starts over.</summary>
         internal static int TakeWatched(Span<Vector2> into)
         {
             lock (_watchLock)
@@ -212,6 +214,57 @@ namespace Freefall.Components
         }
 
         private static int MeasuredBucket(float x, float z) => Bucket((int)MathF.Floor(x * 0.5f), (int)MathF.Floor(z * 0.5f));
+
+        // ── A dedicated server's trace of the sea it measured, with FREEFALL_SEA_TRACE=1 in its environment: about once a
+        // second how many places were measured and their heights, the sea at one place kept from the first trace on (asked
+        // for every tick while tracing), and the ship's hull nearest that place with the sea under its pivot ──
+
+        private static readonly bool Trace = Environment.GetEnvironmentVariable("FREEFALL_SEA_TRACE") == "1";
+        private static Vector2? _traceAt;
+        private static int _tracedTick = -1000;
+
+        /// <summary>After a server's probe handed back what it measured (Graphics.Underwater): the trace, when switched on.</summary>
+        internal static void TraceServer()
+        {
+            if (!Trace) return;
+            if (_traceAt is { } keep) WatchSea(keep);   // measured from the next tick on, first of all
+            if (Engine.TickCount - _tracedTick < 60) return;
+
+            int n;
+            float low = float.MaxValue, high = float.MinValue;
+            Vector2 first = default;
+            lock (_measuredLock)
+            {
+                n = _measuredCount;
+                for (int i = 0; i < n; i++)
+                {
+                    low = MathF.Min(low, _measured[i].Z);
+                    high = MathF.Max(high, _measured[i].Z);
+                }
+                if (n > 0) first = new Vector2(_measured[0].X, _measured[0].Y);
+            }
+            if (n == 0) return;
+            _tracedTick = Engine.TickCount;
+            if (_traceAt == null)
+            {
+                _traceAt = first;
+                WatchSea(first);
+            }
+
+            var at = _traceAt.Value;
+            string kept = SeaWaveAt(at, out float h, out var slope)
+                ? $"{h:+0.000;-0.000} m, slope ({slope.X:+0.000;-0.000}, {slope.Y:+0.000;-0.000})" : "not measured yet";
+            string ship = "no hull within 300 m";
+            var hull = Graphics.WaterHulls.NearestWithin(new Vector3(at.X, 0f, at.Y), 300f);
+            if (hull != null && System.Numerics.Matrix4x4.Invert(hull.WorldToLocal, out var toWorld))
+            {
+                var pivot = toWorld.Translation;
+                string under = SeaWaveAt(new Vector2(pivot.X, pivot.Z), out float sea, out _) ? $"{sea:+0.000;-0.000} m" : "not measured";
+                ship = $"hull pivot ({pivot.X:0.0}, {pivot.Z:0.0}) at {pivot.Y:+0.000;-0.000} m, the sea under it {under}";
+            }
+            Debug.LogAlways($"[SeaProbe] tick {Engine.TickCount}, {Base.Time.TotalTime:0.00} s: {n} places measured, " +
+                            $"{low:+0.00;-0.00} .. {high:+0.00;-0.00} m; at ({at.X:0.0}, {at.Y:0.0}) {kept}; {ship}");
+        }
 
         // The sea's surface at a place measured lately (within 2 m of it, at most 20 ticks ago): the nearest of the places
         // read back in its 2 m cell and the eight round it, carried to the place along its slope. Until 2026-11-28 its

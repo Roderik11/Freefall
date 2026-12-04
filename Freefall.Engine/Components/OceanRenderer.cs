@@ -543,9 +543,16 @@ namespace Freefall.Components
 
         protected override void Awake()
         {
-            _material = new Material(new Effect("ocean"));
-            _lipMesh = CreateOceanGrid(Engine.Device, LipGridSize);
-            _lipMaterial = new Material(new Effect("ocean_lip"));
+            // A dedicated server draws no sea, only measures it (Update): no surface or lip effects, whose pipelines took
+            // most of the 13.6 s TestWorld's ocean woke in on the first server run
+            if (Engine.IsClient)
+            {
+                _material = new Material(new Effect("ocean"));
+                _lipMesh = CreateOceanGrid(Engine.Device, LipGridSize);
+                _lipMaterial = new Material(new Effect("ocean_lip"));
+            }
+            else
+                Underwater.PrepareOnServer();   // the probe's kernels compiled during the load, not at the first tick
             _sunLight = EntityManager.FindComponent<DirectionalLight>()!;
             _terrain = EntityManager.FindComponent<TerrainRenderer>();
 
@@ -1111,7 +1118,7 @@ namespace Freefall.Components
 
         public void Update()
         {
-            if (_material == null || _oceanFFT == null) return;
+            if (_oceanFFT == null || (Engine.IsClient && _material == null)) return;
             _waveTime += (float)Time.Delta * WaveSpeed;
 
             // The spectrum's parameters (the bands, the weather's wind): the initial spectrum is rebuilt only when they
@@ -1140,6 +1147,12 @@ namespace Freefall.Components
             // Update tile scales buffer (in case LengthScale changed)
             UpdateTileScalesBuffer();
 
+            if (!Engine.IsClient)
+            {
+                Simulate();
+                return;
+            }
+
             // Dispatch FFT compute before enqueueing draw
             CommandBuffer.Enqueue(RenderPass.Opaque, (cmd) =>
             {
@@ -1151,9 +1164,62 @@ namespace Freefall.Components
             });
         }
 
+        // ── On a dedicated server (Engine.IsClient false): nothing draws the sea, but ships float on it. Each tick the FFT
+        // runs in the compute frame (Graphics.ComputeFrame) without what only drawing needs (the whitecaps' tallies, the
+        // mips, the noise), the sea mask is kept on the CPU for Water.SurfaceAt, the surf's whole-terrain warp is uploaded,
+        // this tick's OceanData is written as Draw writes it, and the places asked for (Water.WatchSea) are measured from it
+        // by the underwater pass's probe kernel (Underwater.MeasureOnServer). No quadtree, lips, surf pages or sea mask
+        // texture: they only draw. Docs: .agent/knowledge/ocean_system/overview.md "On a dedicated server" ──
+
+        private Action<ID3D12GraphicsCommandList>? _simulateFft;
+
+        private void Simulate()
+        {
+            OceanFFT.EnqueueWork(_simulateFft ??= cmd =>
+            {
+                PixMarker.Begin(cmd, "Ocean FFT");
+                _oceanFFT!.InitSpectrum(cmd);
+                _oceanFFT.Update(cmd, _waveTime, (float)Time.Delta, drawn: false);
+                PixMarker.End(cmd);
+            });
+            Prepare(drawn: false);
+            Underwater.MeasureOnServer();
+        }
+
         public void Draw()
         {
             if (_material == null || _oceanFFT == null) return;
+            var data = Prepare(drawn: true);
+            bool lips = LipsDrawn;
+
+            _params.SetParameter("OceanData", data);
+
+            // Where the lips stand, from this frame's waves (after the FFT, enqueued in Update) before the ocean draws
+            if (lips)
+            {
+                uint oceanDataSrv = _surfDataSrv;
+                CommandBuffer.Enqueue(RenderPass.Opaque, cmd => _lipMap.Dispatch(cmd, Engine.Device, oceanDataSrv));
+            }
+
+            // The surface: its quadtree walked and its leaves drawn at the head of the forward pass, before the forward
+            // batches (the lips, water bodies, glass), as it is not a batch of its own any more
+            if (Camera.Main is { } camera)
+                _quadtree.Queue(_material, data, Transform.WorldPosition, Transform.WorldScale, camera, _terrain, Deferred);
+            // The lips over it, with the same OceanData (its VS places the grid round the camera; the transform only
+            // keeps the batch from being culled: the grid's bounds times the ocean's scale)
+            if (lips)
+                CommandBuffer.Enqueue(_lipMesh, _lipMaterial, _params, Transform.TransformSlot);
+        }
+
+        /// <summary>
+        /// The sea of this tick as everything that reads it sees it: the sea mask and the surf's warp taken up as their bakes
+        /// finish, and this tick's OceanData, returned and written into this frame's buffer (<see cref="SurfDataSrv"/>), with
+        /// this ocean as the one of this tick (<see cref="DrawnThisTick"/>). <paramref name="drawn"/>: by Draw, with what
+        /// only drawing needs (the quadtree's reach, the surf's pages round the camera, the lips, the screen's buffers); a
+        /// dedicated server's Update leaves those out.
+        /// </summary>
+        private OceanData Prepare(bool drawn)
+        {
             _drawn = this;
             _drawnTick = Engine.TickCount;
 
@@ -1167,9 +1233,11 @@ namespace Freefall.Components
                 RequestSeaMask();
             if (Interlocked.Exchange(ref _builtSeaMask, null) is { } seaMask)
             {
-                _seaMask.Upload(seaMask);
+                // The mask's texture and the quadtree's reach only draw (OutsideSea, the leaves): the probe measures the sea
+                // where it is asked, and the CPU's copy says where the sea is
+                if (drawn) _seaMask.Upload(seaMask);
                 SeaCells = new SeaPlaces(seaMask, _terrain);
-                if (seaMask.Reach != null) _quadtree.UploadReach(seaMask.Reach);
+                if (drawn && seaMask.Reach != null) _quadtree.UploadReach(seaMask.Reach);
             }
             if (Interlocked.Exchange(ref _builtShoreWarp, null) is { } shoreWarp)
             {
@@ -1181,7 +1249,7 @@ namespace Freefall.Components
             UpdateShoreWarpBands();
 
             // The surf's pages round the camera, from the last whole-terrain bake (the same heights and mask)
-            if (!Engine.Settings.DisableShoreWarp && Camera.Main != null && _terrain?.Terrain is { } surfTerrain)
+            if (drawn && !Engine.Settings.DisableShoreWarp && Camera.Main != null && _terrain?.Terrain is { } surfTerrain)
             {
                 var terrainOrigin = _terrain.Transform?.WorldPosition ?? Vector3.Zero;
                 _surfPages.Update(Camera.Main.Position, _warpSeeds, Volatile.Read(ref _warpHeights), Volatile.Read(ref _warpMask),
@@ -1200,7 +1268,7 @@ namespace Freefall.Components
                 if (s == 0) { warpDirs.X = warpBands[s].Direction.X; warpDirs.Y = warpBands[s].Direction.Y; warpOmega.X = warpBands[s].Omega; }
                 else { warpDirs.Z = warpBands[s].Direction.X; warpDirs.W = warpBands[s].Direction.Y; warpOmega.Y = warpBands[s].Omega; }
             }
-            bool lips = warpSlots != 0 && !Engine.Settings.DisableSurfLip && !Engine.Settings.DisableShoreWarp
+            bool lips = drawn && warpSlots != 0 && !Engine.Settings.DisableSurfLip && !Engine.Settings.DisableShoreWarp
                         && Camera.Main != null;
             LipsDrawn = lips;
             if (lips)
@@ -1219,12 +1287,14 @@ namespace Freefall.Components
             }
 
             WaterReflections? reflections = null;
-            if (Engine.Settings.ScreenSpaceReflections)
+            if (drawn && Engine.Settings.ScreenSpaceReflections)
             {
                 WaterReflections.Want();
                 reflections = DeferredRenderer.Current?.WaterReflections;
             }
 
+            // What the sea's height anywhere is made of (OceanSurfaceDisplacement, ocean_surf.hlsli): the same for what draws
+            // it and for the probe a ship floats on and a swimmer reads, so a server and its clients measure one sea
             var data = new OceanData
             {
                 WaveTime = _waveTime,
@@ -1232,14 +1302,13 @@ namespace Freefall.Components
                 FoamDecayRate = FoamDecayRate,
                 FoamThreshold = FoamThreshold,
                 OceanColor = new Vector3(OceanColor.R, OceanColor.G, OceanColor.B),
-                SeaMaskSRV = Engine.Settings.DisableSeaMask ? 0 : _seaMask.Srv,
                 DeepColor = new Vector3(DeepColor.R, DeepColor.G, DeepColor.B),
                 WindBands = WindBandMask(),
                 WhitecapBand = (uint)(WhitecapBand() + 1),
                 SunDirection = sunDir,
                 SunColor = sunColor,
                 SunIntensity = sunIntensity,
-                DisplacementSRV = _oceanFFT.DisplacementSRV,
+                DisplacementSRV = _oceanFFT!.DisplacementSRV,
                 SlopeSRV = _oceanFFT.SlopeSRV,
                 NumBands = (uint)Bands.Count,
                 TileScalesSRV = _tileScalesBuffer?.SrvIndex ?? 0,
@@ -1255,20 +1324,11 @@ namespace Freefall.Components
                 TerrainSizeX = _terrain?.Terrain?.TerrainSize.X ?? 1,
                 TerrainSizeZ = _terrain?.Terrain?.TerrainSize.Y ?? 1,
                 ShoreMinWave = ShoreMinWave,
-                DepthGBufferSRV = DeferredRenderer.Current?.DepthGBuffer?.BindlessIndex ?? 0,
-                CompositeSRV = DeferredRenderer.Current?.CompositeSnapshot?.BindlessIndex ?? 0,
                 ShoreFadeDepth = ShoreFadeDepth,
                 ShallowColor = new Vector3(ShallowColor.R, ShallowColor.G, ShallowColor.B),
                 RefractionStrength = RefractionStrength,
-                NoiseSRV = _oceanFFT.NoiseSRV,
-                InvViewportWidth = 1.0f / MathF.Max(1, DeferredRenderer.Current?.DepthGBuffer?.Native.Description.Width ?? 1920),
-                InvViewportHeight = 1.0f / MathF.Max(1, DeferredRenderer.Current?.DepthGBuffer?.Native.Description.Height ?? 1080),
                 ShoreFoam = ShoreFoam,
                 ShoreSurge = ShoreSurge,
-                // Built from this frame's opaque depth before the forward pass draws the water; not while
-                // frozen (stale) or with Hi-Z switched off
-                HiZSRV = DeferredRenderer.Current?.HiZPyramid is { Ready: true } pyramid
-                         && !Engine.Settings.FreezeFrustum && !Engine.Settings.DisableHiZ ? pyramid.FullSRV : 0,
                 ShoreWarpSRV = warpSlots != 0 && !Engine.Settings.DisableShoreWarp ? _shoreWarp.WarpSrv : 0,
                 ShoreWarpJacobianSRV = _shoreWarp.JacobianSrv,
                 WarpSlots = warpSlots,
@@ -1276,64 +1336,66 @@ namespace Freefall.Components
                 // No lips: 0, and the ocean's PS draws its own face where they would stand (LipAmount)
                 WarpOmega = Engine.Settings.DisableSurfLip ? Vector2.Zero : warpOmega,
                 LipBarrels = Math.Clamp(Barrels, 0f, 1f),
-                LipMapSRV = lips ? _lipMap.Srv : 0,
-                LipMapOrigin = lipMapOrigin,
-                LipSurfaceSRV = lips ? _lipMap.SurfaceSrv : 0,
                 UnderwaterVisibility = UnderwaterVisibility,
-                RipplesSRV = WaterRipples.Srv,
-                RipplesOriginX = WaterRipples.Origin.X,
-                RipplesOriginZ = WaterRipples.Origin.Y,
-                RipplesSpan = WaterRipples.Span,
-                HullsSRV = WaterHulls.Srv,
-                HullCount = WaterHulls.Count,
                 MouthsSRV = Engine.Settings.DisableRiverMouths ? 0u : RiverMouths.Srv,
                 MouthCount = Engine.Settings.DisableRiverMouths ? 0u : RiverMouths.Count,
                 MouthGateSRV = Engine.Settings.DisableRiverMouths ? 0u : RiverMouths.GateSrv,
+                InvViewportWidth = 1f / 1920f,
+                InvViewportHeight = 1f / 1080f,
+            };
+
+            // What only drawing reads: the screen's buffers, the lips, the ripples, the hulls kept dry, the rain's rings,
+            // the ships' waves and the surf's pages round the camera (where they are, a client's probe meets them too)
+            if (drawn)
+            {
+                data.SeaMaskSRV = Engine.Settings.DisableSeaMask ? 0 : _seaMask.Srv;
+                data.DepthGBufferSRV = DeferredRenderer.Current?.DepthGBuffer?.BindlessIndex ?? 0;
+                data.CompositeSRV = DeferredRenderer.Current?.CompositeSnapshot?.BindlessIndex ?? 0;
+                data.NoiseSRV = _oceanFFT.NoiseSRV;
+                data.InvViewportWidth = 1.0f / MathF.Max(1, DeferredRenderer.Current?.DepthGBuffer?.Native.Description.Width ?? 1920);
+                data.InvViewportHeight = 1.0f / MathF.Max(1, DeferredRenderer.Current?.DepthGBuffer?.Native.Description.Height ?? 1080);
+                // Built from this frame's opaque depth before the forward pass draws the water; not while
+                // frozen (stale) or with Hi-Z switched off
+                data.HiZSRV = DeferredRenderer.Current?.HiZPyramid is { Ready: true } pyramid
+                              && !Engine.Settings.FreezeFrustum && !Engine.Settings.DisableHiZ ? pyramid.FullSRV : 0;
+                data.LipMapSRV = lips ? _lipMap.Srv : 0;
+                data.LipMapOrigin = lipMapOrigin;
+                data.LipSurfaceSRV = lips ? _lipMap.SurfaceSrv : 0;
+                data.RipplesSRV = WaterRipples.Srv;
+                data.RipplesOriginX = WaterRipples.Origin.X;
+                data.RipplesOriginZ = WaterRipples.Origin.Y;
+                data.RipplesSpan = WaterRipples.Span;
+                data.HullsSRV = WaterHulls.Srv;
+                data.HullCount = WaterHulls.Count;
                 // The rain on the sea: its rings where the rain field's drops struck, and the roughness it makes
-                Rain = Weather.Rain,
-                RainImpactsSRV = RainField.Active ? RainImpacts.Srv : 0u,
-                WakeSRV = WakeWaves.Srv,
-                WakeSpan = WakeWaves.Span,
-                WakeOrigin = WakeWaves.Origin,
-                WakeShow = Engine.Settings.ShowShipWaves ? 1f : 0f,
-                WakeCalmSRV = Engine.Settings.DisableWakeCalm ? 0u : WakeWaves.CalmSrv,
-                SurfTableSRV = warpSlots != 0 && !Engine.Settings.DisableShoreWarp && !Engine.Settings.DisableSurfPages
-                    ? _surfPages.TableSrv : 0u,
-                SurfDataSRV = _surfPages.DataSrv,
-                SurfHollowSRV = _surfPages.HollowSrv,
-                SurfInfoSRV = _surfPages.InfoSrv,
-                SurfPagesAcross = (uint)_surfPages.PagesAcross,
-                SurfSamples = _surfPages.Samples,
+                data.Rain = Weather.Rain;
+                data.RainImpactsSRV = RainField.Active ? RainImpacts.Srv : 0u;
+                data.WakeSRV = WakeWaves.Srv;
+                data.WakeSpan = WakeWaves.Span;
+                data.WakeOrigin = WakeWaves.Origin;
+                data.WakeShow = Engine.Settings.ShowShipWaves ? 1f : 0f;
+                data.WakeCalmSRV = Engine.Settings.DisableWakeCalm ? 0u : WakeWaves.CalmSrv;
+                data.SurfTableSRV = warpSlots != 0 && !Engine.Settings.DisableShoreWarp && !Engine.Settings.DisableSurfPages
+                    ? _surfPages.TableSrv : 0u;
+                data.SurfDataSRV = _surfPages.DataSrv;
+                data.SurfHollowSRV = _surfPages.HollowSrv;
+                data.SurfInfoSRV = _surfPages.InfoSrv;
+                data.SurfPagesAcross = (uint)_surfPages.PagesAcross;
+                data.SurfSamples = _surfPages.Samples;
                 // The scene in the sea (ocean.fx, water_screen_reflection.hlsli): the pyramids the renderer makes on frames
                 // a water asks; none on the first (they come with the next frame) or with the setting off
-                NearestDepthSRV = reflections?.NearestDepthSrv ?? 0u,
-                SceneColourSRV = reflections?.ColourSrv ?? 0u,
-                ReflectionMips = reflections != null ? (reflections.NearestDepthMips & 0xFF) | (reflections.ColourMipCount & 0xFF) << 8 : 0u,
-            };
-            _params.SetParameter("OceanData", data);
+                data.NearestDepthSRV = reflections?.NearestDepthSrv ?? 0u;
+                data.SceneColourSRV = reflections?.ColourSrv ?? 0u;
+                data.ReflectionMips = reflections != null ? (reflections.NearestDepthMips & 0xFF) | (reflections.ColourMipCount & 0xFF) << 8 : 0u;
+            }
 
-            // The same data for the particle kernel (ParticleEmitter shape Surf: spray and mist where the surf breaks), in
-            // a buffer of its own per frame in flight
+            // The same data for the particle kernel (ParticleEmitter shape Surf: spray and mist where the surf breaks), the
+            // sea's probe (Underwater) and the lip map, in a buffer of its own per frame in flight
             int frame = Engine.FrameIndex % _surfData.Length;
             _surfData[frame] ??= GraphicsBuffer.CreateUpload<OceanData>(1, mapped: true);
             unsafe { *_surfData[frame]!.WritePtr<OceanData>() = data; }
             _surfDataSrv = _surfData[frame]!.SrvIndex;
-
-            // Where the lips stand, from this frame's waves (after the FFT, enqueued in Update) before the ocean draws
-            if (lips)
-            {
-                uint oceanDataSrv = _surfDataSrv;
-                CommandBuffer.Enqueue(RenderPass.Opaque, cmd => _lipMap.Dispatch(cmd, Engine.Device, oceanDataSrv));
-            }
-
-            // The surface: its quadtree walked and its leaves drawn at the head of the forward pass, before the forward
-            // batches (the lips, water bodies, glass), as it is not a batch of its own any more
-            if (Camera.Main is { } camera)
-                _quadtree.Queue(_material, data, Transform.WorldPosition, Transform.WorldScale, camera, _terrain, Deferred);
-            // The lips over it, with the same OceanData (its VS places the grid round the camera; the transform only
-            // keeps the batch from being culled: the grid's bounds times the ocean's scale)
-            if (lips)
-                CommandBuffer.Enqueue(_lipMesh, _lipMaterial, _params, Transform.TransformSlot);
+            return data;
         }
 
         private static Mesh CreateOceanGrid(GraphicsDevice device, int gridSize)

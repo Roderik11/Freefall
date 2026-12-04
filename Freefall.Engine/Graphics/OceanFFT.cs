@@ -17,6 +17,17 @@ namespace Freefall.Graphics
         private int _numBands;
         public int NumBands => _numBands;
 
+        /// <summary>
+        /// The sea's GPU work of this tick (the FFT, an upload of the surf's warp): on a client into the opaque pass of the
+        /// view that draws, ahead of what reads it; on a dedicated server, which draws no view, into its compute frame
+        /// (<see cref="ComputeFrame"/>), so the ships float on waves there too. Main thread.
+        /// </summary>
+        internal static void EnqueueWork(Action<ID3D12GraphicsCommandList> work)
+        {
+            if (Engine.IsClient) CommandBuffer.Enqueue(RenderPass.Opaque, work);
+            else ComputeFrame.Enqueue(work);
+        }
+
         // ── Compute shaders (multi-kernel, reflection-based binding) ──
         private ComputeShader? _spectrumShader;   // ocean_spectrum.hlsl
         private ComputeShader? _fftShader;        // ocean_fft.hlsl
@@ -599,15 +610,17 @@ namespace Freefall.Graphics
         }
 
         /// <summary>
-        /// Per-frame update: evolve spectrum → FFT → assemble maps.
+        /// Per-frame update: evolve spectrum → FFT → assemble maps. <paramref name="drawn"/> false (a dedicated server): only
+        /// what the sea's height is measured from (the displacement's top mip, CSProbe), without the whitecaps' tallies,
+        /// which steer only the foam, and without the mips, which only what draws the sea reads further off.
         /// </summary>
-        public unsafe void Update(ID3D12GraphicsCommandList cmd, float frameTime, float deltaTime)
+        public unsafe void Update(ID3D12GraphicsCommandList cmd, float frameTime, float deltaTime, bool drawn = true)
         {
             if (!_initialized || !_spectrumInitialized) return;
 
             // The tallies this slot took TallyFrames frames ago, if they are of the band that whitens now
             int slot = Engine.FrameIndex % TallyFrames;
-            if (_talliedBand[slot] >= 0 && _talliedBand[slot] == _capBand && _tallyReadback[slot] is { } readback)
+            if (drawn && _talliedBand[slot] >= 0 && _talliedBand[slot] == _capBand && _tallyReadback[slot] is { } readback)
                 ReadTallies(readback.ReadPtr<uint>(), deltaTime);
             _talliedBand[slot] = -1;
 
@@ -637,7 +650,7 @@ namespace Freefall.Graphics
             cmd.ResourceBarrierUnorderedAccessView(_spectrumTex!);
 
             // 4. Assemble displacement + slope maps (and tally the whitecap band)
-            bool tally = _capBand >= 0 && _capBand < _numBands && _tallies != null;
+            bool tally = drawn && _capBand >= 0 && _capBand < _numBands && _tallies != null;
             if (tally)
             {
                 _tallies!.Transition(cmd, ResourceStates.UnorderedAccess);
@@ -655,7 +668,8 @@ namespace Freefall.Graphics
             }
 
             // 5. Generate mip chain for displacement and slope textures
-            GenerateMips(cmd);
+            if (drawn)
+                GenerateMips(cmd);
 
             // The water reads them through their SRVs
             cmd.ResourceBarrierTransition(_displacementTex!, ResourceStates.UnorderedAccess, ResourceStates.AllShaderResource);

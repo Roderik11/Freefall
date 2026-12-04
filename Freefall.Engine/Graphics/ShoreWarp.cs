@@ -1234,7 +1234,8 @@ namespace Freefall.Graphics
         }
 
         /// <summary>Copy a baked warp into the textures (made anew when the size changed). Main thread; the copy runs at the
-        /// start of the next frame's opaque pass, before the forward pass draws the sea.</summary>
+        /// start of the next frame's opaque pass, before the forward pass draws the sea; on a dedicated server in its
+        /// compute frame, before the sea's probe reads it (OceanFFT.EnqueueWork).</summary>
         public unsafe void Upload(Result warp)
         {
             var device = Engine.Device;
@@ -1257,7 +1258,7 @@ namespace Freefall.Graphics
 
             var warpTex = _warpTex!;
             var jacTex = _jacobianTex!;
-            CommandBuffer.Enqueue(RenderPass.Opaque, list =>
+            OceanFFT.EnqueueWork(list =>
             {
                 list.ResourceBarrierTransition(warpTex, ResourceStates.Common, ResourceStates.CopyDest);
                 list.ResourceBarrierTransition(jacTex, ResourceStates.Common, ResourceStates.CopyDest);

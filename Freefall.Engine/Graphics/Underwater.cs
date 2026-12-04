@@ -17,7 +17,8 @@ namespace Freefall.Graphics
     ///
     /// The surface near the camera: a lake's level or a river's slope from Water.SurfaceAt (the CPU); the sea's with its
     /// waves, measured on the GPU at the camera by the probe kernel from the ocean's own displacement (ocean_surf.hlsli),
-    /// at the places swimmers asked for too (Water.WatchSea), read back a few frames later for them.
+    /// at the places swimmers asked for too (Water.WatchSea), read back a few frames later for them. A dedicated server, with
+    /// no camera and no view, measures only those places, with the same kernel, in its compute frame (<see cref="MeasureOnServer"/>).
     /// Docs: .agent/knowledge/ocean_system/underwater.md.
     /// </summary>
     public sealed class Underwater : IDisposable
@@ -110,15 +111,7 @@ namespace Freefall.Graphics
             int slot = Engine.FrameIndex % FrameCount;
 
             // What came back from the probe FrameCount frames ago (this slot's last use): the swimmers' sea, the camera's
-            if (_askedCount[slot] > 0)
-            {
-                var results = _readback[slot].ReadPtr<Vector4>();
-                int n = _askedCount[slot];
-                var got = _got.AsSpan(0, n);
-                for (int i = 0; i < n; i++) got[i] = results[i];
-                Water.TakeMeasured(_asked[slot].AsSpan(0, n), got);
-                _askedCount[slot] = 0;
-            }
+            TakeAnswers(slot);
 
             var ocean = OceanRenderer.DrawnThisTick;
             var eye = camera.Position;
@@ -137,22 +130,11 @@ namespace Freefall.Graphics
             Engine.Muffled = MathF.Abs(muffled - (CameraUnder ? 1f : 0f)) < 0.01f ? (CameraUnder ? 1f : 0f) : muffled;
 
             // The places to measure the sea at: the camera's (when it is at sea), then the swimmers'
-            var watched = _watched;
-            int watchedCount = Water.TakeWatched(watched);
+            int watchedCount = Water.TakeWatched(_watched);
             bool seaEye = near && surface.Kind == WaterKind.Sea;
-            int probes = 0;
-            if (ocean != null && ocean.SurfDataSrv != 0 && (seaEye || watchedCount > 0))
-            {
-                var places = _places[slot].WritePtr<Vector4>();
-                var asked = _asked[slot];
-                asked[probes] = new Vector2(eye.X, eye.Z);
-                places[probes++] = new Vector4(eye.X, eye.Z, 0f, 0f);
-                for (int i = 0; i < watchedCount && probes < Water.SeaProbes + 1; i++)
-                {
-                    asked[probes] = watched[i];
-                    places[probes++] = new Vector4(watched[i].X, watched[i].Y, 0f, 0f);
-                }
-            }
+            int probes = ocean != null && ocean.SurfDataSrv != 0 && (seaEye || watchedCount > 0)
+                ? AskPlaces(slot, new Vector2(eye.X, eye.Z), watchedCount)
+                : 0;
             if (!near && probes == 0) return false;
 
             if (_sun == null || _sun.IsDestroyed) _sun = EntityManager.FindComponent<DirectionalLight>();
@@ -245,11 +227,7 @@ namespace Freefall.Graphics
                 frame->LightOrigin = _caustics.Origin;
             }
             if (probes > 0)
-            {
-                _probe.Transition(list, ResourceStates.UnorderedAccess);
-                _shader.Dispatch(_kProbe, list, (uint)(probes + 7) / 8);   // eight places a group (CSProbe)
-                list.ResourceBarrier(new ResourceBarrier(new ResourceUnorderedAccessViewBarrier(_probe.Native)));
-            }
+                DispatchProbe(list, probes);
             if (near)
             {
                 _probe.Transition(list, ResourceStates.UnorderedAccess);
@@ -299,13 +277,120 @@ namespace Freefall.Graphics
                 list.ResourceBarrierTransition(depth.Native, depthRead, ResourceStates.DepthWrite);
             }
             if (probes > 0)
-            {
-                _probe.Transition(list, ResourceStates.CopySource);
-                list.CopyBufferRegion(_readback[slot].Native, 0, _probe.Native, 0, (ulong)(probes * 16));
-                _askedCount[slot] = probes;
-            }
+                CopyAnswers(list, slot, probes);
             PixMarker.End(list);
             return near;
+        }
+
+        // ── The sea's probe (CSProbe): the sea's height and slope at the places asked for, from the ocean's own displacement.
+        // One way of measuring for the client's pass above, which puts the camera's place first, and for a dedicated server's
+        // compute frame below, which has no camera: so both float the ships on the same sea ──
+
+        // What came back from this slot's last use, handed to Water (the swimmers', the ships', the camera's places)
+        private unsafe void TakeAnswers(int slot)
+        {
+            int n = _askedCount[slot];
+            if (n == 0) return;
+            var results = _readback[slot].ReadPtr<Vector4>();
+            var got = _got.AsSpan(0, n);
+            for (int i = 0; i < n; i++) got[i] = results[i];
+            Water.TakeMeasured(_asked[slot].AsSpan(0, n), got);
+            _askedCount[slot] = 0;
+        }
+
+        // This frame's places into the slot's buffer: first (the camera's on a client), then the first watchedCount of those
+        // asked for (in _watched), as many as fit; how many there are
+        private unsafe int AskPlaces(int slot, Vector2? first, int watchedCount)
+        {
+            var places = _places[slot].WritePtr<Vector4>();
+            var asked = _asked[slot];
+            int probes = 0;
+            if (first is { } at)
+            {
+                asked[probes] = at;
+                places[probes++] = new Vector4(at.X, at.Y, 0f, 0f);
+            }
+            for (int i = 0; i < watchedCount && probes < Water.SeaProbes + 1; i++)
+            {
+                asked[probes] = _watched[i];
+                places[probes++] = new Vector4(_watched[i].X, _watched[i].Y, 0f, 0f);
+            }
+            return probes;
+        }
+
+        // CSProbe over the places (the push constants Frame, Places and ProbeUAV set); the answers stay in the probe buffer
+        // as unordered access, where CSUnderwater reads the camera's
+        private void DispatchProbe(ID3D12GraphicsCommandList list, int probes)
+        {
+            _probe.Transition(list, ResourceStates.UnorderedAccess);
+            _shader.Dispatch(_kProbe, list, (uint)(probes + 7) / 8);   // eight places a group (CSProbe)
+            list.ResourceBarrier(new ResourceBarrier(new ResourceUnorderedAccessViewBarrier(_probe.Native)));
+        }
+
+        // The answers copied into the slot's readback, read when the slot comes round again (TakeAnswers)
+        private void CopyAnswers(ID3D12GraphicsCommandList list, int slot, int probes)
+        {
+            _probe.Transition(list, ResourceStates.CopySource);
+            list.CopyBufferRegion(_readback[slot].Native, 0, _probe.Native, 0, (ulong)(probes * 16));
+            _askedCount[slot] = probes;
+        }
+
+        // ── On a dedicated server (Engine.IsClient false): no camera and no view, only the places asked for (Water.WatchSea),
+        // measured in the tick's compute frame after the FFT (OceanRenderer.Update) and handed back as soon as the GPU is done
+        // (ComputeFrame waits for it), so the ships read them at the next tick's update: one tick late, not FrameCount ──
+
+        private static Underwater? _server;
+        private static int _serverTick = -1;
+        private Action<ID3D12GraphicsCommandList>? _measureOnServer;
+        private Action? _answersOnServer;
+        private int _serverSlot;
+
+        /// <summary>
+        /// A dedicated server's probe: the sea measured this tick at the places asked for, in the compute frame (once a tick,
+        /// whichever ocean asks; the one simulated this tick is measured, <see cref="OceanRenderer.DrawnThisTick"/>). Main
+        /// thread, after this tick's FFT was enqueued.
+        /// </summary>
+        internal static void MeasureOnServer()
+        {
+            if (Engine.IsClient || _serverTick == Engine.TickCount) return;
+            _serverTick = Engine.TickCount;
+            var probe = _server ??= new Underwater();
+            ComputeFrame.Enqueue(probe._measureOnServer ??= probe.MeasureSea);
+        }
+
+        /// <summary>A dedicated server's probe made ahead, its kernels compiled while the scene loads (OceanRenderer.Awake).</summary>
+        internal static void PrepareOnServer()
+        {
+            if (!Engine.IsClient) _server ??= new Underwater();
+        }
+
+        // Recorded into the compute frame (ComputeFrame.Run, main thread): the bindless heap is bound, nothing else
+        private unsafe void MeasureSea(ID3D12GraphicsCommandList list)
+        {
+            int watchedCount = Water.TakeWatched(_watched);
+            var ocean = OceanRenderer.DrawnThisTick;
+            if (ocean == null || ocean.SurfDataSrv == 0 || watchedCount == 0) return;
+
+            int slot = Engine.TickCount % FrameCount;
+            int probes = AskPlaces(slot, null, watchedCount);
+            // CSProbe reads only these two of the frame
+            *_frames[slot].WritePtr<Frame>() = new Frame { ProbeCount = (uint)probes, OceanData = ocean.SurfDataSrv };
+
+            list.SetComputeRootSignature(Engine.Device.GlobalRootSignature);
+            _shader.SetPushConstant("Frame", _frames[slot].SrvIndex);
+            _shader.SetPushConstant("Places", _places[slot].SrvIndex);
+            _shader.SetPushConstant("ProbeUAV", _probe.UavIndex);
+            PixMarker.Begin(list, "Sea probe");
+            DispatchProbe(list, probes);
+            CopyAnswers(list, slot, probes);
+            PixMarker.End(list);
+
+            _serverSlot = slot;
+            ComputeFrame.AfterCompletion(_answersOnServer ??= () =>
+            {
+                TakeAnswers(_serverSlot);
+                Water.TraceServer();
+            });
         }
 
         // RenderTexture2D.Dispose hides Texture.Dispose: wrapped, DeferDispose releases its descriptors too
