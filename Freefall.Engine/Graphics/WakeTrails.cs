@@ -58,6 +58,8 @@ namespace Freefall.Graphics
         /// </summary>
         public void Place(ReadOnlySpan<CollarPoint> points, bool sea)
         {
+            // A wake is only seen: a dedicated server keeps none (nothing there ages or drops its points)
+            if (!Engine.IsClient) return;
             Collar = true;
             HasHead = Emitting = false;
             if (Points.Length < points.Length)
@@ -105,6 +107,9 @@ namespace Freefall.Graphics
         /// </summary>
         public void Lay(Vector3 at, Vector3 forward, float strength, Vector2 drift, bool sea)
         {
+            // Only PrepareFrame, which only drawing calls, ages and drops the points: on a dedicated server a sailing
+            // ship's wake would add a point every Spacing metres for as long as it sails
+            if (!Engine.IsClient) return;
             var dir = new Vector2(forward.X, forward.Z);
             float l = dir.Length();
             dir = l > 1e-4f ? dir / l : new Vector2(1f, 0f);
@@ -180,7 +185,8 @@ namespace Freefall.Graphics
         public static WakeTrail Create()
         {
             var trail = new WakeTrail();
-            _trails.Add(trail);
+            // A dedicated server hands out a trail that is never kept: released ones would stay in the list for good
+            if (Engine.IsClient) _trails.Add(trail);
             return trail;
         }
 
