@@ -33,19 +33,27 @@ struct WindBranch
 #define WIND_MAX_LEVELS 4              // the builders keep three levels of branch under the trunk
 
 // Sway rate (Hz at 5 m/s) = WIND_BRANCH_HZ x radius / length^2: a limb 0.2 m thick and 8 m long 0.4 Hz, a branch
-// 6 cm and 3 m 0.8 Hz, a twig 3 cm and 1.5 m 1.7 Hz
+// 6 cm and 3 m 0.8 Hz, a twig 3 cm and 1.5 m 1.7 Hz; no faster than 1.8 Hz (3 Hz shook a bush's twigs)
 #define WIND_BRANCH_HZ 100.0
 #define WIND_BRANCH_HZ_MIN 0.3
-#define WIND_BRANCH_HZ_MAX 3.0
-// Bend at full wind (radians) = WIND_BRANCH_FLEX x length^1.5 / radius^2: the limb above 0.015, the branch 0.035,
-// the twig 0.05 (half the first values, which read as exaggerated: user, 2026-12-04)
-#define WIND_BRANCH_FLEX 2.5e-5
-#define WIND_BRANCH_FLEX_MAX 0.1
-// A card about its stem: turned along its length (the spray flips, catching the light) and nodding across it
-#define WIND_CARD_HZ_MIN 1.5
-#define WIND_CARD_HZ_MAX 2.8
-#define WIND_CARD_TURN 0.1             // radians at full wind
-#define WIND_CARD_CALM 0.015           // radians in a calm
+#define WIND_BRANCH_HZ_MAX 1.8
+// Bend at full wind (radians) = WIND_BRANCH_FLEX x length^1.5 / radius^2: the limb above 0.007, the branch 0.016,
+// the twig 0.021. A fifth of the first values: half of them still read as overtuned ("still a bit overtuned imho",
+// the user, 2026-12-04), a third then "make the branches sway 30% less". Keep treegen.py _FLEX and _FLEX_MAX in step
+// (the colliders are cut by the same bend).
+#define WIND_BRANCH_FLEX 1.12e-5
+#define WIND_BRANCH_FLEX_MAX 0.042
+// A card about its stem: turned along its length (the spray flips, catching the light) and nodding across it, slowly
+// (1.5-2.8 Hz read as rough). The turn fades with a vertex's distance from the stem past WIND_CARD_REACH, so a long
+// card bends instead of swinging whole: a veil or a willow's curtain hangs several metres under the stem it shares
+// with its chain, and turned whole its hem swung half a metre at the cards' rate ("they jiggle like crazy", the great
+// elfwoods' veils). Its far end now moves no further than a card WIND_CARD_REACH long would; the chain's slow sway
+// is its branch's.
+#define WIND_CARD_HZ_MIN 0.8
+#define WIND_CARD_HZ_MAX 1.6
+#define WIND_CARD_TURN 0.078           // radians at full wind ("increase the leaf flutter by 30%", from 0.06)
+#define WIND_CARD_CALM 0.013           // radians in a calm
+#define WIND_CARD_REACH 0.6            // metres
 
 // The phase per Hz: WindPhase turns 1.4 rad/s at 5 m/s
 #define WIND_PHASE_PER_HZ (6.2831853 / 1.4)
@@ -149,8 +157,12 @@ float3 TreeWindLocal(MeshPartEntry part, uint vertexID, float3 pos, TreeWindFram
 
     precise float3 p = pos;
     float3 o = pos - stem;
-    if (dot(o, o) > 1e-8)
-        p = stem + WindRotate(o, CardTurn(stem, WindOctDecode(packed >> 12), f));
+    float d2 = dot(o, o);
+    if (d2 > 1e-8)
+    {
+        float fade = min(1.0, WIND_CARD_REACH * rsqrt(d2));      // a long card bends (WIND_CARD_REACH)
+        p = stem + WindRotate(o, CardTurn(stem, WindOctDecode(packed >> 12), f) * fade);
+    }
 
     uint b = packed & WIND_NO_BRANCH;
     if (b != WIND_NO_BRANCH)
