@@ -238,13 +238,18 @@ namespace Freefall.Net
             }
         }
 
-        /// <summary>A player joined: every water's ice as the server has it now.</summary>
-        public static void SendIceTable(NetPlayer player)
+        /// <summary>A player joined: every water's ice as the server has it now. Returns how many waters and how many have ice.</summary>
+        public static (int Waters, int Frozen) SendIceTable(NetPlayer player)
         {
             _iceBatch.Clear();
+            int frozen = 0;
             foreach (var water in ComponentCache<WaterBody>.All)
+            {
                 _iceBatch.Add((water.NetId, water.RawIce));
+                if (water.RawIce > 0f) frozen++;
+            }
             SendIceBatch(player);
+            return (_iceBatch.Count, frozen);
         }
 
         private static void SendIceBatch(NetPlayer? to)
@@ -347,7 +352,17 @@ namespace Freefall.Net
             if (Net.Role != NetRole.Client) return;
             foreach (var (id, ice) in _iceReceived) _ice[id] = ice;
             _iceDirty = true;
+            if (_iceMessages++ == 0)
+            {
+                int frozen = 0, found = 0;
+                foreach (var (_, ice) in _iceReceived) if (ice > 0f) frozen++;
+                foreach (var water in ComponentCache<WaterBody>.All) if (_ice.ContainsKey(water.NetId)) found++;
+                Debug.LogAlways($"[Net] The server's ice: {_iceReceived.Count} waters, {frozen} with ice; {found} of the " +
+                                $"{ComponentCache<WaterBody>.All.Count} waters here found by their id");
+            }
         }
+
+        private static int _iceMessages;
 
         /// <summary>Net.Poll on a client, every tick: the clock's rate and the waves steered to the server's, its ice applied.</summary>
         public static void ClientTick()

@@ -556,9 +556,10 @@ namespace Freefall.Net
                 if (other != from) Send(from, new PlayerJoinedMessage { Id = other.Id, Name = other.Name });
             Send(from, new JoinedMessage { Players = _players.Count });
             SendToAll(new PlayerJoinedMessage { Id = from.Id, Name = from.Name }, except: from);
-            NetWorld.SendIceTable(from);
+            var (waters, frozen) = NetWorld.SendIceTable(from);
             Debug.LogAlways($"[Net] {from} joined from {from.EndPoint} after {joinSeconds:0.0} s, world fingerprint " +
-                            $"{(theirs.Total == mine.Total ? "equal" : "different")} ({_players.Count} players)");
+                            $"{(theirs.Total == mine.Total ? "equal" : "different")}, sent the ice of {waters} waters ({frozen} with ice) " +
+                            $"({_players.Count} players)");
             Raise(PlayerJoined, from);
         }
 
