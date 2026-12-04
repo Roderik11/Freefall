@@ -117,7 +117,9 @@ namespace Freefall.Editor
         /// scene's file) and import the file, so its artifact and the loaded SceneAsset hold what was written. A new
         /// file becomes an asset here. The saved scene becomes the current one. Scenes live inside Assets.
         /// </summary>
-        public SceneAsset SaveScene(string? path = null)
+        /// <param name="keyPcgCache">The scene's PCG cache file keyed again for the scene as saved (PCGCache.SceneSaved), so a
+        /// publish after the save packs it. Off for the save before Play, whose load keys the file itself.</param>
+        public SceneAsset SaveScene(string? path = null, bool keyPcgCache = true)
         {
             if (Engine.Project == null) throw new InvalidOperationException("No project is open");
 
@@ -135,6 +137,7 @@ namespace Freefall.Editor
 
             CurrentScene = FindScene(fullPath)
                 ?? throw new InvalidOperationException($"'{relative}' was saved but the asset database did not register it");
+            if (keyPcgCache) Freefall.PCG.PCGCache.SceneSaved(CurrentScene, EntityManager.Entities);
             return CurrentScene;
         }
 
@@ -169,7 +172,7 @@ namespace Freefall.Editor
 
             if (saveScene)
             {
-                SaveScene();
+                SaveScene(keyPcgCache: false);   // the play load reads the saved file and keys the PCG cache itself
                 _playSnapshot = null;
             }
             else

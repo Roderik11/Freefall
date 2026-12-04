@@ -51,8 +51,9 @@ namespace Freefall.PCG
     /// </list>
     /// <para>Only a run that went entirely through the world cells is kept (<see cref="PCGComponent.Cells"/> on, no sink of
     /// its own, nothing under its output but the live placements, no node that threw); the rest run in every load. The
-    /// cache is read and written by loads alone (a file load, Play and Stop alike): edits in the editor regenerate as
-    /// before, and the next load finds by the keys what they changed. What a key cannot see would be put back stale: engine
+    /// cache is read and written by loads (a file load, Play and Stop alike): edits in the editor regenerate as before, and
+    /// the next load finds by the keys what they changed. A save in the editor keys the file again for the scene as saved
+    /// (<see cref="SceneSaved"/>), so a publish after it still packs the file. What a key cannot see would be put back stale: engine
     /// code outside the PCG and Graph namespaces (raise <see cref="Version"/>), or a project node reading an entity with no
     /// reach or farther away than the paddings. Ground that bakes differently from load to load (Brook Crag's heights,
     /// 2026-12-03) only costs the gain: its generators run every time. <see cref="EngineSettings.PcgCache"/> switches it off;
@@ -130,6 +131,12 @@ namespace Freefall.PCG
         private static Env? s_env;
         private static byte[]? s_yaml;
         private static bool s_listening;
+        // The last editor load's saved entities, their items and reach, by its file: a save of the scene keys from them
+        // (SceneSaved). Kept past the load's end
+        private static (string Path, Dictionary<ulong, Reached> Items)? s_reachAtLoad;
+
+        /// <summary>A saved entity as a load's surroundings found it: its item's hash and where it reaches.</summary>
+        private readonly record struct Reached(ulong Item, Reach.Box Box);
 
         // For the load's summary
         private static int s_restored, s_ran, s_kept, s_missed, s_dropped;
@@ -241,6 +248,7 @@ namespace Freefall.PCG
                 scene.Add(s_yaml!);
                 s_sceneHash = scene.Finish64();
                 s_env = Env.Build(s_yaml!, entities);
+                s_reachAtLoad = (s_path!, s_env.Items);
             }
             catch (Exception ex)
             {
@@ -1004,13 +1012,9 @@ namespace Freefall.PCG
         // Why a generator with an entry of an earlier load ran: which parts of its key changed
         private static void NoteChange(in Parts was, in Parts now)
         {
-            var why = new List<string>(4);
-            if (was.Own != now.Own) why.Add("itself");
-            if (was.Code != now.Code) why.Add("code");
-            if (was.Env != now.Env) why.Add("surroundings");
-            if (was.Ground != now.Ground) why.Add("ground");
-            if (was.Reads != now.Reads) why.Add("what it reads");
-            string key = why.Count == 0 ? "nothing (?)" : string.Join("+", why);
+            string? before = Changed(was, now);
+            string key = was.Reads == now.Reads ? before ?? "nothing (?)"
+                       : before == null ? "what it reads" : before + "+what it reads";
             s_changed[key] = s_changed.GetValueOrDefault(key) + 1;
         }
 
@@ -1030,7 +1034,14 @@ namespace Freefall.PCG
             private readonly List<(Vector2 Origin, Vector2 Size, int Resolution, TerrainPages Pages, ulong[] PageHashes)> _terrains = new();
             private bool _pagesStale;
 
-            public static Env Build(byte[] yaml, List<Entity> entities)
+            /// <summary>Each saved entity's item and reach as this Env found them (by UID): a load's, for its scene's saves.</summary>
+            public readonly Dictionary<ulong, Reached> Items = new();
+
+            /// <param name="atLoad">At a save: the items and reach the scene's last load found (<see cref="Items"/>). An
+            /// entity whose item is the same keeps the load's reach, since what stands below it may be built after a load
+            /// works out its keys (Brook Crag's pads and streets build their meshes once the heights are in) and a save
+            /// must key as the next load will; one that changed reaches both where it did and where it does now.</param>
+            public static Env Build(byte[] yaml, IReadOnlyList<Entity> entities, Dictionary<ulong, Reached>? atLoad = null)
             {
                 var sw = Stopwatch.StartNew();
                 var env = new Env();
@@ -1048,7 +1059,29 @@ namespace Freefall.PCG
                     long r0 = Stopwatch.GetTimestamp();
                     var box = reach.Of(entity.Transform);
                     env.ReachMs += Stopwatch.GetElapsedTime(r0).TotalMilliseconds;
-                    if (!box.Any) continue;   // the sun, the sky, managers: nothing of theirs stands anywhere
+                    // The sun, the sky, managers: nothing of theirs stands anywhere. A load notes one by its documents alone
+                    // (their code and assets are in no key and must not be in the stamp), for a save that finds it reaching
+                    // somewhere: unchanged, it reaches nowhere for the next load either
+                    Reached before = default;
+                    bool known = false;
+                    if (atLoad == null)
+                    {
+                        if (!box.Any)
+                        {
+                            env.Items[uid] = new Reached(DocumentsHash(yaml, start, length), box);
+                            continue;
+                        }
+                    }
+                    else
+                    {
+                        known = atLoad.TryGetValue(uid, out before);
+                        if (known && !before.Box.Any)
+                        {
+                            if (DocumentsHash(yaml, start, length) == before.Item) continue;
+                            known = false;   // changed since: where it reaches now
+                        }
+                        if (!box.Any && !known) continue;
+                    }
 
                     // Its documents but a generator's own (a neighbour reads what a generator puts out through ReadsOf, and
                     // only if it sees it: a wood's seed changes nothing round it). Its spline and stamps stay: a neighbour
@@ -1067,7 +1100,15 @@ namespace Freefall.PCG
                     h.Add(code);
                     env.ItemsMs += Stopwatch.GetElapsedTime(a0).TotalMilliseconds;
                     ulong item = h.Finish64();
-                    s_trace?.Append($"item {uid} '{entity.Name}' {item:x16} code {code:x16} {(box.Global ? "global" : $"{box.Min} {box.Max}")}\n");
+                    if (known)
+                    {
+                        if (before.Item == item) box = before.Box;
+                        else box.Add(before.Box);
+                    }
+                    env.Items[uid] = new Reached(item, box);
+                    if (!box.Any) continue;
+                    s_trace?.Append($"item {uid} '{entity.Name}' {item:x16} code {code:x16} {(box.Global ? "global" : $"{box.Min} {box.Max}")}" +
+                                    (known ? before.Item == item ? " (the load's reach)" : " (changed: the load's reach and its own)" : "") + "\n");
 
                     if (box.Global) { env._global = (env._global.Sum + item, env._global.Count + 1); continue; }
                     var (x0, z0) = CellOf(box.Min);
@@ -1127,6 +1168,14 @@ namespace Freefall.PCG
             }
 
             private static (int, int) CellOf(Vector2 p) => ((int)MathF.Floor(p.X / CellSize), (int)MathF.Floor(p.Y / CellSize));
+
+            // An entity's documents as the file has them, nothing they reference (for one that reaches nowhere)
+            private static ulong DocumentsHash(byte[] yaml, int start, int length)
+            {
+                var h = Hasher.Start();
+                h.Add(new ReadOnlySpan<byte>(yaml, start, length));
+                return h.Finish64();
+            }
 
             /// <summary>The scene file's entities that reach an area (or all of them when it has none): one key.</summary>
             public Key Around(bool bounded, Vector2 min, Vector2 max)
@@ -1447,6 +1496,11 @@ namespace Freefall.PCG
 
             /// <summary>Whether the asset is edited in memory and not saved.</summary>
             public bool IsDirty(string guid) => _dirty.Contains(guid);
+
+            /// <summary>Whether its version carries this instance's own number (<see cref="Own"/>): it, or the asset its meta
+            /// is of, is edited and not saved. Never a terrain, which counts by its pages.</summary>
+            public bool IsUnsaved(string guid) =>
+                References(guid, out var meta) is not null && meta != null && (_dirty.Contains(guid) || _dirty.Contains(meta.Guid));
 
             /// <summary>The GUIDs of the loaded assets edited in memory and not saved: their files are not what a run reads.</summary>
             public static HashSet<string> DirtyNow() => Engine.Assets?.DirtyGuids() ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -2031,7 +2085,7 @@ namespace Freefall.PCG
 
             var scene = Hasher.Start();
             scene.Add(sceneYaml);
-            if (scene.Finish64() != stamp.Scene) return "the scene was saved, or last loaded unsaved (Play, Stop), after its last load";
+            if (scene.Finish64() != stamp.Scene) return "the scene file changed after its last load or save in the editor (outside the editor, or saved during a load or in play)";
 
             var assets = new AssetVersions(AssetVersions.DirtyNow());
             foreach (var (guid, version) in stamp.Assets)
@@ -2047,6 +2101,134 @@ namespace Freefall.PCG
                 if (Code.VersionOf(type) != version) return $"the code of {name} changed after its last load";
             }
             return null;
+        }
+
+        // ── The scene saved ──
+
+        /// <summary>
+        /// The editor saved the open scene in edit mode: its cache file follows the file. A publish packs the cache only
+        /// while its stamp is the scene as saved, and the stamp was the last load's, so any save after a load left the whole
+        /// file out of the next build (2026-12-04: TestWorld saved a minute before a publish, and the game ran all 2,124
+        /// generators). Here every generator's parts are worked out again from the saved YAML and the entities as they
+        /// stand, as a load works them out before its runs; an entity whose item the scene's last load found the same
+        /// reaches where it reached then (Brook Crag's pads build their meshes after a load's keys, and their bigger reach
+        /// at a save dropped 27 entries on every save). An entry whose own, code, surroundings and ground parts still
+        /// match stays (what a reader reads, the next load or the game works out in its turn), the rest go, and the stamp
+        /// becomes the saved file's. The next load runs what went, as it would have anyway, and a build only that. Main
+        /// thread, no load running; the file is read and written again on a worker (<see cref="WaitForWrite"/>).
+        /// </summary>
+        public static void SceneSaved(SceneAsset? scene, IReadOnlyList<Entity> entities)
+        {
+            // In play the entities are the game's; during a load its own keys come at its end
+            if (!Enabled || !Engine.HostedByEditor || !Engine.IsEditor) return;
+            if (scene?.Yaml == null || string.IsNullOrEmpty(scene.Guid)) return;
+            if (s_active || s_reading != null || SceneManager.Loading is { IsDone: false }) return;
+            var path = PathOf(scene.Guid);
+            WaitForWrite();
+            Stamp? old;
+            try { old = ReadStamp(path); }
+            catch (Exception ex) { Debug.LogWarning("PCGCache", $"Reading '{path}' failed: {ex.Message}"); return; }
+            if (old == null) return;   // never loaded in the editor: its first load keys it
+
+            var sw = Stopwatch.StartNew();
+            var parts = new Dictionary<ulong, Parts>();
+            Stamp stamp;
+            string? trace = null;
+            // The reach the last load found, if it was of this scene: what is built after a load's keys must not count
+            var atLoad = s_reachAtLoad is { } last && string.Equals(last.Path, path, StringComparison.OrdinalIgnoreCase) ? last.Items : null;
+            try
+            {
+                s_trace = Trace ? new StringBuilder() : null;
+                s_env = Env.Build(scene.Yaml, entities, atLoad);
+                foreach (var c in ComponentCache<PCGComponent>.All)
+                    if (!c.IsDestroyed && c.Entity is { IsBeingDestroyed: false } && Compute(c) is { } p) parts[c.UID] = p;
+                stamp = StampOfSave(scene.Yaml);
+                trace = s_trace?.ToString();
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("PCGCache", $"'{scene.Name}' saved: its keys could not be worked out, the cache file stays as it was ({ex.Message})");
+                return;
+            }
+            finally { Reset(); }
+            double keysMs = sw.Elapsed.TotalMilliseconds;
+            if (trace != null)
+            {
+                try { File.WriteAllText(Path.ChangeExtension(path, ".save.trace.txt"), trace); }
+                catch (IOException) { }
+            }
+
+            string name = scene.Name;
+            var before = s_writing;
+            s_writing = Task.Run(() =>
+            {
+                before?.Wait();
+                try
+                {
+                    var (fileStamp, entries) = Read(path);
+                    if (fileStamp == null || entries == null) return;
+                    var kept = new List<Entry>(entries.Count);
+                    var changes = new Dictionary<string, int>();
+                    foreach (var e in entries.Values)
+                    {
+                        string? change = parts.TryGetValue(e.Uid, out var now) ? Changed(e.Parts, now) : "gone";
+                        if (change == null) kept.Add(e);
+                        else changes[change] = changes.GetValueOrDefault(change) + 1;
+                    }
+                    if (kept.Count == entries.Count && SameStamp(stamp, fileStamp))
+                    {
+                        Debug.LogAlways($"[PCGCache] '{name}' saved: all {kept.Count:N0} entries hold, file unchanged (keys {keysMs:F0} ms)");
+                        return;
+                    }
+                    var w = Stopwatch.StartNew();
+                    Write(path, stamp, kept);
+                    s_lastWriteMs = w.Elapsed.TotalMilliseconds;
+                    Debug.LogAlways($"[PCGCache] '{name}' saved: {kept.Count:N0} of {entries.Count:N0} entries hold" +
+                                    (changes.Count > 0 ? " (dropped for a change of " + string.Join(", ", ToList(changes)) + ")" : "") +
+                                    $", stamped with the saved scene (keys {keysMs:F0} ms, file written in {s_lastWriteMs:F0} ms)");
+                }
+                catch (Exception ex) { Debug.LogWarning("PCGCache", $"Writing '{path}' after the save failed: {ex.Message}"); }
+            });
+        }
+
+        // Which of the parts known before a run differ ("itself+surroundings"), or null when none does
+        private static string? Changed(in Parts was, in Parts now)
+        {
+            var why = new List<string>(4);
+            if (was.Own != now.Own) why.Add("itself");
+            if (was.Code != now.Code) why.Add("code");
+            if (was.Env != now.Env) why.Add("surroundings");
+            if (was.Ground != now.Ground) why.Add("ground");
+            return why.Count == 0 ? null : string.Join("+", why);
+        }
+
+        // The stamp of a file keyed again at a save, as a load's (StampOfLoad) but for the readers' turns, which a save
+        // does not go through: the saved YAML, the asset and code versions the keys used as they are now, and the prefabs
+        // the generators placed (what a reader reads, PrefabHash; a published game takes their versions from here, and a
+        // reader whose prefab is missing runs). None edited and not saved: no publish could match it, and the entries
+        // that used one went with it. Nothing carried over from the file's old stamp, which would keep what no key uses
+        // any more checked at every publish until the next load
+        private static Stamp StampOfSave(byte[] yaml)
+        {
+            var scene = Hasher.Start();
+            scene.Add(yaml);
+            var stamp = new Stamp { Scene = scene.Finish64() };
+            var assets = s_env!.Assets;
+            foreach (var o in WorldCells.Owners)
+            {
+                if (o.Component is not PCGComponent) continue;
+                foreach (var kind in o.Kinds)
+                    if (kind.Prefab?.Guid is { Length: > 0 } guid) assets.VersionOf(guid);
+                foreach (var e in o.Live)
+                    if (e?.Prefab?.Guid is { Length: > 0 } guid) assets.VersionOf(guid);
+            }
+            foreach (var (guid, version) in assets.Known)
+                if (!assets.IsUnsaved(guid)) stamp.Assets.Add((guid.ToLowerInvariant(), version));
+            foreach (var (type, version) in s_codeUsed)
+                stamp.Code.Add((type.FullName ?? type.Name, version));
+            stamp.Assets.Sort((a, b) => string.CompareOrdinal(a.Guid, b.Guid));
+            stamp.Code.Sort((a, b) => string.CompareOrdinal(a.Type, b.Type));
+            return stamp;
         }
     }
 }
