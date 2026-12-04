@@ -257,7 +257,55 @@ namespace Freefall.Components
             MessageDispatcher.AddListener(EngineMsg.SplineChanged, OnSplineChanged);
             RiverMouths.SeaLevelChanged += OnSeaLevelChanged;
             Transform?.OnChanged += OnSeaLevelChanged;   // moved: its mouth is somewhere else
+
+            // A dedicated server builds the surfaces of a load's waters in its waiting step, slice by slice, with the world
+            // paused and the heights final: the first tick after TestWorld's load built all 99 at once (17-19 s of a Debug
+            // server's tick, the world cells' measurement of 2026-12-04)
+            if (!Engine.IsClient && SceneManager.Loading is { IsDone: false } load)
+            {
+                s_owedSurfaces.Add(this);
+                if (s_owedLoad != load)
+                {
+                    s_owedLoad = load;
+                    load.WaitFor(BuildOwedSurfaces, "Water surfaces");
+                }
+            }
         }
+
+        private static readonly List<WaterBody> s_owedSurfaces = new();
+        private static SceneLoad? s_owedLoad;
+
+        // The owed surfaces until the slice's deadline (a Stopwatch timestamp); true once none is left. One left over (a
+        // load that ended first) is built by its first StepMain, as on a client
+        private static bool BuildOwedSurfaces(long deadline)
+        {
+            while (s_owedSurfaces.Count > 0)
+            {
+                var water = s_owedSurfaces[^1];
+                s_owedSurfaces.RemoveAt(s_owedSurfaces.Count - 1);
+                if (!water.IsDestroyed && water.Enabled && water._meshDirty && water.Entity != null)
+                {
+                    long started = System.Diagnostics.Stopwatch.GetTimestamp();
+                    water._spline ??= water.Entity.GetComponent<Spline>();
+                    water.RebuildMesh();
+                    double ms = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+                    s_owedBuilt++;
+                    s_owedMs += ms;
+                    if (ms > s_owedLongest) (s_owedLongest, s_owedLongestName) = (ms, water.Entity.Name);
+                }
+                if (s_owedSurfaces.Count > 0 && System.Diagnostics.Stopwatch.GetTimestamp() >= deadline) return false;
+            }
+            if (s_owedBuilt > 0)
+                Debug.LogAlways($"[WaterBody] {s_owedBuilt} surfaces built in the load in {s_owedMs:0} ms, the longest " +
+                                $"'{s_owedLongestName}' {s_owedLongest:0} ms");
+            s_owedLoad = null;
+            (s_owedBuilt, s_owedMs, s_owedLongest, s_owedLongestName) = (0, 0, 0, null);
+            return true;
+        }
+
+        private static int s_owedBuilt;
+        private static double s_owedMs, s_owedLongest;
+        private static string? s_owedLongestName;
 
         // A river that meets the sea ends at the sea's level: at a new one its surface is built again
         private void OnSeaLevelChanged()
@@ -331,6 +379,13 @@ namespace Freefall.Components
         public float Ice => Weather.ShownIce(_ice);
 
         /// <summary>
+        /// The ice collider as it follows the ice, for diagnostics: the ice level its holes are cut for (−1 before its field
+        /// is made: in play only, once the shore field is), the cells that carry a walker there, and whether it is in the
+        /// scene (only while a cell holds).
+        /// </summary>
+        internal (float Level, int Holding, bool InScene) IceCollider => (_iceField != null ? _iceLevel : -1f, _iceHolding, _iceInScene);
+
+        /// <summary>
         /// A frame of this water, from Graphics.WaterBodySystem (main thread, editor and play): the surface built again
         /// when it changed, the shore field taken when its worker is done, the ice stepped once per weather update, and
         /// its draw kept up (registered again only when it changed, the instance slot written when a value did).
@@ -401,6 +456,13 @@ namespace Freefall.Components
                 if (_iceFieldDirty) StartIceField();
                 TakeIceField();
                 if (_iceField != null) FollowIce(IceColliderLevel);
+            }
+
+            // A dedicated server draws no water: it keeps the surface, the shore field and the ice collider
+            if (!Engine.IsClient)
+            {
+                _drawDirty = _slotDirty = false;
+                return;
             }
 
             if (_drawDirty) Register();
@@ -738,7 +800,8 @@ namespace Freefall.Components
             _shore = task.IsCompletedSuccessfully ? task.Result : null;
             Engine.Device.DeferDispose(_shoreTexture);
             _shoreTexture = null;
-            if (_shore != null)
+            // The shader's copy; a dedicated server reads the field on the CPU only (the ice collider)
+            if (_shore != null && Engine.IsClient)
             {
                 var bytes = new byte[_shore.Share.Length * 4];
                 Buffer.BlockCopy(_shore.Share, 0, bytes, 0, bytes.Length);
@@ -1280,6 +1343,9 @@ namespace Freefall.Components
             _surfaceSteep = new float[verts.Count];
             _surfaceTriangles = ToInts(indices);
 
+            // What follows is the drawn surface, cut by the chunk grid: a dedicated server draws none
+            if (!Engine.IsClient) return null!;
+
             // A level outline (a lake's spline points all at the entity's height): the ear clipping cut by the chunk grid
             float low = float.MaxValue, high = float.MinValue;
             foreach (float h in heights) { low = MathF.Min(low, h); high = MathF.Max(high, h); }
@@ -1685,6 +1751,9 @@ namespace Freefall.Components
         private static Mesh BuildSurface(List<Vector3> verts, List<Vector3> normals, List<Vector2> uvs, List<uint> indices,
             List<MeshPart> parts)
         {
+            // A dedicated server draws no water: the surface's arrays (the ice, the shore field, Water.SurfaceAt) are made
+            // before this, so no GPU mesh
+            if (!Engine.IsClient) return null!;
             // water.fx displaces nothing: no push normals
             return RuntimeMesh.BuildMesh(verts, normals, uvs, indices, parts, "WaterBody_", boundsPerPart: true, pushNormals: false);
         }

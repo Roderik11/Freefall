@@ -31,6 +31,10 @@ namespace Freefall.Components
     /// not what time it is. Rain, snow and hail are not the preset's: the clouds make them where they are
     /// deep enough (<see cref="Graphics.Weather"/>), the preset's freezing level says which; walking out from
     /// under a shower stops it. Dust stays the preset's DustIntensity.
+    ///
+    /// The camera's place is <see cref="Graphics.Weather.Place"/>: on a dedicated server, which has no camera, the first
+    /// viewer. It runs there too (the wind by place, the sea and the climate map's cold are the world's), so it is no
+    /// client-only component; what it drives that only draws is not on a server (the emitters stay empty).
     /// </summary>
     [Icon("icon_sky.png")]
     [UpdateInEditor]
@@ -215,7 +219,7 @@ namespace Freefall.Components
         private void MakeWorld(bool first)
         {
             // The climate is sampled under a held preset too: the wind's heading and the sea's are always its
-            var place = Camera.Main?.Position ?? Vector3.Zero;
+            var place = Graphics.Weather.Place;   // the camera; on a server, which has none, the first viewer
             _climateSampled = Climate != null;
             Graphics.ClimateMap.Update(Climate);
             if (_climateSampled)
@@ -338,14 +342,14 @@ namespace Freefall.Components
                 // What is shown: the wind, the sea's wind and swell after held presets and zones; how much open sea lies
                 // round the camera (0 inland … 1 out at sea), which turns the wind from the land's to the sea's
                 wind = _current.WindStrength,
-                openSea = OceanRenderer.OpenSeaAround(Camera.Main?.Position.X ?? 0f, Camera.Main?.Position.Z ?? 0f),
+                openSea = OceanRenderer.OpenSeaAround(Graphics.Weather.Place.X, Graphics.Weather.Place.Z),
                 seaWind = _current.SeaWind,
                 swell = _current.Swell,
                 sea = Graphics.SeaState.Describe(),
                 zones,
                 // The biomes' climates where the camera is: the map's climates and their shares there, the freezing level
                 // of the place (m), and the shares the sky has gone over to so far (eased over PlaceSeconds)
-                places = Graphics.ClimateMap.Describe(Camera.Main?.Position ?? Vector3.Zero),
+                places = Graphics.ClimateMap.Describe(Graphics.Weather.Place),
                 sky = _placeCount > 0 ? _placeShares.AsSpan(0, _placeCount).ToArray() : null,
             };
         }
@@ -382,7 +386,7 @@ namespace Freefall.Components
             var generated = Graphics.Wind.GeneratedDirection;
             double seaHeading = _climateSampled ? Climate.State.SeaHeading : Math.Atan2(generated.Y, generated.X);
             Graphics.SeaState.Set(_current.SeaWind, seaHeading, _current.Swell, _climateSampled ? Climate.State.SwellTurn : 0f);
-            var camPos = Camera.Main?.Position ?? Vector3.Zero;
+            var camPos = Graphics.Weather.Place;
 
             // Every other emitter takes the share of it that its WeatherWind asks for (flames, smoke)
             Graphics.ParticleSystem.WeatherWind = DriveWind ? wind : Vector3.Zero;

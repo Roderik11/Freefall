@@ -409,9 +409,60 @@ namespace Freefall.Graphics
         /// Once per tick (Clouds.PrepareFrame, after the rain shafts are placed): read what the probe found a few frames
         /// ago, ease the camera's weather toward it, split it by the freezing level, and set the gusts.
         /// </summary>
-        public static unsafe void Update(Vector3 cameraPos, bool cloudsActive)
+        public static void Update(Vector3 cameraPos, bool cloudsActive)
         {
             if (_updatedTick == Engine.TickCount) return;
+            // The sun on the ground as the sky lit it last frame: through the air and the clouds round the camera
+            Step(cameraPos, cloudsActive, Daylight.SunIlluminance() * Daylight.SunHeight() / SunLux);
+        }
+
+        /// <summary>
+        /// Once per tick on a dedicated server (Graphics.UnseenWorldSystem), which prepares no clouds for a view and has no
+        /// camera: the weather at <paramref name="place"/> (<see cref="Place"/>) as a client without volumetric clouds has
+        /// it, the deck's rule over the clouds as a whole (Clouds.Settings: the climate's weather there, as
+        /// EnvironmentController blended it and the sky handed it on), split by the freezing level at the place's ground,
+        /// with the sun on that ground under a clear sky. What the waters' ice steps by (<see cref="StepIce"/> once per
+        /// update, <see cref="UpdatedTick"/>): until 2026-12-04 nothing stepped the weather on a server, so no lake froze
+        /// or thawed there.
+        /// </summary>
+        public static void UpdateWithoutView(Vector3 place)
+        {
+            if (_updatedTick == Engine.TickCount) return;
+            Step(place, cloudsActive: false, ClearSunOnGround(GroundUnder(place)));
+        }
+
+        /// <summary>
+        /// Where the weather of the moment is taken: the main camera on a client. A dedicated server has none, so the first
+        /// viewer (Vicinity.Viewers: every player is one), else the world's origin. Only what is one number for the world
+        /// is this place's (what falls and has lain of late, the gusts, the sky's blend of the climates); what is by place
+        /// stays by place: each water's cold (its climate's freezing level and standing ice), the snow that stands, the
+        /// wind each ship sails by.
+        /// </summary>
+        public static Vector3 Place
+        {
+            get
+            {
+                if (Engine.IsClient) return Components.Camera.Main?.Position ?? Vector3.Zero;
+                var viewers = Base.Vicinity.Viewers;
+                for (int i = 0; i < viewers.Count; i++)
+                    if (viewers[i] is { IsDestroyed: false } viewer) return viewer.WorldPosition;
+                return Vector3.Zero;
+            }
+        }
+
+        // The sun on level ground at a height under a clear sky, as Step counts it (1 = SunLux): the sun's light through the
+        // air on its way down (the atmosphere's CPU copy of its transmittance) at its height in the sky. No clouds' shade,
+        // which only a view's clouds measure
+        private static float ClearSunOnGround(float ground)
+        {
+            var toSun = Components.SkyboxRenderer.CurrentSunDirection;
+            if (toSun.Y <= 0f) return 0f;
+            var lux = Atmosphere.Settings.SunIlluminance * Atmosphere.TransmittanceToLight(ground, toSun);
+            return (0.2126f * lux.X + 0.7152f * lux.Y + 0.0722f * lux.Z) * toSun.Y / SunLux;
+        }
+
+        private static unsafe void Step(Vector3 cameraPos, bool cloudsActive, float sunOnGround)
+        {
             _updatedTick = Engine.TickCount;
             float dt = Math.Clamp((float)Base.Time.Delta, 0f, 0.1f);
             var s = Clouds.Settings;
@@ -468,7 +519,7 @@ namespace Freefall.Graphics
             float freezingHere = FreezingLevelAt(groundPlace);
             _groundShare = SnowShareAt(_ground, freezingHere);
             float rain = Precipitation * (1f - _groundShare), snow = Precipitation * _groundShare;
-            float sun = Math.Clamp(Daylight.SunIlluminance() * Daylight.SunHeight() / SunLux, 0f, 1.5f);
+            float sun = Math.Clamp(sunOnGround, 0f, 1.5f);
             _sun = sun;
             _dt = dt;
             float evaporation = (1f + 3f * sun + 0.2f * MathF.Min(Wind.Strength, 15f)) * (1f - MathF.Min(rain * 5f, 1f));
