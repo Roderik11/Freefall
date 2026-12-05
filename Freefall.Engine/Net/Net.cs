@@ -17,18 +17,23 @@ namespace Freefall.Net
     /// Messages are structs that write and read themselves (<see cref="INetMessage"/>), registered under an id: the engine
     /// keeps 0..99, game code uses 100 and up. Handlers run on the main thread in Engine.Tick, before the update.
     ///
-    /// The join (engine): Hello (protocol, build version, name: the connection request's data) → Welcome (player id, the
-    /// server's scene, the game hour, the sea) → the client loads that scene → Ready (its world fingerprint) → the server
-    /// checks it and raises <see cref="PlayerJoined"/>, tells the others and tells the newcomer about everyone. A wrong
-    /// protocol or build version is refused at the connect, a wrong fingerprint at Ready, with a reason the client logs.
-    /// The world's shared numbers (the clock, the sea, each water's ice) are kept in step by <see cref="NetWorld"/>.
+    /// The join (engine): Hello (protocol, build version, name, the account key: the connection request's data) → the key
+    /// checked on a worker (<see cref="Authenticate"/>) → Welcome (player id, account, the server's scene, the game hour, the
+    /// sea, the game's data: <see cref="Welcoming"/>) → the client loads that scene → Ready (its world fingerprint) → the
+    /// server checks it and raises <see cref="PlayerJoined"/>, tells the others and tells the newcomer about everyone. A
+    /// wrong protocol or build version is refused at the connect, a key that does not fit the name after it, a wrong
+    /// fingerprint at Ready, each with a reason the client logs. The world's shared numbers (the clock, the sea, each
+    /// water's ice) are kept in step by <see cref="NetWorld"/>.
     ///
     /// Main thread only: one writer serves every send.
     /// </summary>
     public static class Net
     {
-        /// <summary>The engine's join and world messages; a client and server of different protocols are refused at the connect.</summary>
-        public const int ProtocolVersion = 1;
+        /// <summary>
+        /// The engine's join and world messages; a client and server of different protocols are refused at the connect.
+        /// 2 (2026-12-05): the account key in the Hello, the account and the game's data in the Welcome, strings of any length.
+        /// </summary>
+        public const int ProtocolVersion = 2;
 
         /// <summary>UDP port of the game's traffic (the admin host is TCP 21730, localhost only).</summary>
         public const int DefaultPort = 21740;
@@ -112,6 +117,39 @@ namespace Freefall.Net
 
         /// <summary>The UDP port it listens on (server) or its own (client); 0 when not running.</summary>
         public static int Port => _manager?.LocalPort ?? 0;
+
+        // ── Accounts and the game's data at the join (SERVER_PLAN.md step 7) ──
+
+        /// <summary>
+        /// Server: checks a connection's account. Called once per Hello with the name it gave (trimmed, at most 32 chars) and
+        /// the key it sent (base64; empty from a game that has none), <b>on a worker thread</b> (a key's hash takes tens of
+        /// ms, never on the tick). Returns the account's id, or a refusal the client is told (its <see cref="Disconnected"/>
+        /// reason). An exception refuses the connection too. Unset (the editor, a server without a store): every name is let
+        /// in with account 0. The dedicated server sets it from its store.
+        /// </summary>
+        public static Func<string, string, (long Account, string? Refusal)>? Authenticate { get; set; }
+
+        /// <summary>
+        /// Server, main thread: a connection's Hello was accepted (its account checked) and its Welcome is about to go out.
+        /// Game code returns the data that rides in the Welcome (the character, as text), or null for none. An exception
+        /// refuses the connection with its message.
+        /// </summary>
+        public static Func<NetPlayer, string?>? Welcoming { get; set; }
+
+        /// <summary>
+        /// Client: the game data that came with the Welcome (null before it, or none sent). Read by game code while the
+        /// server's scene loads (PlayerSave's Early). Kept until the next <see cref="Connect"/> or <see cref="Stop"/>.
+        /// </summary>
+        public static string? WelcomeData { get; private set; }
+
+        /// <summary>The file in <see cref="Engine.UserFolder"/> that holds this PC's account key: made on the first join, sent with every Hello.</summary>
+        public const string AccountKeyFile = "account.key";
+
+        // A key kept for the process when there is no user folder to keep it in (the editor)
+        private static string? _keyInMemory;
+
+        // Server: accounts checked on workers, taken up on the main thread in Poll
+        private static readonly System.Collections.Concurrent.ConcurrentQueue<(NetPlayer Player, long Account, string? Refusal)> _checked = new();
 
         private static NetManager? _manager;
         private static readonly Listener _listener = new();
@@ -233,17 +271,21 @@ namespace Freefall.Net
         // ── Starting ──
 
         /// <summary>
-        /// Server: listen for players on this UDP port (all addresses). The process must be a dedicated server
+        /// Server: listen for players on this UDP port, on every address or the one IPv4 address given (127.0.0.1: players
+        /// on this PC only, no firewall question for a test server). The process must be a dedicated server
         /// (<see cref="Engine.InitializeServer"/>). False when the port is taken.
         /// </summary>
-        public static bool Listen(int port = DefaultPort)
+        public static bool Listen(int port = DefaultPort, string? address = null)
         {
             if (_manager != null) throw new InvalidOperationException("The network is started already");
             Role = NetRole.Server;
             _manager = NewManager();
-            if (!_manager.Start(port))
+            bool started = address == null
+                ? _manager.Start(port)
+                : _manager.Start(IPAddress.Parse(address), IPAddress.IPv6None, port);
+            if (!started)
             {
-                Debug.LogError("[Net]", $"Could not listen on UDP port {port} (taken by another server?)");
+                Debug.LogError("[Net]", $"Could not listen on UDP {address ?? "port"} {port} (taken by another server?)");
                 _manager = null;
                 Role = NetRole.Offline;
                 return false;
@@ -252,7 +294,8 @@ namespace Freefall.Net
             SceneManager.LoadStarted += OnServerLoadStarted;
             SceneManager.Ready += OnServerLoadReady;
             if (SceneManager.Current != null && !SceneManager.IsLoading) TakeServerFingerprint();
-            Debug.LogAlways($"[Net] Listening on UDP {_manager.LocalPort} (protocol {ProtocolVersion}, build {Engine.BuildVersion ?? "none"})");
+            Debug.LogAlways($"[Net] Listening on UDP {(address != null ? address + ":" : "")}{_manager.LocalPort} (protocol {ProtocolVersion}, " +
+                            $"build {Engine.BuildVersion ?? "none"}, {(Authenticate != null ? "accounts checked" : "no accounts: any name, account 0")})");
             return true;
         }
 
@@ -262,7 +305,8 @@ namespace Freefall.Net
         /// the engine loads the server's scene itself once the welcome arrives (<see cref="JoinLoadStarted"/>), then reports its
         /// world fingerprint. <paramref name="latencyMs"/> and <paramref name="lossPercent"/> put a slow, lossy line between it and
         /// the server for tests (<see cref="NetSimRelay"/>: the round trip grows by the latency, and that share of the datagrams
-        /// is lost each way).
+        /// is lost each way). The Hello carries this PC's account key (<see cref="AccountKeyFile"/> in
+        /// <see cref="Engine.UserFolder"/>, made on the first join), which ties the name to this PC on a server with a store.
         /// </summary>
         public static void Connect(string host, int port, string name, int latencyMs = 0, int lossPercent = 0)
         {
@@ -270,9 +314,8 @@ namespace Freefall.Net
             Role = NetRole.Client;
             Engine.SetRoles(client: true, server: false);
             _name = string.IsNullOrWhiteSpace(name) ? "Player" : name.Trim();
-            _manager = NewManager();
-            _manager.Start();
-            RegisterEngineMessages();
+            WelcomeData = null;
+            string accountKey = AccountKey();
 
             _serverEndPoint = $"{host}:{port}";
             string toHost = host;
@@ -285,12 +328,22 @@ namespace Freefall.Net
                 (toHost, toPort) = ("127.0.0.1", _relay.Port);
             }
 
+            _manager = NewManager();
+            // A server on this PC (or the simulated line's relay) is reached from the loopback alone: no socket on the
+            // network, so no firewall question for a test copy of the game
+            if (string.Equals(toHost, "localhost", StringComparison.OrdinalIgnoreCase)) toHost = "127.0.0.1";
+            bool loopback = IPAddress.TryParse(toHost, out var literal) && IPAddress.IsLoopback(literal) && literal.AddressFamily == AddressFamily.InterNetwork;
+            if (loopback) _manager.Start(IPAddress.Loopback, IPAddress.IPv6None, 0);
+            else _manager.Start();
+            RegisterEngineMessages();
+
             // Hello: the connection request's data, so a wrong protocol or build is refused before anything else is sent
             _writer.Reset();
             _writer.Put(ConnectKey);
             _writer.Put(TestMismatch == "protocol" ? -ProtocolVersion : ProtocolVersion);
             _writer.Put(TestMismatch == "build" ? (Engine.BuildVersion ?? "") + "-test" : Engine.BuildVersion ?? "");
             _writer.Put(_name);
+            _writer.Put(accountKey);
             _server = _manager.Connect(toHost, toPort, _writer.Data);
             Debug.LogAlways($"[Net] Connecting to {_serverEndPoint} as {_name} (protocol {ProtocolVersion}, build {Engine.BuildVersion ?? "none"}" +
                             (_relay != null ? $", through a simulated line: +{latencyMs} ms round trip, {lossPercent} % lost each way (relay on UDP {_relay.Port})" : "") +
@@ -309,6 +362,8 @@ namespace Freefall.Net
             try { _manager.Stop(true); }
             catch (Exception e) { Debug.LogWarning("[Net]", $"Stopping: {e.Message}"); }
             _manager = null;
+            WelcomeData = null;
+            _checked.Clear();
             if (_relay != null)
             {
                 var (dropped, passed) = _relay.Counts;
@@ -322,6 +377,16 @@ namespace Freefall.Net
                 SceneManager.Ready -= OnServerLoadReady;
             }
             Debug.LogAlways($"[Net] Stopped ({_players.Count} players)");
+            // A server that stops lets every player leave as a disconnect does, so game code keeps what it keeps at a leave
+            // (the character into the store) before the host closes the store
+            if (Role == NetRole.Server)
+            {
+                foreach (var player in _players.ToArray())
+                {
+                    player.Peer = null;
+                    Raise(PlayerLeft, player);
+                }
+            }
             _players.Clear();
             _pending.Clear();
             _server = null;
@@ -361,6 +426,7 @@ namespace Freefall.Net
             using (_pollMarker.Auto())
             {
                 _manager.PollEvents();
+                if (Role == NetRole.Server) TakeCheckedAccounts();
                 if (Role == NetRole.Client) NetWorld.ClientTick();
             }
         }
@@ -441,7 +507,7 @@ namespace Freefall.Net
                 request.Reject();
                 return;
             }
-            string key, build, name;
+            string key, build, name, accountKey = "";
             int protocol;
             try
             {
@@ -449,6 +515,8 @@ namespace Freefall.Net
                 protocol = request.Data.GetInt();
                 build = request.Data.GetString();
                 name = request.Data.GetString();
+                // Protocol 2 on: this PC's account key (an older game has none, and is refused for its protocol below)
+                if (request.Data.AvailableBytes >= 2) accountKey = request.Data.GetString();
             }
             catch (Exception)
             {
@@ -479,6 +547,114 @@ namespace Freefall.Net
             peer.Tag = player;
             _pending.Add(player);
             Debug.LogAlways($"[Net] {name} connecting from {peer} as #{player.Id} (build {(build.Length > 0 ? build : "none")})");
+
+            // The account: checked on a worker (a key's hash takes tens of ms), taken up in Poll; welcomed after that
+            if (Authenticate is not { } authenticate)
+            {
+                player.Authenticated = true;
+                return;
+            }
+            var playerName = name;
+            Task.Run(() =>
+            {
+                (long Account, string? Refusal) result;
+                try { result = authenticate(playerName, accountKey); }
+                catch (Exception e)
+                {
+                    Debug.LogWarning("[Net]", $"Checking the account of {playerName} threw: {e}");
+                    result = (0, $"The server could not check the account {playerName} ({e.Message}): try again later");
+                }
+                _checked.Enqueue((player, result.Account, result.Refusal));
+            });
+        }
+
+        // Main thread (Poll): the accounts the workers checked. A refusal drops the connection with its reason; an account
+        // already in the game is refused too (one session per account: two would own the same items); the rest are welcomed
+        // once the server's scene is ready
+        private static void TakeCheckedAccounts()
+        {
+            while (_checked.TryDequeue(out var done))
+            {
+                var player = done.Player;
+                if (player.Peer == null || !_pending.Contains(player)) continue;   // left while its account was checked
+                string? refusal = done.Refusal, why = null;
+                if (refusal == null && done.Account != 0)
+                {
+                    var other = _players.Find(p => p.Account == done.Account) ?? _pending.Find(p => p != player && p.Account == done.Account);
+                    if (other != null)
+                    {
+                        refusal = $"{player.Name} is in the game already: one session per account";
+                        why = $" ({other} from {other.EndPoint})";
+                    }
+                }
+                if (refusal != null)
+                {
+                    Debug.LogAlways($"[Net] Refused {player} from {player.EndPoint}: {refusal}{why}");
+                    player.Peer.Disconnect(Reason(refusal));
+                    continue;
+                }
+                player.Account = done.Account;
+                player.Authenticated = true;
+                Debug.LogAlways($"[Net] {player} is account {done.Account}");
+                TryWelcome(player);
+            }
+        }
+
+        // Server: a connection gets its welcome once its account is checked, the connection is up and the scene is ready,
+        // whichever comes last; once per scene
+        private static void TryWelcome(NetPlayer player)
+        {
+            if (!player.Authenticated || player.Welcomed || !ServerReady) return;
+            if (player.Peer is not { ConnectionState: ConnectionState.Connected }) return;
+            Welcome(player);
+        }
+
+        /// <summary>
+        /// Client: this PC's account key, base64 of 32 random bytes, from <see cref="AccountKeyFile"/> in
+        /// <see cref="Engine.UserFolder"/>, made there on the first join. No user folder (the editor): one kept in memory for
+        /// the process, so the server will not know this player again. A file that is not a key is kept aside as
+        /// account.key.bad (never deleted: it may be somebody's account) and a new key made.
+        /// </summary>
+        private static string AccountKey()
+        {
+            static string NewKey() => Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+
+            if (string.IsNullOrEmpty(Engine.UserFolder))
+            {
+                if (_keyInMemory == null)
+                {
+                    _keyInMemory = NewKey();
+                    Debug.LogAlways("[Net] No user folder: this run's account key is kept in memory only, so a server will not know this player again");
+                }
+                return _keyInMemory;
+            }
+
+            var path = Path.Combine(Engine.UserFolder, AccountKeyFile);
+            try
+            {
+                if (File.Exists(path))
+                {
+                    var text = File.ReadAllText(path).Trim();
+                    Span<byte> bytes = stackalloc byte[64];
+                    if (Convert.TryFromBase64String(text, bytes, out int count) && count >= 16) return text;
+                    var aside = path + ".bad";
+                    File.Copy(path, aside, overwrite: true);
+                    Debug.LogWarning("[Net]", $"{path} holds no account key: kept aside as {aside}, a new key made (a server will take this PC for another player)");
+                }
+                var key = NewKey();
+                Directory.CreateDirectory(Engine.UserFolder);
+                var temp = path + ".tmp";
+                File.WriteAllText(temp, key);
+                File.Move(temp, path, overwrite: true);
+                Debug.LogAlways($"[Net] Made this PC's account key: {path}");
+                return key;
+            }
+            catch (Exception e)
+            {
+                // A folder that cannot be written: the key of this run, as in the editor
+                Debug.LogWarning("[Net]", $"The account key at {path} could not be read or made ({e.Message}): one is kept in memory for this run");
+                return _keyInMemory ??= NewKey();
+            }
         }
 
         private static byte[] Reason(string text)
@@ -495,8 +671,8 @@ namespace Freefall.Net
                 Debug.LogAlways($"[Net] Connected to {peer} (round trip {peer.RoundTripTime} ms): waiting for the welcome");
                 return;
             }
-            if (peer.Tag is NetPlayer player && ServerReady) Welcome(player);
-            // else: welcomed when the server's scene is ready (OnServerLoadReady)
+            if (peer.Tag is NetPlayer player) TryWelcome(player);
+            // else: welcomed when its account is checked or the server's scene is ready (OnServerLoadReady)
         }
 
         private static bool ServerReady => SceneManager.Current != null && !SceneManager.IsLoading && ServerFingerprint != null;
@@ -504,22 +680,46 @@ namespace Freefall.Net
         private static void Welcome(NetPlayer player)
         {
             var scene = SceneManager.Current!;
+
+            // The game's data for this player (its character), from game code; an exception refuses the connection
+            string? data = null;
+            if (Welcoming is { } welcoming)
+            {
+                try { data = welcoming(player); }
+                catch (Exception e)
+                {
+                    Debug.LogWarning("[Net]", $"Welcoming {player} threw: {e}");
+                    Debug.LogAlways($"[Net] Refused {player} from {player.EndPoint}: {e.Message}");
+                    player.Peer?.Disconnect(Reason(e.Message));
+                    return;
+                }
+            }
+
             var welcome = new WelcomeMessage
             {
                 PlayerId = player.Id,
+                Account = player.Account,
                 SceneGuid = scene.Guid ?? "",
                 SceneName = scene.Name ?? "",
                 Tick = Engine.TickCount,
                 TickRate = TickRate,
+                Data = data,
             };
             NetWorld.ReadState(ref welcome.World);
             Send(player, welcome);
-            Debug.LogAlways($"[Net] Welcomed {player}: {scene.Name}, game hour {GameClock.TimeOfDay:0.00} of day {GameClock.Day}");
+            player.Welcomed = true;
+            Debug.LogAlways($"[Net] Welcomed {player} (account {player.Account}): {scene.Name}, game hour {GameClock.TimeOfDay:0.00} of day {GameClock.Day}" +
+                            (data != null ? $", {DataSize(data)} of game data ({_writer.Length / 1024.0:0.#} KB sent)" : ""));
         }
+
+        // Exact, so the server's line and the client's can be compared
+        private static string DataSize(string data) => $"{data.Length:N0} chars";
 
         private static void OnServerLoadStarted(SceneLoad load)
         {
             ServerFingerprint = null;
+            // Those still joining get a welcome to the new scene once it is ready
+            foreach (var player in _pending) player.Welcomed = false;
             // Players in the old world cannot stay: they join again into the new one
             foreach (var player in _players.ToArray())
                 player.Peer?.Disconnect(Reason($"The server is loading another scene ({load.Name}): connect again when it is ready"));
@@ -529,8 +729,7 @@ namespace Freefall.Net
         {
             if (load.Error != null) return;
             TakeServerFingerprint();
-            foreach (var player in _pending)
-                if (player.Peer is { ConnectionState: ConnectionState.Connected }) Welcome(player);
+            foreach (var player in _pending.ToArray()) TryWelcome(player);
         }
 
         private static void TakeServerFingerprint()
@@ -580,7 +779,8 @@ namespace Freefall.Net
         private static void OnWelcome(NetPlayer? _, WelcomeMessage welcome)
         {
             if (Role != NetRole.Client) return;
-            Local = new NetPlayer(welcome.PlayerId, _name, true, _server);
+            Local = new NetPlayer(welcome.PlayerId, _name, true, _server) { Account = welcome.Account };
+            WelcomeData = welcome.Data;
             IsConnected = true;
             DisconnectReason = null;
             TickRate = welcome.TickRate > 0 ? welcome.TickRate : 60f;
@@ -589,8 +789,9 @@ namespace Freefall.Net
             NetWorld.Welcomed(welcome.World);
 
             var scene = Engine.Assets.LoadByGuid<Freefall.Assets.SceneAsset>(welcome.SceneGuid);
-            Debug.LogAlways($"[Net] Welcome as #{welcome.PlayerId} {_name}: the server runs {welcome.SceneName} ({welcome.SceneGuid}), " +
-                            $"game hour {welcome.World.Hours % 24.0:0.00}, tick {welcome.Tick} at {welcome.TickRate:0} Hz");
+            Debug.LogAlways($"[Net] Welcome as #{welcome.PlayerId} {_name} (account {welcome.Account}): the server runs {welcome.SceneName} ({welcome.SceneGuid}), " +
+                            $"game hour {welcome.World.Hours % 24.0:0.00}, tick {welcome.Tick} at {welcome.TickRate:0} Hz, " +
+                            (welcome.Data != null ? $"{DataSize(welcome.Data)} of game data" : "no game data"));
             if (scene == null)
             {
                 Leave($"The server's scene {welcome.SceneName} ({welcome.SceneGuid}) is not in this game's packs");
@@ -748,32 +949,42 @@ namespace Freefall.Net
             if (rate > 0) TickRate = rate;
         }
 
+        // One reliable message, fragmented by LiteNetLib (any size up to 65,535 fragments of about an MTU: tens of MB): a
+        // character of 200 KB crosses the loopback in about 0.2 s
         internal struct WelcomeMessage : INetMessage
         {
             public int PlayerId;
+            public long Account;
             public string SceneGuid, SceneName;
             public int Tick;
             public float TickRate;
             public NetWorld.State World;
+            /// <summary>The game's data (<see cref="Welcoming"/>), null for none.</summary>
+            public string? Data;
 
             public void Write(NetWriter w)
             {
                 w.Put(PlayerId);
+                w.Put(Account);
                 w.Put(SceneGuid);
                 w.Put(SceneName);
                 w.Put(Tick);
                 w.Put(TickRate);
                 World.Write(w);
+                w.Put(Data != null);
+                if (Data != null) w.Put(Data);
             }
 
             public void Read(NetReader r)
             {
                 PlayerId = r.GetInt();
+                Account = r.GetLong();
                 SceneGuid = r.GetString();
                 SceneName = r.GetString();
                 Tick = r.GetInt();
                 TickRate = r.GetFloat();
                 World.Read(r);
+                Data = r.GetBool() ? r.GetString() : null;
             }
         }
 

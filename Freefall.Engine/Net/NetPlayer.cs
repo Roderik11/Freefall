@@ -22,6 +22,13 @@ namespace Freefall.Net
 
         public string Name { get; }
 
+        /// <summary>
+        /// The account's id in the server's store (one account = one character). Server: every joined player's (and a
+        /// joining one's once its key was checked); client: its own (<see cref="Net.Local"/>) after the welcome, 0 for the
+        /// others. 0 where there is no store (the editor, a server started without one: <see cref="Net.Authenticate"/> unset).
+        /// </summary>
+        public long Account { get; internal set; }
+
         /// <summary>A client's own player.</summary>
         public bool IsLocal { get; }
 
@@ -59,6 +66,12 @@ namespace Freefall.Net
 
         /// <summary>Server: when it connected (a Stopwatch timestamp), for how long a join took.</summary>
         internal long ConnectedAt;
+
+        /// <summary>Server: its account key was checked (<see cref="Net.Authenticate"/>), or there is nothing to check.</summary>
+        internal bool Authenticated;
+
+        /// <summary>Server: its welcome went out for the scene the server runs now (cleared when the server loads another).</summary>
+        internal bool Welcomed;
 
         public override string ToString() => $"#{Id} {Name}";
     }

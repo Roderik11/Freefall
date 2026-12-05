@@ -24,7 +24,13 @@ namespace Freefall.Net
         public ulong GetULong() => Data.GetULong();
         public float GetFloat() => Data.GetFloat();
         public double GetDouble() => Data.GetDouble();
-        public string GetString() => Data.GetString();
+        /// <summary>A string written with <see cref="NetWriter.Put(string)"/>, of any length.</summary>
+        public string GetString()
+        {
+            if (Data.PeekUShort() != NetWriter.LongMark) return Data.GetString();
+            Data.GetUShort();
+            return Data.GetLargeString();
+        }
 
         public Vector2 GetVector2() => new(Data.GetFloat(), Data.GetFloat());
         public Vector3 GetVector3() => new(Data.GetFloat(), Data.GetFloat(), Data.GetFloat());
