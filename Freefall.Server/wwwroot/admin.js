@@ -117,7 +117,7 @@ function showPlayers(players, port) {
   body.replaceChildren();
   for (const p of players) {
     const tr = document.createElement('tr');
-    const cells = [p.id, p.name, p.state, p.endPoint || '-', fixed(p.roundTripMs, 0) + ' ms', fixed(p.lossPercent, 1) + ' %',
+    const cells = [p.id, p.name, p.account || '-', p.state, p.endPoint || '-', fixed(p.roundTripMs, 0) + ' ms', fixed(p.lossPercent, 1) + ' %',
       bytes(p.bytesIn), bytes(p.bytesOut), p.joinedUtc ? p.joinedUtc.replace('T', ' ').slice(0, 19) : '-',
       p.seconds != null ? duration(p.seconds) : '-'];
     for (const value of cells) {
@@ -130,9 +130,47 @@ function showPlayers(players, port) {
   if (!players.length) {
     const tr = document.createElement('tr');
     const td = document.createElement('td');
-    td.colSpan = 10;
+    td.colSpan = 11;
     td.className = 'muted';
     td.textContent = 'No players';
+    tr.appendChild(td);
+    body.appendChild(tr);
+  }
+}
+
+// The store's accounts: read from world.db on request (not in the status), so after a join or a leave and every 30 s
+function utc(text) { return text ? text.replace('T', ' ').slice(0, 19) : '-'; }
+
+async function refreshAccounts() {
+  let data;
+  try { data = await api('GET', '/api/server/accounts'); } catch (e) { $('accountsInfo').textContent = e.message; return; }
+  const body = $('accounts');
+  body.replaceChildren();
+  if (!data.store) {
+    $('accountsInfo').textContent = data.note || 'no store';
+  } else {
+    const s = data.store;
+    $('accountsInfo').textContent = s.file.split(/[\\/]/).pop() + ': ' + data.count + (data.count === 1 ? ' account' : ' accounts') +
+      ', ' + data.online + ' on; ' + s.snapshots + ' snapshots, last ' + fixed(s.lastWriteMs, 1) + ' ms' +
+      (s.pending ? ', ' + s.pending + ' queued' : '') + (s.failures ? ', ' + s.failures + ' failures' : '');
+  }
+  for (const a of data.accounts) {
+    const tr = document.createElement('tr');
+    const cells = [a.id, a.name, a.online ? a.online + ' (#' + a.playerId + ')' : '-', a.items, utc(a.created), utc(a.lastSeen), utc(a.savedAt)];
+    for (const value of cells) {
+      const td = document.createElement('td');
+      td.textContent = value;
+      tr.appendChild(td);
+    }
+    if (a.online) tr.className = 'ok';
+    body.appendChild(tr);
+  }
+  if (!data.accounts.length) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 7;
+    td.className = 'muted';
+    td.textContent = 'No accounts';
     tr.appendChild(td);
     body.appendChild(tr);
   }
@@ -323,6 +361,7 @@ function connect() {
       say(`${message.player.name} (#${message.player.id}) ${message.event}` +
         (message.player.endPoint ? ' from ' + message.player.endPoint : ''), message.event === 'joined');
       refreshStatus();
+      refreshAccounts();
     }
   };
   socket.onclose = () => {
@@ -404,13 +443,16 @@ async function refreshAudit() {
 }
 
 $('refreshAudit').addEventListener('click', refreshAudit);
+$('refreshAccounts').addEventListener('click', refreshAccounts);
 window.addEventListener('resize', drawChart);
 
 // While the feed is down, the status still comes by polling
 setInterval(() => { if (!connected) refreshStatus(); }, 2000);
+setInterval(refreshAccounts, 30000);
 
 refreshStatus();
 loadHistory();
 loadScenes();
 refreshAudit();
+refreshAccounts();
 connect();

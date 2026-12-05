@@ -16,7 +16,8 @@ namespace Freefall.Server.Admin
         public const string Instructions =
             "Controls a running Freefall dedicated server (a published game with no window, ticking at a fixed rate). " +
             "Start with server_status: scene, load in progress, tick times, entities, memory, test viewers, players, uptime. " +
-            "player_list shows who is connected over the game's UDP port, with round trip, loss and bytes. " +
+            "player_list shows who is connected over the game's UDP port, with account, round trip, loss and bytes; " +
+            "account_list the store's accounts (one account = one character) with their items and who is on. " +
             "Reads (status, ticks, log, viewers) come from a snapshot and never wait for a tick; engine_stats and profiler run " +
             "between ticks. Everything that changes something (scene_load, viewer_*, server_shutdown, route_call with POST) " +
             "goes into the audit log (audit_log). Test viewers stand in for players: the world cells, the terrain's collision " +
@@ -93,8 +94,17 @@ namespace Freefall.Server.Admin
 
         [McpServerTool(Name = "player_list", Title = "List players", ReadOnly = true, OpenWorld = false)]
         [Description("The players connected over the game's UDP port: id, name, state (joined, or joining: loading the server's " +
-                     "scene), endpoint, round trip ms, loss %, bytes and packets in and out, when they joined and for how long.")]
+                     "scene), endpoint, round trip ms, loss %, bytes and packets in and out, when they joined and for how long, " +
+                     "and the account in the store (0: none, or its key not yet checked).")]
         public static Task<CallToolResult> Players() => McpBridge.Get("/api/server/players");
+
+        [McpServerTool(Name = "account_list", Title = "List accounts", ReadOnly = true, OpenWorld = false)]
+        [Description("The store's accounts (world.db; one account = one character, tied to the key on its player's PC): id, " +
+                     "name, created and last seen (UTC), when its character was last saved, its item count, and whether it is " +
+                     "on (joined or joining, with its player id). Also the store: file, schema, the writer's snapshots (every " +
+                     "5 s), characters and items written and deleted, failures, the last write's ms, what is queued.")]
+        public static Task<CallToolResult> Accounts([Description("At most this many accounts, oldest first")] int limit = 1000)
+            => McpBridge.Get("/api/server/accounts", ("limit", limit));
 
         [McpServerTool(Name = "viewer_list", Title = "List viewers", ReadOnly = true, OpenWorld = false)]
         [Description("The test viewers (id, name, position, whether they stand on the ground), and how many viewers the world follows.")]
