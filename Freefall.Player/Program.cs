@@ -211,6 +211,18 @@ namespace Freefall.Player
             form.FormClosing += (s, e) => Engine.NotifyGameEnding();   // any close: game code saves while the world is there
             Application.AddMessageFilter(new InputFilter());
             keyboard.Attach(form);
+            // The clipboard for the game UI's text boxes (Ctrl+C, Ctrl+V), as the editor's desktop gives it: a server's
+            // address pasted into the main menu's Join Server. The main thread is STA, as the clipboard wants
+            Squid.Gui.OnSetClipboard = text =>
+            {
+                try { if (!string.IsNullOrEmpty(text)) Clipboard.SetText(text); }
+                catch (Exception) { }   // another program holds it: nothing copied
+            };
+            Squid.Gui.OnGetClipboard = () =>
+            {
+                try { return Clipboard.ContainsText() ? Clipboard.GetText() : string.Empty; }
+                catch (Exception) { return string.Empty; }
+            };
             form.KeyDown += (s, e) =>
             {
                 if (e.Alt && e.KeyCode == System.Windows.Forms.Keys.Enter) { Fullscreen(form.FormBorderStyle != FormBorderStyle.None); e.Handled = true; }
