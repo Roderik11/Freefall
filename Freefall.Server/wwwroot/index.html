@@ -80,6 +80,45 @@
       </div>
     </section>
 
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Gifts</h2>
+        <span class="muted small">by the account's id or its player's name; items and money also while it is away (into its bank), stats and training only while it is in the world</span>
+      </div>
+      <form id="showCharacter" class="row">
+        <input id="giftAccount" name="account" placeholder="account (id or name)" required size="20">
+        <button type="submit">Show</button>
+      </form>
+      <form id="giveItem" class="row">
+        <input name="what" placeholder="item (name or GUID)" required size="24">
+        <input name="count" value="1" inputmode="numeric" size="5">
+        <button type="submit">Give item</button>
+      </form>
+      <form id="giveMoney" class="row">
+        <input name="amount" placeholder="amount (negative takes)" required inputmode="numeric" size="18">
+        <input name="currency" placeholder="currency (gold)" size="14">
+        <button type="submit">Give money</button>
+      </form>
+      <form id="setStat" class="row">
+        <input name="stat" placeholder="stat (name or GUID)" required size="24">
+        <input name="base" placeholder="base" required inputmode="decimal" size="6">
+        <button type="submit">Set stat</button>
+      </form>
+      <form id="train" class="row">
+        <input name="training" placeholder="training (name or GUID)" required size="24">
+        <input name="times" value="1" inputmode="decimal" size="5">
+        <button type="submit">Train</button>
+      </form>
+      <div id="giftMessage" class="small"></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Where</th><th>Item</th><th>Count</th><th>Id</th></tr></thead>
+          <tbody id="character"></tbody>
+        </table>
+      </div>
+      <div id="characterInfo" class="muted small"></div>
+    </section>
+
     <div class="columns">
       <section class="panel">
         <div class="panel-head"><h2>Viewers</h2><span class="muted small">stand-ins for players: the world follows them</span></div>

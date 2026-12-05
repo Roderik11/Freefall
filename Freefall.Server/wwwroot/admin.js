@@ -163,6 +163,8 @@ async function refreshAccounts() {
       tr.appendChild(td);
     }
     if (a.online) tr.className = 'ok';
+    tr.title = 'Click: gifts go to this account';
+    tr.addEventListener('click', () => { $('giftAccount').value = a.id; });
     body.appendChild(tr);
   }
   if (!data.accounts.length) {
@@ -401,6 +403,101 @@ $('shutdown').addEventListener('submit', e => {
 
 $('cancelShutdown').addEventListener('click', () =>
   act('POST', '/api/server/shutdown/cancel', {}, () => 'Shutdown cancelled').then(refreshStatus));
+
+// --- Gifts: the game's own routes (/api/game/*), which its scripts serve on a server that keeps characters ---
+
+function giftSays(text, ok) {
+  const m = $('giftMessage');
+  m.textContent = text;
+  m.className = 'small ' + (ok ? 'ok' : 'bad');
+}
+
+function giftAccount() {
+  const account = $('giftAccount').value.trim();
+  if (!account) giftSays("Name an account: its id or its player's name", false);
+  return account;
+}
+
+// A character as the server keeps it: a line of what it is, a row per item
+function showCharacter(c) {
+  const body = $('character');
+  body.replaceChildren();
+  if (!c) { $('characterInfo').textContent = ''; return; }
+  const money = c.money.map(m => m.amount + ' ' + m.currency).join(', ') || 'no money';
+  const gained = c.gained.map(g => g.stat + ' +' + fixed(g.gained, 2) + (g.base === null || g.base === undefined ? '' : ' (' + fixed(g.base, 2) + ')')).join(', ');
+  $('characterInfo').textContent = c.name + ' (account ' + c.account + '): ' +
+    (c.inWorld ? 'in the world' : c.online ? 'on, its body not in the world yet' : 'away') + '; ' + money + '; ' +
+    c.known.length + ' abilities known; gained ' + (gained || 'nothing');
+  const rows = [].concat(c.carried.map(i => ['carried', i]), c.worn.map(i => ['worn', i]), c.bank.map(i => ['bank', i]));
+  for (const [where, i] of rows) {
+    const tr = document.createElement('tr');
+    for (const value of [where + ' ' + i.place, i.item, i.count, i.id]) {
+      const td = document.createElement('td');
+      td.textContent = value;
+      tr.appendChild(td);
+    }
+    body.appendChild(tr);
+  }
+}
+
+async function gift(path, body) {
+  try {
+    const r = await api('POST', path, body);
+    giftSays(r.said, true);
+    showCharacter(r.character);
+    refreshAudit();
+  } catch (e) {
+    giftSays(e.message, false);
+  }
+}
+
+$('showCharacter').addEventListener('submit', async e => {
+  e.preventDefault();
+  const account = giftAccount();
+  if (!account) return;
+  try {
+    const r = await api('GET', '/api/game/character?account=' + encodeURIComponent(account));
+    giftSays(r.said, true);
+    showCharacter(r.character);
+  } catch (err) {
+    giftSays(err.message, false);
+    showCharacter(null);
+  }
+});
+
+$('giveItem').addEventListener('submit', e => {
+  e.preventDefault();
+  const account = giftAccount();
+  if (!account) return;
+  gift('/api/game/give', { account, item: e.target.what.value.trim(), count: parseInt(e.target.count.value, 10) || 1 });
+});
+
+$('giveMoney').addEventListener('submit', e => {
+  e.preventDefault();
+  const account = giftAccount();
+  if (!account) return;
+  const amount = parseInt(e.target.amount.value, 10);
+  if (isNaN(amount) || amount === 0) { giftSays('Give an amount (a negative one takes)', false); return; }
+  const body = { account, amount };
+  if (e.target.currency.value.trim()) body.currency = e.target.currency.value.trim();
+  gift('/api/game/money', body);
+});
+
+$('setStat').addEventListener('submit', e => {
+  e.preventDefault();
+  const account = giftAccount();
+  if (!account) return;
+  const value = parseFloat(e.target.base.value);
+  if (isNaN(value)) { giftSays('Give the base as a number', false); return; }
+  gift('/api/game/stat', { account, stat: e.target.stat.value.trim(), value });
+});
+
+$('train').addEventListener('submit', e => {
+  e.preventDefault();
+  const account = giftAccount();
+  if (!account) return;
+  gift('/api/game/train', { account, training: e.target.training.value.trim(), times: parseFloat(e.target.times.value) || 1 });
+});
 
 async function loadScenes() {
   try {
