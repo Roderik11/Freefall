@@ -154,6 +154,7 @@ async function refreshAccounts() {
       ', ' + data.online + ' on; ' + s.snapshots + ' snapshots, last ' + fixed(s.lastWriteMs, 1) + ' ms' +
       (s.pending ? ', ' + s.pending + ' queued' : '') + (s.failures ? ', ' + s.failures + ' failures' : '');
   }
+  accountEntries = data.accounts.map(a => ({ name: a.name || 'account ' + a.id, key: String(a.id), hint: '#' + a.id + (a.online ? ', on' : '') }));
   for (const a of data.accounts) {
     const tr = document.createElement('tr');
     const cells = [a.id, a.name, a.online ? a.online + ' (#' + a.playerId + ')' : '-', a.items, utc(a.created), utc(a.lastSeen), utc(a.savedAt)];
@@ -164,7 +165,10 @@ async function refreshAccounts() {
     }
     if (a.online) tr.className = 'ok';
     tr.title = 'Click: gifts go to this account';
-    tr.addEventListener('click', () => { $('giftAccount').value = a.id; });
+    tr.addEventListener('click', () => {
+      pick($('giftAccount'), { name: a.name || 'account ' + a.id, key: String(a.id) });
+      $('showCharacter').requestSubmit();
+    });
     body.appendChild(tr);
   }
   if (!data.accounts.length) {
@@ -404,7 +408,148 @@ $('shutdown').addEventListener('submit', e => {
 $('cancelShutdown').addEventListener('click', () =>
   act('POST', '/api/server/shutdown/cancel', {}, () => 'Shutdown cancelled').then(refreshStatus));
 
+// --- Pickers: a text box that filters a list under it ---
+// Typing narrows the list (every word must appear in the name or the folder; names starting with the text first), the
+// arrows and Enter or a click choose, Escape closes it. The box shows the name; its key (a GUID, an account's id) is what
+// goes to the server. Anything typed without choosing goes as written, so the routes' names and GUIDs still work.
+
+const PICKER_SHOWN = 200;   // entries listed at once; the rest wait for more typing
+
+function pick(input, entry) {
+  input.value = entry.name;
+  input.dataset.key = entry.key;
+}
+
+// What the box names: the key of what was chosen, else of the one entry named exactly as typed, else the text
+function pickedKey(input, entries) {
+  if (input.dataset.key) return input.dataset.key;
+  const text = input.value.trim();
+  const same = entries.filter(e => e.name.toLowerCase() === text.toLowerCase());
+  return same.length === 1 ? same[0].key : text;
+}
+
+// entries() is read whenever the list opens; note() says why it is empty (e.g. the catalog failed); picked(entry) after a choice
+function picker(input, entries, note, picked) {
+  const wrap = document.createElement('span');
+  wrap.className = 'picker';
+  input.parentNode.insertBefore(wrap, input);
+  wrap.appendChild(input);
+  const list = document.createElement('ul');
+  list.className = 'picker-list hidden';
+  wrap.appendChild(list);
+  input.autocomplete = 'off';
+  input.spellcheck = false;
+  let shown = [], at = -1;
+
+  function mark(i) {
+    if (at >= 0 && list.children[at]) list.children[at].classList.remove('at');
+    at = i;
+    if (at >= 0 && list.children[at]) {
+      list.children[at].classList.add('at');
+      list.children[at].scrollIntoView({ block: 'nearest' });
+    }
+  }
+
+  function choose(entry) {
+    pick(input, entry);
+    close();
+    if (picked) picked(entry);
+  }
+
+  function open() {
+    const text = input.value.trim().toLowerCase();
+    const words = text.split(/\s+/).filter(Boolean);
+    const all = entries();
+    let matches = all.filter(e => {
+      const hay = (e.name + ' ' + (e.hint || '')).toLowerCase();
+      return words.every(w => hay.includes(w));
+    });
+    if (text) {
+      const rank = e => { const n = e.name.toLowerCase(); return n === text ? 0 : n.startsWith(text) ? 1 : n.includes(text) ? 2 : 3; };
+      matches = matches.map((e, i) => [rank(e), i, e]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(r => r[2]);
+    }
+    shown = matches.slice(0, PICKER_SHOWN);
+    list.replaceChildren();
+    for (const e of shown) {
+      const li = document.createElement('li');
+      const name = document.createElement('span');
+      name.textContent = e.name;
+      li.appendChild(name);
+      if (e.hint) {
+        const hint = document.createElement('span');
+        hint.className = 'hint';
+        hint.textContent = e.hint;
+        li.appendChild(hint);
+      }
+      li.addEventListener('mousedown', ev => { ev.preventDefault(); choose(e); });
+      list.appendChild(li);
+    }
+    const left = matches.length - shown.length;
+    const why = !all.length ? (note && note()) || 'nothing to list' : !matches.length ? 'nothing matches: sent as typed' : left > 0 ? left + ' more: type to narrow' : null;
+    if (why) {
+      const li = document.createElement('li');
+      li.className = 'more';
+      li.textContent = why;
+      list.appendChild(li);
+    }
+    at = -1;
+    if (text && shown.length) mark(0);
+    list.classList.remove('hidden');
+  }
+
+  function close() {
+    list.classList.add('hidden');
+    at = -1;
+  }
+
+  const isOpen = () => !list.classList.contains('hidden');
+
+  input.addEventListener('input', () => { delete input.dataset.key; open(); });
+  input.addEventListener('focus', open);
+  input.addEventListener('click', () => { if (!isOpen()) open(); });
+  input.addEventListener('blur', close);
+  input.addEventListener('keydown', e => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (!isOpen()) open(); else if (shown.length) mark(Math.min(at + 1, shown.length - 1));
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (isOpen() && at > 0) mark(at - 1);
+    } else if (e.key === 'Enter') {
+      if (isOpen() && at >= 0) { e.preventDefault(); choose(shown[at]); }
+      else close();
+    } else if (e.key === 'Escape') {
+      if (isOpen()) { e.preventDefault(); close(); }
+    }
+  });
+}
+
 // --- Gifts: the game's own routes (/api/game/*), which its scripts serve on a server that keeps characters ---
+
+let accountEntries = [];   // the store's accounts, from the accounts table
+const catalog = { items: [], stats: [], trainings: [], currencies: [] };   // the game's names, GET /api/game/catalog
+let catalogNote = 'the game\'s names are loading';
+
+async function loadCatalog() {
+  try {
+    const data = await api('GET', '/api/game/catalog');
+    for (const kind of Object.keys(catalog))
+      catalog[kind] = (data[kind] || []).map(e => ({ name: e.name, key: e.guid, hint: e.folder }));
+    catalogNote = null;
+    const giveForm = $('giveItem'), statForm = $('setStat'), trainForm = $('train');
+    giveForm.what.placeholder = 'item: ' + catalog.items.length + ', type to search';
+    statForm.stat.placeholder = 'stat: ' + catalog.stats.length + ', type to search';
+    trainForm.training.placeholder = 'training: ' + catalog.trainings.length + ', type to search';
+  } catch (e) {
+    catalogNote = 'no list of names (' + e.message + '): type a name or GUID';
+  }
+}
+
+picker($('giftAccount'), () => accountEntries, () => 'no accounts yet: type an id or a name', () => $('showCharacter').requestSubmit());
+picker($('giveItem').what, () => catalog.items, () => catalogNote);
+picker($('giveMoney').currency, () => catalog.currencies, () => catalogNote);
+picker($('setStat').stat, () => catalog.stats, () => catalogNote);
+picker($('train').training, () => catalog.trainings, () => catalogNote);
 
 function giftSays(text, ok) {
   const m = $('giftMessage');
@@ -413,7 +558,7 @@ function giftSays(text, ok) {
 }
 
 function giftAccount() {
-  const account = $('giftAccount').value.trim();
+  const account = pickedKey($('giftAccount'), accountEntries);
   if (!account) giftSays("Name an account: its id or its player's name", false);
   return account;
 }
@@ -469,7 +614,7 @@ $('giveItem').addEventListener('submit', e => {
   e.preventDefault();
   const account = giftAccount();
   if (!account) return;
-  gift('/api/game/give', { account, item: e.target.what.value.trim(), count: parseInt(e.target.count.value, 10) || 1 });
+  gift('/api/game/give', { account, item: pickedKey(e.target.what, catalog.items), count: parseInt(e.target.count.value, 10) || 1 });
 });
 
 $('giveMoney').addEventListener('submit', e => {
@@ -479,7 +624,8 @@ $('giveMoney').addEventListener('submit', e => {
   const amount = parseInt(e.target.amount.value, 10);
   if (isNaN(amount) || amount === 0) { giftSays('Give an amount (a negative one takes)', false); return; }
   const body = { account, amount };
-  if (e.target.currency.value.trim()) body.currency = e.target.currency.value.trim();
+  const currency = pickedKey(e.target.currency, catalog.currencies);
+  if (currency) body.currency = currency;
   gift('/api/game/money', body);
 });
 
@@ -489,14 +635,14 @@ $('setStat').addEventListener('submit', e => {
   if (!account) return;
   const value = parseFloat(e.target.base.value);
   if (isNaN(value)) { giftSays('Give the base as a number', false); return; }
-  gift('/api/game/stat', { account, stat: e.target.stat.value.trim(), value });
+  gift('/api/game/stat', { account, stat: pickedKey(e.target.stat, catalog.stats), value });
 });
 
 $('train').addEventListener('submit', e => {
   e.preventDefault();
   const account = giftAccount();
   if (!account) return;
-  gift('/api/game/train', { account, training: e.target.training.value.trim(), times: parseFloat(e.target.times.value) || 1 });
+  gift('/api/game/train', { account, training: pickedKey(e.target.training, catalog.trainings), times: parseFloat(e.target.times.value) || 1 });
 });
 
 async function loadScenes() {
@@ -552,4 +698,5 @@ loadHistory();
 loadScenes();
 refreshAudit();
 refreshAccounts();
+loadCatalog();
 connect();

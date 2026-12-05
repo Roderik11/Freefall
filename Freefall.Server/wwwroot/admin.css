@@ -151,3 +151,28 @@ td button { padding: 1px 6px; font-size: 12px; }
 
 #message.ok { color: var(--ok); }
 #message.bad { color: var(--bad); }
+
+/* A text box that filters a list under it (the Gifts panel) */
+.picker { position: relative; display: inline-block; }
+.picker-list {
+  position: absolute;
+  left: 0;
+  top: 100%;
+  z-index: 20;
+  min-width: 100%;
+  max-width: 520px;
+  max-height: 320px;
+  overflow-y: auto;
+  margin: 2px 0 0;
+  padding: 2px 0;
+  list-style: none;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
+}
+.picker-list li { display: flex; justify-content: space-between; gap: 18px; padding: 3px 10px; cursor: pointer; white-space: nowrap; }
+.picker-list li .hint { color: var(--muted); font-size: 12px; }
+.picker-list li:hover { background: var(--bg); }
+.picker-list li.at { background: var(--accent-soft); }
+.picker-list li.more { cursor: default; color: var(--muted); font-size: 12px; background: none; }

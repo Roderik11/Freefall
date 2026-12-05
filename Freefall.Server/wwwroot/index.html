@@ -83,29 +83,29 @@
     <section class="panel">
       <div class="panel-head">
         <h2>Gifts</h2>
-        <span class="muted small">by the account's id or its player's name; items and money also while it is away (into its bank), stats and training only while it is in the world</span>
+        <span class="muted small">type in a box to search its list, then choose with the arrows and Enter or a click; items and money also while the account is away (into its bank), stats and training only while it is in the world</span>
       </div>
       <form id="showCharacter" class="row">
-        <input id="giftAccount" name="account" placeholder="account (id or name)" required size="20">
+        <input id="giftAccount" name="account" placeholder="account: type to search" required size="22">
         <button type="submit">Show</button>
       </form>
       <form id="giveItem" class="row">
-        <input name="what" placeholder="item (name or GUID)" required size="24">
+        <input name="what" placeholder="item: type to search" required size="28">
         <input name="count" value="1" inputmode="numeric" size="5">
         <button type="submit">Give item</button>
       </form>
       <form id="giveMoney" class="row">
         <input name="amount" placeholder="amount (negative takes)" required inputmode="numeric" size="18">
-        <input name="currency" placeholder="currency (gold)" size="14">
+        <input name="currency" placeholder="currency (gold)" size="16">
         <button type="submit">Give money</button>
       </form>
       <form id="setStat" class="row">
-        <input name="stat" placeholder="stat (name or GUID)" required size="24">
+        <input name="stat" placeholder="stat: type to search" required size="28">
         <input name="base" placeholder="base" required inputmode="decimal" size="6">
         <button type="submit">Set stat</button>
       </form>
       <form id="train" class="row">
-        <input name="training" placeholder="training (name or GUID)" required size="24">
+        <input name="training" placeholder="training: type to search" required size="28">
         <input name="times" value="1" inputmode="decimal" size="5">
         <button type="submit">Train</button>
       </form>
