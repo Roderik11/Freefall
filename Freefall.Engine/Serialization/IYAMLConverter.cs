@@ -213,6 +213,30 @@ namespace Freefall.Serialization
         }
     }
 
+    /// <summary>
+    /// A long as its digits. Until 2026-12-05 there was no converter for long: one was written as an empty mapping ("{}")
+    /// and read back as 0, so a server's corpse ids and accounts were lost in a restart. Such a "{}" still reads as 0.
+    /// </summary>
+    public class LongYAMLConverter : IYAMLConverter
+    {
+        public object Read(ref YamlParser parser)
+        {
+            if (parser.CurrentEventType != ParseEventType.Scalar)
+            {
+                parser.SkipCurrentNode();
+                return 0L;
+            }
+            var str = parser.ReadScalarAsString();
+            return long.TryParse(str, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var v) ? v : 0L;
+        }
+
+        public void Write(object value, ref Utf8YamlEmitter emitter)
+        {
+            var bytes = System.Text.Encoding.UTF8.GetBytes(((long)value).ToString(System.Globalization.CultureInfo.InvariantCulture));
+            emitter.WriteScalar(bytes);
+        }
+    }
+
     public class UIntYAMLConverter : IYAMLConverter
     {
         public object Read(ref YamlParser parser) => (uint)parser.ReadScalarAsInt32();
