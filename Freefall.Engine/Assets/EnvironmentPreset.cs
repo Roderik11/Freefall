@@ -163,6 +163,17 @@ namespace Freefall.Assets
         [ValueRange(0f, 50f)]
         public float WindStrength = 0f;
 
+        [Description("How much of a storm the weather lets loose, 0..1: below 1 what falls stays light to moderate, no " +
+                     "hail falls and no dust flies (Graphics.Weather.Storm). A preset shows its weather in full at 1; a " +
+                     "climate breaks its storms as short bursts (Climate.StormEvery)")]
+        [ValueRange(0f, 1f)]
+        public float Storm = 1f;
+
+        [Description("A squall on top of WindStrength near the ground (m/s), round the camera as the gusts are: a " +
+                     "storm's. A climate sets it while a storm breaks (Climate.StormWind)")]
+        [ValueRange(0f, 40f)]
+        public float Squall = 0f;
+
         // ── Sea ──
 
         [Category("Sea")]
@@ -228,6 +239,8 @@ namespace Freefall.Assets
             dest.DustIntensity = L(a.DustIntensity, b.DustIntensity, t);
 
             dest.WindStrength = L(a.WindStrength, b.WindStrength, t);
+            dest.Storm = L(a.Storm, b.Storm, t);
+            dest.Squall = L(a.Squall, b.Squall, t);
             dest.SeaWind = L(a.SeaWind, b.SeaWind, t);
             dest.Swell = L(a.Swell, b.Swell, t);
         }

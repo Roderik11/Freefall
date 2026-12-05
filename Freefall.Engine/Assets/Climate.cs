@@ -19,6 +19,7 @@ namespace Freefall.Assets
         public float Cumulus;        // 0 … 1 heaped cloud of the day's heating
         public float Thunder;        // 0 … 1 towers grown into thunderstorms
         public float Mist;           // 0 … 1 mist left by a still, clear night
+        public float Storm;          // 0 … 1 a storm breaking now: its rise, height and dying away (Climate.StormEvery)
         public float FreezingLevel;  // m above sea level
         public float Wind;           // m/s near the ground over land
         public float WindOverSea;    // m/s over the open sea at the same time (Climate.SeaWindiness)
@@ -164,6 +165,24 @@ namespace Freefall.Assets
                      "and the most (y). It comes and goes over days, and runs ahead of a low")]
         public Vector2 Swell = new(0.2f, 1.2f);
 
+        [Category("Storms")]
+        [Description("Real minutes between the chances of a storm: a downpour, a blizzard or a sandstorm with a squall of " +
+                     "wind, lightning in a thunderstorm. One breaks at a chance as surely as the weather favours it (a deep " +
+                     "low, a thunderstorm day, a windy spell on a land with Dust), so while it does a storm comes about this " +
+                     "often, and never between. Between storms what falls stays light to moderate and no dust flies. " +
+                     "Counted at the clock's rate (GameClock.GameSecondsPerSecond)")]
+        [ValueRange(5f, 600f)]
+        public float StormEvery = 30f;
+
+        [Description("Real minutes a storm lasts, rising and dying away included")]
+        [ValueRange(0.5f, 30f)]
+        public float StormMinutes = 2.5f;
+
+        [Description("The squall at a storm's height (m/s): wind near the ground on top of the steady wind, round the " +
+                     "camera, as the gusts are. It drives a storm's rain, snow and dust before it")]
+        [ValueRange(0f, 30f)]
+        public float StormWind = 12f;
+
         // The last state worked out (the clock stands still in the editor: no work then)
         private ClimateState _state;
         private bool _sampled;
@@ -229,12 +248,14 @@ namespace Freefall.Assets
             // The day's heating: heaped cloud in the afternoon; on an unstable day towers, and storms in a warm low at any hour
             float heat = Heat(hour);
             float unstable = 0.5f + 0.5f * (float)world.Noise(h / 20.0, 4);
-            float storms = SmoothStep(1f - 0.6f * Storminess, 1.05f - 0.3f * Storminess, unstable);
             s.Cumulus = heat * SmoothStep(0.2f, 0.7f, unstable) * (0.4f + 0.6f * warmth) * (1f - s.Overcast);
-            s.Thunder = Math.Clamp((heat + 0.6f * s.Deep) * warmth * storms, 0f, 1f);
+            s.Thunder = ThunderOf(heat, s.Deep, warmth, unstable);
 
             // The wind over the land and over the sea, and the turn the systems give its heading
             WindsAt(h, world, out s.Wind, out s.WindOverSea, out s.Turn);
+
+            // A storm breaking now, if one does (StormAt)
+            s.Storm = StormAt(h, world);
 
             // Mist: a still, clear night's, from late evening until it burns off by mid-morning
             float sinceEvening = (hour - 21f + 24f) % 24f;
@@ -270,6 +291,58 @@ namespace Freefall.Assets
 
         // How warm the afternoon has made the ground: from the morning to the evening
         private static float Heat(float hour) => SmoothStep(9f, 13f, hour) * (1f - SmoothStep(16f, 20f, hour));
+
+        // Towers grown into thunderstorms: by the day's heating and a deep low, on a warm day, as unstable as it is stormy
+        private float ThunderOf(float heat, float deep, float warmth, float unstable)
+        {
+            float storms = SmoothStep(1f - 0.6f * Storminess, 1.05f - 0.3f * Storminess, unstable);
+            return Math.Clamp((heat + 0.6f * deep) * warmth * storms, 0f, 1f);
+        }
+
+        // ── Storms ──
+        //
+        // Until 2026-12-05 a storm was as long as its weather: a deep low rained in downpours for its game hours, a windy
+        // afternoon in the badlands blew a sandstorm until evening, and at TestWorld's clock (3.6 game seconds a second, a
+        // game hour 17 real minutes) that is a whole evening of play ("they should only happen every now and then and then
+        // last for 2-3 minutes realtime ... cant see further than a few meters most of the time", user). Now the weather
+        // favours a storm and a storm breaks as a burst: the time is cut into chances StormEvery real minutes apart, each
+        // with a burst StormMinutes long at a place of its own in it that breaks if a hash of the chance is under how much
+        // the weather favours a storm as it starts. A pure function of the time and the world's seed, as all the rest.
+
+        // The game hours a span of real minutes takes at the clock's rate
+        private static double RealMinutes(float minutes) =>
+            minutes * 60.0 * Math.Max(Base.GameClock.GameSecondsPerSecond, 0.01f) / 3600.0;
+
+        /// <summary>
+        /// A storm breaking at a game time, 0..1: rising over its first fifth, dying away over its last third, 0 between
+        /// storms (see "Storms" above). <paramref name="world"/>: the world's climate when this one is a biome's, whose
+        /// seed every land's chances share.
+        /// </summary>
+        public float StormAt(double h, Climate world = null)
+        {
+            world ??= this;
+            double every = RealMinutes(StormEvery), length = Math.Min(RealMinutes(StormMinutes), every);
+            if (every <= 1e-6 || length <= 1e-6) return 0f;
+            long chance = (long)Math.Floor(h / every);
+            double start = chance * every + (0.5 + 0.5 * world.Lattice(chance, 21)) * (every - length);
+            double x = (h - start) / length;
+            if (x <= 0.0 || x >= 1.0) return 0f;
+            if (0.5 + 0.5 * world.Lattice(chance, 20) >= Favour(start, world)) return 0f;
+            return SmoothStep(0f, 0.2f, (float)x) * (1f - SmoothStep(0.67f, 1f, (float)x));
+        }
+
+        // How much the weather favours a storm at a time, 0..1: a deep low (a downpour, a blizzard where it freezes), a
+        // thunderstorm day, a windy spell on a land the wind lifts dust from (a sandstorm)
+        private float Favour(double h, Climate world)
+        {
+            float hour = (float)(h - 24.0 * Math.Floor(h / 24.0));
+            float deep = Deep(world.Pressure(h));
+            float warmth = SmoothStep(1000f, 3000f, FreezingLevelIn(world.SeasonAt(h), world.SpellAt(h)));
+            float unstable = 0.5f + 0.5f * (float)world.Noise(h / 20.0, 4);
+            float thunder = ThunderOf(Heat(hour), deep, warmth, unstable);
+            float windy = Dust > 0f ? Dust * SmoothStep(6f, 12f, WindAt(h, out _, world)) : 0f;
+            return MathF.Max(deep, MathF.Max(thunder, windy));
+        }
 
         private static float Night(float hour) => MathF.Max(SmoothStep(19f, 22f, hour), 1f - SmoothStep(6f, 9f, hour));
 
@@ -390,7 +463,7 @@ namespace Freefall.Assets
             dest.CloudTowers = 0.03f + 0.1f * s.Cumulus + 0.4f * s.Thunder;
             dest.CloudTowerTop = Lerp(Lerp(3500f, 5500f, s.Cumulus), 12000f, s.Thunder);
             dest.CloudDensity = Lerp(Lerp(0.1f, Lerp(0.03f, 0.06f, s.Deep), s.Overcast), 0.12f, s.Thunder);
-            dest.LightningRate = 4f * SmoothStep(0.4f, 0.9f, s.Thunder);
+            dest.LightningRate = 4f * SmoothStep(0.4f, 0.9f, s.Thunder) * s.Storm;   // lightning only while a storm breaks
             dest.CloudAlbedo = Lerp(dest.CloudAlbedo, 0.97f, s.Thunder);
             dest.CloudSpeed = 0.3f + 0.05f * s.Wind;     // the wind aloft, from the ground's
 
@@ -408,6 +481,10 @@ namespace Freefall.Assets
             dest.WindStrength = Lerp(s.Wind, s.WindOverSea, Math.Clamp(sea, 0f, 1f));   // the land's, the sea's out on it
             dest.SeaWind = s.SeaWind;
             dest.Swell = s.Swell;
+
+            // A storm breaking (StormAt): what lets the weather fall in full and lift the dust, and its squall
+            dest.Storm = s.Storm;
+            dest.Squall = s.Storm * StormWind;
         }
 
         // ── Noise ──

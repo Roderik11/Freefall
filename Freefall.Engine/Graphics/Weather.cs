@@ -197,10 +197,42 @@ namespace Freefall.Graphics
         /// Dust: how much the wind lifts off the land under the camera, 0..1: the land's dust (Climate.Dust by the climates'
         /// shares there, <see cref="ClimateMap.DustAt"/>) × the wind near the ground (<see cref="Wind.Local"/>, gusts and
         /// all) from <see cref="DustFrom"/> to <see cref="DustFull"/> m/s, smoothly, on dry ground: wet ground, lying snow
-        /// and anything falling hold it. The fog volume draws it streaming over the ground and billowing up to a few tens
-        /// of metres (volumetric_fog_cs.hlsl); its storm in the whole air is <see cref="DustHazeKm"/>.
+        /// and anything falling hold it; × <see cref="Storm"/>, so only in a storm. The fog volume draws it streaming over
+        /// the ground and billowing up to a few tens of metres (volumetric_fog_cs.hlsl); its storm in the whole air is
+        /// <see cref="DustHazeKm"/>.
         /// </summary>
         public static float DustLift { get; private set; }
+
+        /// <summary>
+        /// How much of a storm the weather lets loose, 0..1 (EnvironmentPreset.Storm: a climate's storm bursts,
+        /// Climate.StormAt; a held preset's 1): below 1 what falls is held under <see cref="BetweenStorms"/> rising to all
+        /// of it at 1, hail falls by it and the dust lifts by it. 1 where nothing drives the weather, as before 2026-12-05.
+        /// </summary>
+        public static float Storm = 1f;
+
+        /// <summary>A storm's squall (m/s, EnvironmentPreset.Squall): added along the wind near the ground with the gusts
+        /// (<see cref="Wind.Gust"/>), so round the camera only, as they are.</summary>
+        public static float Squall;
+
+        /// <summary>The most that falls between storms (a rate, 1 a downpour): moderate rain or snow under a deep low,
+        /// light under a thin deck as before.</summary>
+        public const float BetweenStorms = 0.3f;
+
+        /// <summary>
+        /// Sand streaming low over the ground on a windy day between storms, 0..1: the land's dust (as
+        /// <see cref="DustLift"/>) × the wind near the ground from <see cref="StreamFrom"/> to <see cref="StreamFull"/> m/s,
+        /// smoothly, on dry ground, × <see cref="StreamShare"/>. Only the fog volume's streaming sand, lower than a storm's
+        /// (volumetric_fog_cs.hlsl DUST_STREAM_SCALE): no billows, no storm in the air (user, 2026-12-05: "Yes, a light
+        /// stream", once the dust flew only in storms).
+        /// </summary>
+        public static float DustStream { get; private set; }
+
+        /// <summary>The wind near the ground (m/s) at which sand starts to stream on a dusty land between storms, and at
+        /// which the stream is as much as it gets (<see cref="StreamShare"/> of a storm's).</summary>
+        public const float StreamFrom = 5f, StreamFull = 12f;
+
+        /// <summary>A windy day's stream as a share of a storm's streaming sand.</summary>
+        public const float StreamShare = 0.2f;
 
         /// <summary>The dust's colour at the camera (Climate.DustColor: the share of the light it scatters, per channel).</summary>
         public static Vector3 DustColor { get; private set; } = new(0.92f, 0.84f, 0.72f);
@@ -493,6 +525,11 @@ namespace Freefall.Graphics
                 _column = new Vector4(target, 0f, depth, s.Base + s.Thickness);
             }
 
+            // A downpour, a blizzard or hail only while a storm breaks (Storm): between storms no more than moderate
+            float storm = Math.Clamp(Storm, 0f, 1f);
+            target = MathF.Min(target, BetweenStorms + (1f - BetweenStorms) * storm);
+            _targetHail *= storm;
+
             float ease = 1f - MathF.Exp(-dt / EaseSeconds);
             Precipitation += (target - Precipitation) * ease;
             Hail += (_targetHail - Hail) * ease;
@@ -564,11 +601,14 @@ namespace Freefall.Graphics
             DustColor = new Vector3(MathF.Round(dustColour.X * 64f), MathF.Round(dustColour.Y * 64f),
                                     MathF.Round(dustColour.Z * 64f)) / 64f;
             var nearGround = Wind.Local;
-            float lift = SmoothStep(DustFrom, DustFull, MathF.Sqrt(nearGround.X * nearGround.X + nearGround.Z * nearGround.Z));
+            float nearSpeed = MathF.Sqrt(nearGround.X * nearGround.X + nearGround.Z * nearGround.Z);
+            float lift = SmoothStep(DustFrom, DustFull, nearSpeed);
             float dry = (1f - SurfaceWetness) * (1f - Math.Clamp(SnowCover, 0f, 1f)) * (1f - MathF.Min(Precipitation * 4f, 1f));
             // Only land gives dust up: none over the open sea, whatever the wind there (Climate.SeaWindiness)
             float ashore = 1f - Components.OceanRenderer.OpenSeaAround(groundPlace.X, groundPlace.Z);
-            DustLift = standingOnly ? 0f : land * lift * dry * ashore;
+            DustLift = standingOnly ? 0f : land * lift * dry * ashore * storm;
+            // Between storms a windy day's light stream of sand along the ground, never more than a storm's
+            DustStream = standingOnly ? 0f : land * dry * ashore * StreamShare * SmoothStep(StreamFrom, StreamFull, nearSpeed);
             _dustAir += (DustLift - _dustAir) * (1f - MathF.Exp(-dt / DustEaseSeconds));
             if (_dustAir < 1e-4f) _dustAir = 0f;
             DustHazeKm = MathF.Round(DustStormKm * _dustAir * _dustAir * 50f) / 50f;
@@ -582,10 +622,13 @@ namespace Freefall.Graphics
             float speed = mean.Length();
             var along = speed > 1e-3f ? mean / speed : Vector2.UnitX;
             var side = new Vector2(-along.Y, along.X);
+            // A storm's squall along the wind, its gusts with it (Settings › Wind's override keeps the wind it sets)
+            var squall = along * (settings != null && settings.OverrideWind ? 0f : MathF.Max(Squall, 0f));
+            speed += squall.Length();
             float gustiness = 0.2f + 0.4f * MathF.Min(Precipitation, 1f);
             float surge = (float)(0.7 * Noise(_gustClock / 4.0) + 0.3 * Noise(_gustClock / 1.3 + 17.0)) * 2f;
             float sway = (float)Noise(_gustClock / 6.0 + 41.0);
-            Wind.Gust = outflow + along * (speed * gustiness * surge) + side * (speed * 0.15f * sway);
+            Wind.Gust = outflow + squall + along * (speed * gustiness * surge) + side * (speed * 0.15f * sway);
         }
 
         // The ground under the camera: the terrain's height there, or the camera's own where it is lower (a cave, a cellar)

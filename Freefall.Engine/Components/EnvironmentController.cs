@@ -335,13 +335,15 @@ namespace Freefall.Components
                 // the authored one and its turn (°)
                 causes = _climateSampled ? new
                 {
-                    s.Season, s.Pressure, s.Overcast, s.Deep, s.Fair, s.Cumulus, s.Thunder, s.Mist, s.FreezingLevel,
+                    s.Season, s.Pressure, s.Overcast, s.Deep, s.Fair, s.Cumulus, s.Thunder, s.Mist, s.Storm, s.FreezingLevel,
                     s.Wind, s.WindOverSea, turn = s.Turn * (180f / MathF.PI), s.SeaWind,
                     seaHeading = s.SeaHeading * (180.0 / Math.PI), s.Swell, swellTurn = s.SwellTurn * (180f / MathF.PI),
                 } : null,
                 // What is shown: the wind, the sea's wind and swell after held presets and zones; how much open sea lies
                 // round the camera (0 inland … 1 out at sea), which turns the wind from the land's to the sea's
                 wind = _current.WindStrength,
+                storm = _current.Storm,
+                squall = _current.Squall,
                 openSea = OceanRenderer.OpenSeaAround(Graphics.Weather.Place.X, Graphics.Weather.Place.Z),
                 seaWind = _current.SeaWind,
                 swell = _current.Swell,
@@ -379,6 +381,9 @@ namespace Freefall.Components
             // the gusts on top (Weather)
             Graphics.Wind.Speed = _current.WindStrength;
             Graphics.Wind.Turn = _climateSampled ? Climate.State.Turn : 0f;
+            // A storm breaking: how much of it the weather lets loose and its squall (Climate.StormAt; a preset's in full)
+            Graphics.Weather.Storm = _current.Storm;
+            Graphics.Weather.Squall = _current.Squall;
             var wind = Graphics.Wind.Local;
 
             // The sea: its wind (trailing the climate's, or as a held preset or a zone says), along the climate's trailing
@@ -490,6 +495,8 @@ namespace Freefall.Components
             Graphics.Wind.Speed = Graphics.Wind.DefaultSpeed;
             Graphics.Wind.Turn = 0f;
             Graphics.Wind.ClearPlaces();
+            Graphics.Weather.Storm = 1f;
+            Graphics.Weather.Squall = 0f;
             Graphics.SeaState.Release();
             Graphics.ClimateMap.Release();
             if (_lastRain != null) ReleaseEmitter(_lastRain);
@@ -513,6 +520,8 @@ namespace Freefall.Components
             {
                 Graphics.Wind.Turn = 0f;
                 Graphics.Wind.ClearPlaces();
+                Graphics.Weather.Storm = 1f;
+                Graphics.Weather.Squall = 0f;
                 Graphics.SeaState.Release();
                 Graphics.ClimateMap.Release();
             }

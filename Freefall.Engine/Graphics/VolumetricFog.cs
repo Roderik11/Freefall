@@ -162,6 +162,7 @@ namespace Freefall.Graphics
             _cs.SetParam("SnowDrift", Weather.SnowDrift);
             // Dust: streaming over the ground and billowing over it where the wind lifts a dusty land (Weather.DustLift)
             _cs.SetParam("DustLift", Weather.DustLift);
+            _cs.SetParam("DustStream", Weather.DustStream);     // a windy day's light stream between storms
             _cs.SetParam("DustColor", Weather.DustColor);
 
             uint gx = (uint)(_gridW + 7) / 8, gy = (uint)(_gridH + 7) / 8;

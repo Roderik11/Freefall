@@ -52,9 +52,9 @@ cbuffer Params : register(b4)
     float ExposureRatio;                        // this frame's exposure / last frame's: the history is pre-exposed
     float2 TileUV;                              // a froxel's width and height as a share of the screen
     float SnowDrift;                            // Weather.SnowDrift: blowing snow, a haze of it near the ground, 0..1
-    float DustLift;                             // Weather.DustLift: dust the wind lifts off the land here, 0..1
+    float DustLift;                             // Weather.DustLift: dust the wind lifts off the land here, 0..1 (a storm's)
     float3 DustColor;                           // Weather.DustColor: the share of the light the dust scatters
-    float _fogPad;
+    float DustStream;                           // Weather.DustStream: sand streaming low on a windy day between storms
 };
 
 #include "common.fx"
@@ -86,8 +86,11 @@ cbuffer Params : register(b4)
 // the dust it throws up billowing a few tens of metres, both riding the air by WindOffset at half its speed as the blown
 // snow's haze does (lattices repeating every 100 m). In the aerosols' share of the medium, coloured as the storm's whole
 // air is (Weather.DustHazeKm, already in the medium): DustColor of it scattered with the aerosols' phase, the rest taken
+// Between storms only the streaming sand, by Params.DustStream (a windy day's), lower: thinning by e every
+// DUST_STREAM_SCALE, so it runs over the ground and nothing of it reaches the eye
 #define DUST_GROUND_PER_KM 250.0    // the streaming sand's extinction at the ground at full lift, per km ...
-#define DUST_GROUND_SCALE 0.6       // m: thinning by e every this far up
+#define DUST_GROUND_SCALE 0.6       // m: thinning by e every this far up in a storm
+#define DUST_STREAM_SCALE 0.3       // m: ... and on a windy day between storms
 #define DUST_AIR_PER_KM 30.0        // the billows' at the ground in a full storm (× DustLift², as the storm's air) ...
 #define DUST_AIR_SCALE 12.0         // m: thinning by e every this far up ...
 #define DUST_TOP 60.0               // ... and gone this far up
@@ -572,9 +575,11 @@ void CSFogScatter(uint3 id : SV_DispatchThreadID, uint groupIndex : SV_GroupInde
         }
     }
 
-    // Dust (Weather.DustLift): sand streaming over the ground in gusts, and the dust thrown up billowing over it, the
-    // billows rising and churning on WindPhase (DUST_*)
-    if (DustLift > 0.0 && terrain.Pages != 0)
+    // Dust: sand streaming over the ground in gusts, a storm's (Weather.DustLift) or lighter and lower a windy day's
+    // between storms (Weather.DustStream), and a storm's dust thrown up billowing over it, the billows rising and churning
+    // on WindPhase (DUST_*)
+    float stream = max(DustLift, DustStream);
+    if (stream > 0.0 && terrain.Pages != 0)
     {
         float above = worldPos.y - TerrainHeightAt(terrain, AtmosphereLinearClamp, worldPos.xz);
         if (above > -0.5 && above < DUST_TOP)
@@ -585,7 +590,8 @@ void CSFogScatter(uint3 id : SV_DispatchThreadID, uint groupIndex : SV_GroupInde
             float billows = 0.65 * FogBankNoise(float3(q.x * 5.0, worldPos.y / 8.0 - WindPhase * 0.02, q.y * 5.0), 5.0)
                           + 0.35 * FogBankNoise(float3(q.x * 16.0, worldPos.y / 3.0 - WindPhase * 0.05 + 7.7, q.y * 16.0), 16.0);
             float ground = saturate((above + 0.5) * 4.0);
-            float sigma = DustLift * DUST_GROUND_PER_KM * exp(-max(above, 0.0) / DUST_GROUND_SCALE) * smoothstep(0.25, 0.75, streaks)
+            float scale = lerp(DUST_STREAM_SCALE, DUST_GROUND_SCALE, saturate(DustLift / max(stream, 1e-4)));
+            float sigma = stream * DUST_GROUND_PER_KM * exp(-max(above, 0.0) / scale) * smoothstep(0.25, 0.75, streaks)
                         + DustLift * DustLift * DUST_AIR_PER_KM * exp(-max(above, 0.0) / DUST_AIR_SCALE) * 2.0 * smoothstep(0.2, 0.8, billows);
             sigma *= ground;
             medium.scatteringMie += sigma * DustColor;
