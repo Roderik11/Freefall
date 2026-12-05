@@ -299,7 +299,10 @@ namespace Freefall.Net
 
         private static NetSimRelay? _relay;
 
-        /// <summary>Close the connections (a client says goodbye, a server tells everyone) and stop. The hosts call it at exit.</summary>
+        /// <summary>
+        /// Close the connections (a client says goodbye, a server tells everyone) and stop. The hosts call it at exit; a
+        /// client stopped is a game played alone again (Offline, both roles) and may Connect anew.
+        /// </summary>
         public static void Stop()
         {
             if (_manager == null) return;
@@ -323,7 +326,16 @@ namespace Freefall.Net
             _pending.Clear();
             _server = null;
             IsConnected = false;
+            HasJoined = false;
             Local = null;
+
+            // A client is a game played alone again (both roles), so it may try to join anew: a join from the main menu
+            // that was refused or found no server goes back to the menu
+            if (Role == NetRole.Client)
+            {
+                Role = NetRole.Offline;
+                Engine.SetRoles(client: true, server: true);
+            }
         }
 
         private static NetManager NewManager() => new(_listener)

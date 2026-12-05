@@ -10,6 +10,9 @@
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <!-- The icon in the notification area (ServerTray), the game's own as the player has it -->
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationIcon>..\Freefall.Editor\icon.ico</ApplicationIcon>
   </PropertyGroup>
 
   <ItemGroup>

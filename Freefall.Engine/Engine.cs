@@ -278,8 +278,10 @@ namespace Freefall
         {
             if (!client && !server) throw new ArgumentException("A process is a client, a server or both");
             if (IsClient == client && IsServer == server) return;
-            if (SceneManager.Current != null || SceneManager.IsLoading)
-                Debug.LogWarning("[Engine]", $"Roles set after a scene was read (client {client}, server {server}): what it holds keeps the old ones");
+            // Set between loads (a join from the main menu) the next scene is read with them; the one up now keeps what it was
+            // read with, which a menu does not mind. Set while one is read, it would be half one and half the other
+            if (SceneManager.IsLoading)
+                Debug.LogWarning("[Engine]", $"Roles set while a scene is read (client {client}, server {server}): it holds both kinds");
             IsClient = client;
             IsServer = server;
             _runsHere.Clear();

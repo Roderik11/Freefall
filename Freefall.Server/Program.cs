@@ -24,7 +24,8 @@ namespace Freefall.Server
     /// <c>--status &lt;seconds&gt;</c> (a status line that often, 10), <c>--log &lt;file&gt;</c> (instead of server.log),
     /// <c>--admin-port &lt;n&gt;</c> (21730; 0 = no admin host), <c>--port &lt;n&gt;</c> (the players' UDP port, 21740; 0 = none),
     /// <c>--allow-wrong-world</c> (a client whose world fingerprint differs is let in with a warning instead of refused),
-    /// <c>--net-test fingerprint</c> (takes every client's world for another: tests the refusal).
+    /// <c>--net-test fingerprint</c> (takes every client's world for another: tests the refusal), <c>--no-tray</c> (no icon in
+    /// the notification area: <see cref="ServerTray"/>).
     /// </summary>
     static class Program
     {
@@ -35,6 +36,7 @@ namespace Freefall.Server
         static int adminPort = AdminHost.DefaultPort;
         static int gamePort = Freefall.Net.Net.DefaultPort;
         static bool allowWrongWorld;
+        static bool tray = true;
         static string? logPath;
         static volatile bool stopping;
 
@@ -119,6 +121,9 @@ namespace Freefall.Server
             if (adminPort > 0)
                 Host = AdminHost.Start(adminPort);
 
+            // Its icon in the notification area, where somebody is logged on to see it
+            if (tray) ServerTray.Start();
+
             // The stand-in viewer: the world cells, the terrain's collision and the NPCs' rings follow viewers
             if (viewerAt is { } at)
                 TestViewers.Add("--viewer", at.X, at.Z, at.Y == 0f ? null : at.Y);
@@ -171,6 +176,9 @@ namespace Freefall.Server
                     Log($"[Server] --quit {quitAfter:0.#}: stopping");
                     break;
                 }
+                // Shut down from the icon: the page's countdown, a few seconds for whoever is on to hear of it
+                if (ServerTray.TakeShutdown())
+                    ServerState.ScheduleShutdown(Freefall.Net.Net.Players.Count > 0 ? 10 : 0.5, "shut down from the notification area");
                 if (ServerState.ShutdownDue())
                 {
                     Log($"[Server] Shutting down{(ServerState.ShutdownAt?.Reason is { } reason ? $": {reason}" : "")}");
@@ -190,6 +198,7 @@ namespace Freefall.Server
             // The host first: its requests wait for a main thread that is about to stop ticking
             Host?.Dispose();
             Host = null;
+            ServerTray.Stop();
             Engine.NotifyGameEnding();
             Log($"[Server] Closed after {started.Elapsed.TotalSeconds:0.0} s");
             Engine.Shutdown();
@@ -291,6 +300,9 @@ namespace Freefall.Server
                         break;
                     case "--allow-wrong-world":
                         allowWrongWorld = true;
+                        break;
+                    case "--no-tray":
+                        tray = false;
                         break;
                     case "--net-test" when i + 1 < args.Length:
                         // Tests of the refusals from the server's side: "fingerprint" takes every client's world for another
