@@ -9,6 +9,7 @@ using Freefall.Base;
 using Freefall.Graphics;
 using Freefall.Hosting;
 using Freefall.Server.Admin;
+using Freefall.Server.Storage;
 
 namespace Freefall.Server
 {
@@ -25,7 +26,12 @@ namespace Freefall.Server
     /// <c>--admin-port &lt;n&gt;</c> (21730; 0 = no admin host), <c>--port &lt;n&gt;</c> (the players' UDP port, 21740; 0 = none),
     /// <c>--allow-wrong-world</c> (a client whose world fingerprint differs is let in with a warning instead of refused),
     /// <c>--net-test fingerprint</c> (takes every client's world for another: tests the refusal), <c>--no-tray</c> (no icon in
-    /// the notification area: <see cref="ServerTray"/>).
+    /// the notification area: <see cref="ServerTray"/>), <c>--bind &lt;address&gt;</c> (the players' UDP port on that IPv4
+    /// address only; 127.0.0.1: players on this PC, no firewall question), <c>--db &lt;file&gt;</c> (the store, instead of
+    /// world.db in the user folder; <c>none</c>: no store, any name plays as account 0), <c>--user &lt;folder&gt;</c> (a user
+    /// folder of its own for the log, the audit, the shader cache and world.db: a second server on one PC),
+    /// <c>--net-test store[:chars]</c> (<see cref="StoreTest"/>: a stand-in character per account, saved at each join, its
+    /// welcome padded to that many chars).
     /// </summary>
     static class Program
     {
@@ -38,6 +44,9 @@ namespace Freefall.Server
         static bool allowWrongWorld;
         static bool tray = true;
         static string? logPath;
+        static string? bindAddress;
+        static string? dbPath;          // --db: the store's file; "none" = no store
+        static string? userArg;         // --user: a user folder of its own
         static volatile bool stopping;
 
         static readonly Stopwatch started = Stopwatch.StartNew();
@@ -49,6 +58,9 @@ namespace Freefall.Server
 
         /// <summary>The admin host, or null when it is off or could not listen.</summary>
         public static CommandHost? Host { get; private set; }
+
+        /// <summary>The store (world.db): accounts, characters, items. Null with <c>--db none</c>.</summary>
+        public static WorldStore? Store { get; private set; }
 
         static int Main(string[] args)
         {
@@ -65,6 +77,9 @@ namespace Freefall.Server
 
             var product = string.IsNullOrWhiteSpace(manifest.Product) ? "Freefall" : manifest.Product;
             UserFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), product + " Server");
+            // --user: a folder of its own under the product's (or the path given), so a second server on this PC writes
+            // neither the first one's log nor its store
+            if (userArg != null) UserFolder = Path.GetFullPath(Path.Combine(UserFolder, "Users", userArg));
             StartLog();
             Console.CancelKeyPress += (s, e) => { e.Cancel = true; stopping = true; Log("[Server] Stopping (Ctrl+C)"); };
 
@@ -87,6 +102,8 @@ namespace Freefall.Server
             finally
             {
                 Host?.Dispose();
+                // Stopped by an error: what was queued is still written
+                Store?.Dispose();
                 ServerLog.Close();
             }
         }
@@ -95,6 +112,9 @@ namespace Freefall.Server
         {
             if (manifest.Scenes.Count == 0)
                 throw new InvalidDataException("The game has no scenes (its manifest lists none)");
+
+            // The store first: a server that cannot keep its players' characters does not start (--db none runs without one)
+            OpenStore();
 
             // Its own shader cache (compute shaders only), and the engine's files from their pack: before the first shader
             ShaderCache.SetRoot(Path.Combine(UserFolder, "ShaderCache"));
@@ -131,7 +151,8 @@ namespace Freefall.Server
             // The game's traffic: players may connect from now on; they are welcomed once the scene is ready
             Freefall.Net.Net.TickRate = (float)tickHz;
             Freefall.Net.Net.RefuseWrongFingerprint = !allowWrongWorld;
-            if (gamePort > 0 && Freefall.Net.Net.Listen(gamePort))
+            if (StoreTest.Enabled) StoreTest.Start();
+            if (gamePort > 0 && Freefall.Net.Net.Listen(gamePort, bindAddress))
                 ServerPlayers.Watch();
             else if (gamePort > 0)
                 Log($"[Server] Players cannot connect: UDP port {gamePort} is taken (--port picks another)");
@@ -200,8 +221,40 @@ namespace Freefall.Server
             Host = null;
             ServerTray.Stop();
             Engine.NotifyGameEnding();
+            // The players leave (game code saves each at its leave), then the store writes what is queued and closes
+            Freefall.Net.Net.Stop();
+            CloseStore();
             Log($"[Server] Closed after {started.Elapsed.TotalSeconds:0.0} s");
             Engine.Shutdown();
+        }
+
+        /// <summary>
+        /// The store (<see cref="WorldStore"/>): world.db in the user folder or the file --db names. Game code reaches it as
+        /// <see cref="Freefall.Net.GameStore.Current"/>, the engine checks every player's account key with it.
+        /// </summary>
+        static void OpenStore()
+        {
+            if (string.Equals(dbPath, "none", StringComparison.OrdinalIgnoreCase))
+            {
+                Log("[Server] --db none: no store; any name may play, as account 0, and nothing of a character is kept");
+                return;
+            }
+            var path = dbPath ?? Path.Combine(UserFolder, "world.db");
+            try { Store = WorldStore.Open(path); }
+            catch (Exception e)
+            {
+                throw new InvalidOperationException($"The store {path} could not be opened ({e.Message}); --db names another, --db none runs without one", e);
+            }
+            Freefall.Net.GameStore.Current = Store;
+            Freefall.Net.Net.Authenticate = Store.Authenticate;
+        }
+
+        static void CloseStore()
+        {
+            if (Store == null) return;
+            Freefall.Net.Net.Authenticate = null;
+            Freefall.Net.GameStore.Current = null;
+            Store.Dispose();
         }
 
         /// <summary>Load a scene of the build (main thread): the first one, and those the admin host asks for.</summary>
@@ -305,8 +358,26 @@ namespace Freefall.Server
                         tray = false;
                         break;
                     case "--net-test" when i + 1 < args.Length:
+                        var test = args[++i];
+                        // The store with stand-in characters: "store" or "store:<chars>" (the welcome's data padded to that many)
+                        if (test.StartsWith("store", StringComparison.OrdinalIgnoreCase))
+                        {
+                            StoreTest.Enabled = true;
+                            if (test.Length > 6 && int.TryParse(test[6..], NumberStyles.Integer, CultureInfo.InvariantCulture, out int chars))
+                                StoreTest.WelcomeChars = chars;
+                        }
                         // Tests of the refusals from the server's side: "fingerprint" takes every client's world for another
-                        Freefall.Net.Net.TestMismatch = args[++i];
+                        else Freefall.Net.Net.TestMismatch = test;
+                        break;
+                    case "--bind" when i + 1 < args.Length:
+                        bindAddress = args[++i];
+                        break;
+                    case "--db" when i + 1 < args.Length:
+                        dbPath = args[++i];
+                        if (!string.Equals(dbPath, "none", StringComparison.OrdinalIgnoreCase)) dbPath = Path.GetFullPath(dbPath);
+                        break;
+                    case "--user" when i + 1 < args.Length:
+                        userArg = args[++i];
                         break;
                 }
             }

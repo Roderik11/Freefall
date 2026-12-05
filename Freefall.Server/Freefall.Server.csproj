@@ -31,7 +31,15 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- The store's numbered SQL scripts, run in order at start-up (Storage/WorldStore.cs: PRAGMA user_version) -->
+    <EmbeddedResource Include="Storage\Sql\*.sql" LogicalName="Freefall.Server.Storage.Sql.%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="PhysX.Net" Version="5.0.1-release4" GeneratePathProperty="true" />
+    <!-- The server's database (world.db: accounts, characters, items), here only: never in the engine or the player -->
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.15" />
+    <PackageReference Include="Dapper" Version="2.1.100" />
   </ItemGroup>
 
   <!-- PhysX's native DLLs next to the exe, as for the player -->
