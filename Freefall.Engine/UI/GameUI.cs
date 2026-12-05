@@ -57,12 +57,28 @@ namespace Freefall.UI
     /// the renderer maps every rect to pixels and draws the skin's fonts rasterized at their size times
     /// the scale. Positions, sizes, <c>Gui.MousePosition</c> and text sizes all agree in units, so game
     /// code never sees the scale.
+    ///
+    /// What game code adds goes into a band across the middle of the desktop, <see cref="Width"/> of the picture wide
+    /// (all of it by default): on an ultrawide screen a player narrows it, and the HUD and every panel lay out as if the
+    /// picture were that narrow, so nothing sits at the far edges. Covers of the whole picture (a fade, a title card) are
+    /// added with <c>whole: true</c>; the marks (the crosshair) are the whole picture's too. <see cref="AddOnTop"/> has a
+    /// band of its own over everything else, for what must lie over the HUD and its covers (the options' panel), and the
+    /// whole picture for a loading screen. The layers, bottom up: the marks, the band, the whole picture's covers, the
+    /// top band, the whole picture's top covers.
     /// </summary>
     public static class GameUI
     {
         // The bottom layer: always the desktop's first control, moved with the others to a new desktop.
         // Declared before Desktop: static fields initialize in order, and NewDesktop puts it on.
         private static readonly MarksLayer _marks = new();
+
+        // The band what game code adds lies in (Width), the desktop's second control, over the marks and under every
+        // cover. A Frame takes no mouse itself, so what is in it does; what lies beyond its edges is neither drawn nor
+        // hit (a side panel slid out). Declared before Desktop, as the marks.
+        private static readonly Frame _band = new() { NoEvents = true };
+
+        // The band of AddOnTop: as the band, over the covers and under the top covers (a loading screen)
+        private static readonly Frame _topBand = new() { NoEvents = true };
 
         public static Desktop Desktop { get; private set; } = NewDesktop(null);
 
@@ -132,6 +148,19 @@ namespace Freefall.UI
         /// <summary>The scale the desktop has this frame: <see cref="Scale"/>, or Auto's for the picture.</summary>
         public static float CurrentScale { get; private set; } = 1f;
 
+        /// <summary>
+        /// The share of the picture's width the game's UI lays out in, centred: 1 (the default, and again after
+        /// <see cref="Reset"/>) is all of it, down to 0.3. A player on an ultrawide screen narrows it so the HUD and the
+        /// panels come in from the far edges, as if the picture were that narrow. Game code sets it from its options.
+        /// </summary>
+        public static float Width { get; set; } = 1f;
+
+        /// <summary>
+        /// The band the game's UI lays out in, in units: <see cref="Width"/> of the picture across, all of its height.
+        /// What <see cref="Add"/> puts on lies in it, so HUD code places its controls against this, not the desktop.
+        /// </summary>
+        public static Point Area => _band.Size;
+
         /// <summary>Where the picture is in the host's window, in pixels (the desktop's unit 0, 0).</summary>
         public static Point Origin { get; private set; }
 
@@ -159,6 +188,12 @@ namespace Freefall.UI
 
             Desktop.Position = new Point();
             Desktop.Size = new Point((int)MathF.Ceiling(pixels.x / scale - 0.001f), (int)MathF.Ceiling(pixels.y / scale - 0.001f));
+
+            // The band: Width of it across, centred
+            float width = float.IsFinite(Width) ? Math.Clamp(Width, 0.3f, 1f) : 1f;
+            int across = Math.Min(Desktop.Size.x, (int)MathF.Round(Desktop.Size.x * width));
+            _band.Position = _topBand.Position = new Point((Desktop.Size.x - across) / 2, 0);
+            _band.Size = _topBand.Size = new Point(across, Desktop.Size.y);
         }
 
         /// <summary>A point in the host's window (pixels) in the desktop's units: the mouse, for <c>Gui.SetMouse</c>.</summary>
@@ -192,19 +227,22 @@ namespace Freefall.UI
         private static bool _listening;
 
         /// <summary>
-        /// Puts a control on the desktop. A HUD control (a bar, the hotbar) always shows; a menu
-        /// control (a window) only while the menu is open. Whoever adds it takes it off again in its
-        /// Destroy, see <see cref="Remove"/>.
+        /// Puts a control on the game's UI. A HUD control (a bar, the hotbar) always shows; a menu
+        /// control (a window) only while the menu is open. It goes into the band (<see cref="Area"/>, narrowed by
+        /// <see cref="Width"/>), its position counted from the band's corner; with <paramref name="whole"/> on the
+        /// whole picture instead, over everything in the band: a fade or a title card that covers it all. Whoever adds
+        /// it takes it off again in its Destroy, see <see cref="Remove"/>.
         /// </summary>
-        public static void Add(Control control, bool menu = false)
+        public static void Add(Control control, bool menu = false, bool whole = false)
         {
             if (control == null) return;
 
-            // Under the top layer, also when added after it (a scene's HUD built while its loading screen shows)
-            int at = Desktop.Controls.Count;
-            foreach (var top in _top)
-                if (top.Parent == Desktop) at = Math.Min(at, Desktop.Controls.IndexOf(top));
-            Desktop.Controls.Insert(at, control);
+            if (whole)
+                // Under the top band and the top covers, also when added after them (a scene's HUD built while its
+                // loading screen shows)
+                Desktop.Controls.Insert(UnderTop(Desktop), control);
+            else
+                _band.Controls.Add(control);
 
             if (menu)
             {
@@ -214,17 +252,35 @@ namespace Freefall.UI
         }
 
         /// <summary>
-        /// Puts a control over every other, also over those added after it with <see cref="Add"/>: a loading screen,
-        /// a fade to black. Taken off with <see cref="Remove"/>.
+        /// Puts a control over every other, also over those added after it with <see cref="Add"/>. Into the top band
+        /// (<see cref="Area"/>, narrowed as the band) without <paramref name="whole"/>: a panel that lies over the HUD
+        /// (the options); on the whole picture with it, over the top band too: a loading screen, a fade to black. Taken
+        /// off with <see cref="Remove"/>.
         /// </summary>
-        public static void AddOnTop(Control control)
+        public static void AddOnTop(Control control, bool whole = true)
         {
             if (control == null) return;
+            if (!whole)
+            {
+                _topBand.Controls.Add(control);
+                return;
+            }
             Desktop.Controls.Add(control);
             _top.Add(control);
         }
 
         private static readonly List<Control> _top = new();
+
+        // Where a cover of the whole picture goes in: under the top band and the top covers
+        private static int UnderTop(Desktop desktop)
+        {
+            int at = desktop.Controls.Count;
+            if (_topBand.Parent == desktop) at = Math.Min(at, desktop.Controls.IndexOf(_topBand));
+            if (_top != null)   // null while the statics initialize (NewDesktop for Desktop)
+                foreach (var top in _top)
+                    if (top.Parent == desktop) at = Math.Min(at, desktop.Controls.IndexOf(top));
+            return at;
+        }
 
         /// <summary>
         /// Takes a control off the desktop. The desktop is renewed with the rest of its controls,
@@ -269,13 +325,18 @@ namespace Freefall.UI
         public static void Reset()
         {
             foreach (var control in new List<Control>(Desktop.Controls))
-                if (control != _marks) control.Parent = null;
+                if (control != _marks && control != _band && control != _topBand) control.Parent = null;
+            foreach (var control in new List<Control>(_band.Controls))
+                control.Parent = null;
+            foreach (var control in new List<Control>(_topBand.Controls))
+                control.Parent = null;
             _menu.Clear();
             _top.Clear();
             _menuOpen = false;
             _menuAlwaysOpen = false;
             _skin = null;
             Scale = 0f;
+            Width = 1f;
             Desktop = NewDesktop(null);
             Running = false;
             Input.IsMouseLocked = false;
@@ -299,6 +360,16 @@ namespace Freefall.UI
                     control.Parent = desktop;
             if (_marks.Parent != desktop)
                 desktop.Controls.Insert(0, _marks);
+            if (_band.Parent != desktop)
+                desktop.Controls.Insert(1, _band);
+            if (_topBand.Parent != desktop)
+            {
+                int at = desktop.Controls.Count;
+                if (_top != null)   // null while the statics initialize
+                    foreach (var top in _top)
+                        if (top.Parent == desktop) at = Math.Min(at, desktop.Controls.IndexOf(top));
+                desktop.Controls.Insert(at, _topBand);
+            }
 
             return desktop;
         }
