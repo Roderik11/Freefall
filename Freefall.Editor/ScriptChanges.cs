@@ -12,35 +12,50 @@ using Freefall.Base;
 namespace Freefall.Editor
 {
     /// <summary>
-    /// Which script types a hot reload changed (<see cref="ScriptReload"/>), from the source alone: each top-level type's
-    /// tokens (comments and layout aside) are hashed and compared with the build before, and the identifiers each one
-    /// uses are kept. A type is changed when its own source is, or when it uses a changed type that is not a component
-    /// (its name, or a member of a changed static class: extension methods), and so on round. A changed component does
-    /// not change those that use it: it rebuilds itself and tells them through its own messages, so editing a street
-    /// does not re-dress the world's rock (the rock dresser names every built kind it keeps off). Over-reaching is safe
-    /// (a type rebuilt for nothing); a use it misses (reflection, a type known only through an interface) leaves output
-    /// built by old code until that thing is built again. <see cref="ScriptReload.Everything"/> switches it off.
+    /// Which script types a hot reload changed (<see cref="ScriptReload"/>): each top-level type's tokens (comments and
+    /// layout aside) are hashed and compared with the build before, and the project types each one uses are kept, as the
+    /// compiler binds its names. A type is changed when its own source is, or when it uses a changed type that is not a
+    /// component, and so on round. A changed component does not change those that use it: it rebuilds itself and tells
+    /// them through its own messages, so editing a street does not re-dress the world's rock (the rock dresser names every
+    /// built kind it keeps off). Over-reaching is safe (a type rebuilt for nothing); a use it misses (reflection, a type
+    /// known only through an interface or a value never named) leaves output built by old code until that thing is built
+    /// again. <see cref="ScriptReload.Everything"/> switches it off.
+    /// <para>Until 2026-12-06 the uses were the identifiers in a type's text, matched by name against the names other
+    /// types offer, a static class offering every member it has (for extension methods). WorldMapBake has members named
+    /// Add, Floor, Place and Run, so every script calling a list's Add used it; through such names and same-named members
+    /// (a river's Banks and the player's Banks) a script's version held 314 of the project's 508 non-component types, and
+    /// one edit of the world map's bake made every node and builder script change: the next TestWorld load ran all 2,076
+    /// generators, and every script save re-dressed the world's rock in the open editor.</para>
     /// </summary>
     internal static class ScriptChanges
     {
         internal sealed class TypeFacts
         {
             public string Hash = "";
+            /// <summary>The project's top-level types it uses (keys of <see cref="FactsOf"/>), never itself.</summary>
             public readonly HashSet<string> Uses = new(StringComparer.Ordinal);
-            public readonly HashSet<string> Offers = new(StringComparer.Ordinal);
         }
+
+        /// <summary>How long the last build's uses took to resolve, for the reload's log line.</summary>
+        internal static double FactsMs { get; private set; }
 
         private static Dictionary<string, TypeFacts>? s_last;
 
         /// <summary>The last comparison in words, for the reload's log line.</summary>
         internal static string Summary { get; private set; } = "";
 
-        /// <summary>Every top-level type of the build by full name (namespace, name, `arity), partial parts together.
-        /// Thread-agnostic: runs on the compile worker.</summary>
-        internal static Dictionary<string, TypeFacts> FactsOf(IEnumerable<SyntaxTree> trees)
+        /// <summary>Every top-level type of the build by full name (namespace, name, `arity), partial parts together: its
+        /// tokens' hash, and the project types its names bind to in <paramref name="compilation"/>. Thread-agnostic: runs on
+        /// the compile worker, the binding on all cores (TestWorld's ~670 types: well under a second).</summary>
+        internal static Dictionary<string, TypeFacts> FactsOf(IReadOnlyList<SyntaxTree> trees, Compilation compilation)
         {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
             var facts = new Dictionary<string, TypeFacts>(StringComparer.Ordinal);
             var text = new Dictionary<string, StringBuilder>(StringComparer.Ordinal);
+            var parts = new List<(SyntaxTree Tree, string Key, SyntaxNode Node)>();
+            // The names a use of another project type can go by: every type declared in the scripts (nested ones too, and an
+            // attribute's without its suffix) and every extension method, which is called without its class's name
+            var names = new HashSet<string>(StringComparer.Ordinal) { "var" };
             foreach (var tree in trees.OrderBy(t => t.FilePath, StringComparer.Ordinal))
             {
                 var root = tree.GetRoot();
@@ -56,27 +71,88 @@ namespace Freefall.Editor
                         default: continue;
                     }
                     string key = NamespaceOf(node) + id.Text + (arity > 0 ? "`" + arity : "");
-                    if (!facts.TryGetValue(key, out var f))
+                    if (!facts.ContainsKey(key))
                     {
-                        facts[key] = f = new TypeFacts();
+                        facts[key] = new TypeFacts();
                         text[key] = new StringBuilder();
                     }
-                    f.Offers.Add(id.Text);
-                    if (node is ClassDeclarationSyntax c && c.Modifiers.Any(m => m.IsKind(SyntaxKind.StaticKeyword)))
-                        foreach (var member in c.Members)
-                            foreach (var name in MemberNames(member)) f.Offers.Add(name);
+                    parts.Add((tree, key, node));
                     var sb = text[key];
-                    foreach (var token in node.DescendantTokens())
+                    foreach (var token in node.DescendantTokens()) sb.Append(token.Text).Append(' ');
+                    foreach (var inner in node.DescendantNodesAndSelf())
                     {
-                        sb.Append(token.Text).Append(' ');
-                        if (token.IsKind(SyntaxKind.IdentifierToken)) f.Uses.Add(token.Text);
+                        switch (inner)
+                        {
+                            case BaseTypeDeclarationSyntax bt: AddName(names, bt.Identifier.Text); break;
+                            case DelegateDeclarationSyntax dd: AddName(names, dd.Identifier.Text); break;
+                            case MethodDeclarationSyntax m when m.ParameterList.Parameters.Count > 0
+                                && m.ParameterList.Parameters[0].Modifiers.Any(x => x.IsKind(SyntaxKind.ThisKeyword)):
+                                names.Add(m.Identifier.Text);
+                                break;
+                        }
                     }
                 }
             }
-            using var sha = SHA1.Create();
-            foreach (var (key, sb) in text)
-                facts[key].Hash = Convert.ToHexString(sha.ComputeHash(Encoding.UTF8.GetBytes(sb.ToString())));
+            using (var sha = SHA1.Create())
+                foreach (var (key, sb) in text)
+                    facts[key].Hash = Convert.ToHexString(sha.ComputeHash(Encoding.UTF8.GetBytes(sb.ToString())));
+
+            // What each part's names bind to, a tree per worker (a compilation and its semantic models answer from any thread)
+            var own = compilation.Assembly;
+            var byTree = parts.GroupBy(p => p.Tree).ToList();
+            var found = new List<(string Key, HashSet<string> Uses)>[byTree.Count];
+            System.Threading.Tasks.Parallel.For(0, byTree.Count, i =>
+            {
+                var tree = byTree[i].Key;
+                var model = compilation.GetSemanticModel(tree);
+                var list = found[i] = new List<(string, HashSet<string>)>();
+                // `using static X;` and `using A = X;` stand outside the types: what they name counts for every type of the file
+                var fileUses = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var u in tree.GetRoot().DescendantNodes().OfType<UsingDirectiveSyntax>())
+                    if ((u.StaticKeyword.IsKind(SyntaxKind.StaticKeyword) || u.Alias != null) && u.NamespaceOrType is { } target
+                        && TopKey(model.GetSymbolInfo(target).Symbol, own) is { } k)
+                        fileUses.Add(k);
+                foreach (var (_, key, node) in byTree[i])
+                {
+                    var uses = new HashSet<string>(fileUses, StringComparer.Ordinal);
+                    foreach (var name in node.DescendantNodes().OfType<SimpleNameSyntax>())
+                    {
+                        if (!names.Contains(name.Identifier.Text)) continue;
+                        var info = model.GetSymbolInfo(name);
+                        var symbol = info.Symbol ?? (info.CandidateSymbols.Length > 0 ? info.CandidateSymbols[0] : null);
+                        if (TopKey(symbol, own) is { } k) uses.Add(k);
+                    }
+                    uses.Remove(key);
+                    list.Add((key, uses));
+                }
+            });
+            foreach (var list in found)
+                foreach (var (key, uses) in list)
+                    facts[key].Uses.UnionWith(uses);
+            FactsMs = sw.Elapsed.TotalMilliseconds;
             return facts;
+        }
+
+        private static void AddName(HashSet<string> names, string name)
+        {
+            names.Add(name);
+            if (name.Length > 9 && name.EndsWith("Attribute", StringComparison.Ordinal)) names.Add(name[..^9]);
+        }
+
+        // The top-level script type a symbol is or belongs to (an extension method called on a value: the class it is
+        // declared in), in FactsOf's key; null for anything outside the scripts
+        private static string? TopKey(ISymbol? symbol, IAssemblySymbol own)
+        {
+            if (symbol is IAliasSymbol alias) symbol = alias.Target;
+            while (symbol is IArrayTypeSymbol array) symbol = array.ElementType;
+            if (symbol is IMethodSymbol { ReducedFrom: { } from }) symbol = from;
+            var type = symbol as INamedTypeSymbol ?? symbol?.ContainingType;
+            if (type == null) return null;
+            if (type is { IsGenericType: true, IsDefinition: false }) type = type.OriginalDefinition;
+            while (type.ContainingType != null) type = type.ContainingType;
+            if (!SymbolEqualityComparer.Default.Equals(type.ContainingAssembly, own)) return null;
+            var ns = type.ContainingNamespace is { IsGlobalNamespace: false } n ? n.ToDisplayString() + "." : "";
+            return ns + type.Name + (type.Arity > 0 ? "`" + type.Arity : "");
         }
 
         private static string NamespaceOf(SyntaxNode node)
@@ -85,18 +161,6 @@ namespace Freefall.Editor
             for (var n = node.Parent; n != null; n = n.Parent)
                 if (n is BaseNamespaceDeclarationSyntax ns) parts.Insert(0, ns.Name.ToString());
             return parts.Count == 0 ? "" : string.Join(".", parts) + ".";
-        }
-
-        private static IEnumerable<string> MemberNames(MemberDeclarationSyntax member)
-        {
-            switch (member)
-            {
-                case MethodDeclarationSyntax m: yield return m.Identifier.Text; break;
-                case PropertyDeclarationSyntax p: yield return p.Identifier.Text; break;
-                case FieldDeclarationSyntax f: foreach (var v in f.Declaration.Variables) yield return v.Identifier.Text; break;
-                case EventFieldDeclarationSyntax e: foreach (var v in e.Declaration.Variables) yield return v.Identifier.Text; break;
-                case BaseTypeDeclarationSyntax t: yield return t.Identifier.Text; break;
-            }
         }
 
         /// <summary>The changed types of a new build against the last one committed; null = everything (no comparison:
@@ -120,23 +184,20 @@ namespace Freefall.Editor
             }
 
             var changed = new HashSet<string>(own, StringComparer.Ordinal);
-            var offered = new HashSet<string>(StringComparer.Ordinal);
-            void Offer(string key, TypeFacts f)
-            {
-                if (!IsComponent(key)) offered.UnionWith(f.Offers);
-            }
-            foreach (var k in own) Offer(k, now[k]);
-            foreach (var k in gone) Offer(k, last[k]);
+            // Changed types that change those that use them: all but components
+            var spreading = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var k in own.Concat(gone))
+                if (!IsComponent(k)) spreading.Add(k);
             var via = new List<string>();
-            for (bool grew = offered.Count > 0; grew;)
+            for (bool grew = spreading.Count > 0; grew;)
             {
                 grew = false;
                 foreach (var (k, f) in now)
                 {
-                    if (changed.Contains(k) || !f.Uses.Overlaps(offered)) continue;
+                    if (changed.Contains(k) || !f.Uses.Overlaps(spreading)) continue;
                     changed.Add(k);
                     via.Add(k);
-                    Offer(k, f);
+                    if (!IsComponent(k)) spreading.Add(k);
                     grew = true;
                 }
             }
@@ -185,10 +246,9 @@ namespace Freefall.Editor
                 frontier.Push(key);
                 while (frontier.Count > 0)
                 {
-                    var uses = last[frontier.Pop()].Uses;
-                    foreach (var (k, f) in last)
+                    foreach (var k in last[frontier.Pop()].Uses)
                     {
-                        if (included.Contains(k) || !uses.Overlaps(f.Offers)) continue;
+                        if (included.Contains(k) || !last.ContainsKey(k)) continue;
                         if (assembly.GetType(k, false) is { } t && typeof(Component).IsAssignableFrom(t)) continue;
                         included.Add(k);
                         frontier.Push(k);
@@ -201,6 +261,38 @@ namespace Freefall.Editor
             }
             lock (s_versions) s_versions[KeyOf(type)] = version;
             return version;
+        }
+
+        /// <summary>The committed build's widest versions, for the reload's log line: how many types the most far-reaching
+        /// scripts' versions hold, and the build's mean. A version holding hundreds is a use that reaches too far.</summary>
+        internal static string Widest(IReadOnlyList<Assembly> assemblies, int count = 3)
+        {
+            var last = s_last;
+            if (last == null || assemblies.Count == 0) return "";
+            bool IsComponent(string key)
+            {
+                foreach (var a in assemblies)
+                    if (a.GetType(key, false) is { } t) return typeof(Component).IsAssignableFrom(t);
+                return false;
+            }
+            var components = new HashSet<string>(last.Keys.Where(IsComponent), StringComparer.Ordinal);
+            var sizes = new List<(string Key, int Size)>(last.Count);
+            var included = new HashSet<string>(StringComparer.Ordinal);
+            var frontier = new Stack<string>();
+            foreach (var key in last.Keys)
+            {
+                included.Clear();
+                included.Add(key);
+                frontier.Push(key);
+                while (frontier.Count > 0)
+                    foreach (var k in last[frontier.Pop()].Uses)
+                        if (!components.Contains(k) && last.ContainsKey(k) && included.Add(k)) frontier.Push(k);
+                sizes.Add((key, included.Count));
+            }
+            sizes.Sort((a, b) => b.Size.CompareTo(a.Size));
+            double mean = sizes.Average(s => s.Size);
+            return $"versions hold {mean:F1} types on average, at most " +
+                   string.Join(", ", sizes.Take(count).Select(s => $"{Short(new[] { s.Key })} {s.Size}"));
         }
 
         private static string Short(IEnumerable<string> keys)

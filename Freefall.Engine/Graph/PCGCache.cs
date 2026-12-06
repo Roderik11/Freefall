@@ -618,6 +618,7 @@ namespace Freefall.PCG
             s_maybe.Clear();
             s_firstStageSettled = false;
             s_prefabHashes.Clear();
+            lock (s_aboveHashes) s_aboveHashes.Clear();
             s_turned.Clear();
             s_next.Clear();
             s_clean.Clear();
@@ -936,6 +937,11 @@ namespace Freefall.PCG
             AddEntity(ref own, c.Entity, types, env);
             var spline = c.Entity.GetComponentInChildren<Spline>();
             if (spline?.Entity != null && spline.Entity != c.Entity) AddEntity(ref own, spline.Entity, types, env);
+            // and what is above it, as the scene saves it: a run may read it (the rock dresser's table and reaches under
+            // its tiles), as the code part has its types. Until 2026-12-06 that counted only as surroundings, through a
+            // parent reaching as far as the generators below it (Reach.IsGenerator)
+            for (var t = c.Entity.Transform?.Parent; t != null; t = t.Parent)
+                if (t.Entity != null) own.Add(AboveHash(t.Entity, env));
             parts.Own = own.Finish64();
 
             // Its graph's nodes and whatever is above it (the rock dresser over its tiles)
@@ -978,9 +984,9 @@ namespace Freefall.PCG
             return h.Finish();
         }
 
-        private static void AddEntity(ref Hasher h, Entity e, HashSet<Type> types, Env env)
+        private static void AddEntity(ref Hasher h, Entity e, HashSet<Type> types, Env env, bool uid = true)
         {
-            h.Add(e.UID);
+            if (uid) h.Add(e.UID);
             h.Add(e.Transform.Matrix);
             s_trace?.Append($"  entity {e.UID} '{e.Name}' {e.Transform.Matrix}\n");
             foreach (var component in e.Components)
@@ -998,6 +1004,23 @@ namespace Freefall.PCG
                     s_trace?.Append($"  asset {guid} {v:x16}\n");
                 }
             }
+        }
+
+        // An entity above generators, hashed as AddEntity hashes the generator's own but for its UID (once a load: the dresser
+        // is above 1,343). What it is and where, not which: the dresser's tiles hang under a container it makes at every
+        // load with a new UID, and with the UID every tile ran in every load
+        private static readonly Dictionary<Entity, ulong> s_aboveHashes = new();
+
+        private static ulong AboveHash(Entity e, Env env)
+        {
+            lock (s_aboveHashes)
+                if (s_aboveHashes.TryGetValue(e, out var known)) return known;
+            var h = Hasher.Start();
+            s_trace?.Append($"  above {e.UID} '{e.Name}'\n");
+            AddEntity(ref h, e, new HashSet<Type>(), env, uid: false);
+            ulong hash = h.Finish64();
+            lock (s_aboveHashes) s_aboveHashes[e] = hash;
+            return hash;
         }
 
         private static string WithoutUids(string yaml)
@@ -1355,7 +1378,8 @@ namespace Freefall.PCG
                 for (int i = 0; i < t.Count; i++)
                 {
                     var child = t.GetChild(i);
-                    if (child?.Entity == null || PCGComponent.IsOutput(child.Entity) || saved.Contains(child.Entity.UID)) continue;
+                    if (child?.Entity == null || PCGComponent.IsOutput(child.Entity) || saved.Contains(child.Entity.UID)
+                        || IsGenerator(child.Entity)) continue;
                     CollectTypes(child, saved);
                 }
             }
@@ -1363,6 +1387,12 @@ namespace Freefall.PCG
             // A body made at the load (a settlement's people, a herd's animals): it stands wherever it was put this time
             private static bool MadeAtLoad(Entity e) =>
                 e.DontSave && (e.GetComponent<Animator>() != null || e.GetComponent<NavMeshAgent>() != null);
+
+            // A generator below an entity (the rock dresser's tiles, made at the load): neither its reach nor its code is
+            // the entity's. Its code is in its own key, and what it puts out reaches its neighbours through what they read
+            // of it (ReadsOf), as a saved generator's does. Counted here until 2026-12-06, the dresser's tiles made it
+            // reach the whole map with their code, so an edit of RockDresser.cs changed every generator's surroundings
+            private static bool IsGenerator(Entity? e) => e?.GetComponent<PCGComponent>() != null;
 
             // A project script's type and version, hashed (0 for an engine or editor type), and noted for the stamp. Engine
             // code outside the PCG namespaces is Version's, as for the generators themselves
@@ -1439,7 +1469,7 @@ namespace Freefall.PCG
                 for (int i = 0; i < t.Count; i++)
                 {
                     var child = t.GetChild(i);
-                    if (child == null || PCGComponent.IsOutput(child.Entity)) continue;
+                    if (child == null || PCGComponent.IsOutput(child.Entity) || IsGenerator(child.Entity)) continue;
                     var cb = Of(child);
                     box.Add(cb);
                 }

@@ -176,7 +176,29 @@ namespace Freefall.Base
             Look();
         }
 
+        // A look that takes long says why, at most every ten seconds (2026-12-06: TestWorld's editor at 20 fps, every look
+        // 1.4 s with nothing below it in the profiler)
+        private static double s_slowSaid = double.NegativeInfinity;
+        private static long s_cellsWalked, s_judged;
+
         private static void Look()
+        {
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+            s_cellsWalked = s_judged = 0;
+            LookAtRings();
+            double ms = System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+            if (ms > 200 && Time.TotalTime - s_slowSaid > 10)
+            {
+                s_slowSaid = Time.TotalTime;
+                Debug.LogWarning("Vicinity", $"a look took {ms:F0} ms: {s_cellsWalked:N0} cells walked round {s_at.Count} viewer(s) " +
+                    $"out to {s_widest:F0} m, {s_judged:N0} things judged of {s_count:N0}, {s_active.Count:N0} in a ring, " +
+                    $"the ring changes told in {s_toldMs:F0} ms");
+            }
+        }
+
+        private static double s_toldMs;
+
+        private static void LookAtRings()
         {
             s_at.Clear();
             for (int i = s_viewers.Count - 1; i >= 0; i--)
@@ -195,20 +217,33 @@ namespace Freefall.Base
             for (int i = s_active.Count - 1; i >= 0; i--)
                 Judge(s_active[i]);
 
-            // The cells round each viewer, out to the widest middle ring
-            int reach = (int)MathF.Ceiling(s_widest / CellSize);
-            foreach (var at in s_at)
+            // The cells round each viewer, out to the widest middle ring; or every cell that holds anything, when there are
+            // fewer of those than the square would hold (2026-12-06: a camp registered at LODScale 1000 reached 575 km,
+            // and every look walked 428 million empty cells: 1.4 s, four times a second)
+            int reach = (int)MathF.Min(MathF.Ceiling(s_widest / CellSize), 1 << 20);
+            long side = 2L * reach + 1;
+            if (side * side * s_at.Count > s_cells.Count)
+            {
+                foreach (var list in s_cells.Values)
+                {
+                    s_cellsWalked++;
+                    for (int i = 0; i < list.Count; i++) Judge(list[i]);
+                }
+            }
+            else foreach (var at in s_at)
             {
                 int cx = (int)MathF.Floor(at.X / CellSize), cz = (int)MathF.Floor(at.Z / CellSize);
                 for (int x = cx - reach; x <= cx + reach; x++)
                     for (int z = cz - reach; z <= cz + reach; z++)
                     {
+                        s_cellsWalked++;
                         if (!s_cells.TryGetValue(Key(x, z), out var list)) continue;
                         for (int i = 0; i < list.Count; i++) Judge(list[i]);
                     }
             }
 
             // Told after the looking, so that what they do (register, move, unregister) does not upset it
+            long told = System.Diagnostics.Stopwatch.GetTimestamp();
             foreach (var (entry, ring) in s_changes)
             {
                 if (!entry.Registered || entry.Ring != ring) continue;
@@ -216,6 +251,7 @@ namespace Freefall.Base
                 catch (Exception e) { CallbackErrors.Report(entry.Item, nameof(IVicinity.RingChanged), e); }
             }
             s_changes.Clear();
+            s_toldMs = System.Diagnostics.Stopwatch.GetElapsedTime(told).TotalMilliseconds;
         }
 
         // Its ring by the nearest viewer, with slack on the way out
@@ -223,6 +259,7 @@ namespace Freefall.Base
         {
             if (entry.Looked == s_look || !entry.Registered) return;
             entry.Looked = s_look;
+            s_judged++;
 
             float nearest = float.MaxValue;
             var p = entry.Position;

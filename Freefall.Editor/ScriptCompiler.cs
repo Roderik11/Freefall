@@ -402,6 +402,8 @@ namespace Freefall.Editor
                 Debug.LogAlways($"[ScriptCompiler] Graphs with script nodes read back: {back} of {count}, {graphs.Rerun} run again");
             }
             ScriptChanges.Commit(build.Facts);
+            if (build.Facts != null)
+                Debug.LogAlways($"[ScriptCompiler] Uses resolved in {ScriptChanges.FactsMs:F0} ms; {ScriptChanges.Widest(LoadedAssemblies)}");
             Freefall.PCG.PCGCache.ScriptVersion = ScriptChanges.VersionOf;
             Freefall.PCG.PCGCache.ScriptType = FindScriptType;
 
@@ -546,7 +548,7 @@ namespace Freefall.Editor
 
             build.Pe = peStream.ToArray();
             build.Pdb = pdbStream.ToArray();
-            if (!release) build.Facts = ScriptChanges.FactsOf(syntaxTrees);
+            if (!release) build.Facts = ScriptChanges.FactsOf(syntaxTrees, compilation);
             return true;
         }
 
