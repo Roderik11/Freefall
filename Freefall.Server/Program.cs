@@ -31,7 +31,8 @@ namespace Freefall.Server
     /// world.db in the user folder; <c>none</c>: no store, any name plays as account 0), <c>--user &lt;folder&gt;</c> (a user
     /// folder of its own for the log, the audit, the shader cache and world.db: a second server on one PC),
     /// <c>--net-test store[:chars]</c> (<see cref="StoreTest"/>: a stand-in character per account, saved at each join, its
-    /// welcome padded to that many chars).
+    /// welcome padded to that many chars), <c>--no-pcg-cache</c> (every generator runs at the load, as in a build whose PCG
+    /// cache was not packed: for comparing a server's and a client's generated worlds).
     /// </summary>
     static class Program
     {
@@ -42,6 +43,7 @@ namespace Freefall.Server
         static int adminPort = AdminHost.DefaultPort;
         static int gamePort = Freefall.Net.Net.DefaultPort;
         static bool allowWrongWorld;
+        static bool noPcgCache;
         static bool tray = true;
         static string? logPath;
         static string? bindAddress;
@@ -128,6 +130,11 @@ namespace Freefall.Server
             Log($"[Server] Engine up in {engineUp.Elapsed.TotalSeconds:0.0} s");
 
             Engine.OpenGame(dataFolder, manifest);
+            if (noPcgCache)
+            {
+                Engine.Settings.PcgCache = false;
+                Log("[Server] --no-pcg-cache: every generator runs at the load");
+            }
             LoadScripts();
             // Created now: a server never draws, and nothing updates while it loads (Systems.CreatePending)
             Systems.CreatePending();
@@ -353,6 +360,9 @@ namespace Freefall.Server
                         break;
                     case "--allow-wrong-world":
                         allowWrongWorld = true;
+                        break;
+                    case "--no-pcg-cache":
+                        noPcgCache = true;
                         break;
                     case "--no-tray":
                         tray = false;

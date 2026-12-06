@@ -302,6 +302,10 @@ namespace Freefall.Serialization
                         current = entity;
                         entities.Add(entity);
                     }
+                    else if (obj is YAMLSerializer.LeftOutComponent leftOut)
+                    {
+                        current?.NoteLeftOut(leftOut.Type);
+                    }
                     else if (obj is Component component && current != null)
                     {
                         // A replay applied the document to the entity's own transform already (YAMLSerializer.Replay)

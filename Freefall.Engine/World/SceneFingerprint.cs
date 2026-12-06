@@ -325,11 +325,39 @@ namespace Freefall.World
                     var uids = deep.Split(',').Select(s => ulong.TryParse(s.Trim(), out var u) ? u : 0).ToHashSet();
                     foreach (var entity in sums.Keys.Where(e => uids.Contains(e.UID)))
                         DeepDump(text, entity.Transform, entity.Name);
+                    DumpRecords(text, uids);
                 }
                 File.WriteAllText(path, text.ToString());
                 Debug.LogAlways($"[SceneFingerprint] Written to {path}");
             }
             catch (Exception e) { Debug.LogWarning("[SceneFingerprint]", $"Could not write {path}: {e.Message}"); }
+        }
+
+        // The world cells' records under the top-level entities with those UIDs, by the generator that placed them: a count and
+        // a sum each ("G"), to find whose output differs between two processes (the rock dresser's 1,343 tiles are records,
+        // not entities, so DeepDump never sees them). FREEFALL_FINGERPRINT_RECORDS=<generator entity uid>,... lists every
+        // record of those generators ("r": mesh and place).
+        private static void DumpRecords(StringBuilder text, HashSet<ulong> under)
+        {
+            var listed = (Environment.GetEnvironmentVariable("FREEFALL_FINGERPRINT_RECORDS") ?? "")
+                .Split(',').Select(s => ulong.TryParse(s.Trim(), out var u) ? u : 0).Where(u => u != 0).ToHashSet();
+            var byOwner = new Dictionary<Entity, Sum>();
+            var records = new List<string>();
+            WorldCells.VisitRecords((owner, mesh, world) =>
+            {
+                var e = owner?.Entity;
+                var top = e?.Transform;
+                while (top?.Parent != null) top = top.Parent;
+                if (e == null || top?.Entity == null || !under.Contains(top.Entity.UID)) return;
+                if (!byOwner.TryGetValue(e, out var sum)) byOwner[e] = sum = new Sum();
+                Add(sum, mesh, world);
+                if (listed.Contains(e.UID))
+                    records.Add($"  r {e.UID} | {mesh.Name} | {world.M41:0.00} {world.M42:0.00} {world.M43:0.00}");
+            });
+            foreach (var (e, sum) in byOwner.OrderBy(p => p.Key.UID))
+                text.AppendLine($"G {e.UID} {sum.Count} {sum.Coarse:x16} {e.Name}");
+            records.Sort(StringComparer.Ordinal);
+            foreach (var line in records) text.AppendLine(line);
         }
 
         private static void DeepDump(StringBuilder text, Transform transform, string path)

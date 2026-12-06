@@ -62,8 +62,13 @@ namespace Freefall.Serialization
         internal sealed class Recipe
         {
             public Type? Type;              // null: the parse produced null here
+            public Type? LeftOut;           // a component this process left out here (Entity.LeftOut), in place of an object
             public readonly List<Op> Ops = new();
         }
+
+        /// <summary>A component the parse left out as not in this process (a [ClientOnly] one on a dedicated server), where
+        /// it stood among the documents: the entity before it notes the type (Entity.LeftOut).</summary>
+        internal sealed record LeftOutComponent(Type Type);
 
         internal enum OpKind { Set, DuplicateUid, UidRef, AssetStub, Nested, PrimitiveArray, PrimitiveList, List }
 
@@ -129,6 +134,11 @@ namespace Freefall.Serialization
             Entity? entity = null;   // the entity the documents after it belong to
             foreach (var recipe in recording.Documents)
             {
+                if (recipe.LeftOut != null)
+                {
+                    results.Add(new LeftOutComponent(recipe.LeftOut));
+                    continue;
+                }
                 try
                 {
                     object? instance;

@@ -13,6 +13,30 @@ namespace Freefall.Base
         private readonly List<Component> _components = new List<Component>();
         public IReadOnlyList<Component> Components => _components;
 
+        /// <summary>
+        /// The component types this process left out of the entity as the scene or prefab has it: [ClientOnly] ones on a
+        /// dedicated server, which its parse skips (Engine.RunsHere). Empty in the editor and on a client. Generation that
+        /// only asks whether something is there reads these too (<see cref="HasInScene"/>), so a server and its clients
+        /// generate the same world: the rock dresser keeps rock off waterfalls and map markers, both client-only, and a
+        /// server without a PCG cache dressed 232 of TestWorld's 1,343 tiles otherwise (2026-12-06).
+        /// </summary>
+        public IReadOnlyList<Type> LeftOut => (IReadOnlyList<Type>?)_leftOut ?? Array.Empty<Type>();
+        private List<Type>? _leftOut;
+
+        internal void NoteLeftOut(Type type) => (_leftOut ??= new List<Type>(1)).Add(type);
+
+        /// <summary>Whether the scene puts a component of this type (or a derived one) on the entity: one it holds, or one
+        /// this process left out (<see cref="LeftOut"/>). For generation, which must come out alike on a server.</summary>
+        public bool HasInScene(Type type)
+        {
+            foreach (var component in _components)
+                if (type.IsInstanceOfType(component)) return true;
+            if (_leftOut != null)
+                foreach (var left in _leftOut)
+                    if (type.IsAssignableFrom(left)) return true;
+            return false;
+        }
+
         // Adding a component of a type known only at run time to its ComponentCache<T> and taking it out: delegates made
         // once per component type, in place of GetMethod + Invoke with an argument array per call (558 ns per component
         // of every prefab copy, and as much again when it was destroyed: ram.md "What a spawn takes"). The map is made

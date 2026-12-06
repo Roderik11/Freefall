@@ -470,6 +470,13 @@ namespace Freefall.Serialization
                                     t_skipped ??= type.Name;
                                     if (_recording != null) _recording.Skipped ??= type.Name;
                                 }
+                                // and the entity it belongs to notes it (Entity.LeftOut): generation that asks whether
+                                // something is there must come out as on a client
+                                if (typeof(Freefall.Base.Component).IsAssignableFrom(type))
+                                {
+                                    results.Add(new LeftOutComponent(type));
+                                    _recording?.Documents.Add(new Recipe { LeftOut = type });
+                                }
                                 SkipToDocumentEnd(ref parser);
                                 continue;
                             }

@@ -36,7 +36,8 @@ namespace Freefall.Player
     /// user's by default), <c>--user &lt;folder&gt;</c> (a user folder of its own for the save, the options and player.log:
     /// %LOCALAPPDATA%\&lt;Product&gt;\Users\&lt;folder&gt;, or the path given; two games on one PC), <c>--netsim ms,loss%</c>
     /// (LiteNetLib's simulated latency and loss on what this client receives), <c>--net-test protocol|build|fingerprint</c>
-    /// (claims another one: the server's refusal is tested).
+    /// (claims another one: the server's refusal is tested), <c>--no-pcg-cache</c> (every generator runs at a load, as in a
+    /// build whose PCG cache was not packed: for comparing a client's and a server's generated worlds).
     /// </summary>
     static class Program
     {
@@ -52,6 +53,7 @@ namespace Freefall.Player
 
         static string gameFolder = AppContext.BaseDirectory;
         static bool windowed;
+        static bool noPcgCache;         // --no-pcg-cache: every generator runs at a load
         static System.Drawing.Size windowSize = new(1600, 900);
         static double screenshotAfter = double.NaN, quitAfter = -1, removeDeviceAfter = -1;
         static string? screenshotFile;
@@ -229,6 +231,11 @@ namespace Freefall.Player
             };
 
             Engine.OpenGame(dataFolder, manifest);
+            if (noPcgCache)
+            {
+                Engine.Settings.PcgCache = false;
+                Log("[Player] --no-pcg-cache: every generator runs at a load");
+            }
             LoadScripts();
             CommandBuffer.PrepareCuller(Engine.Device);
             CommandBuffer.InitializeCuller(Engine.Device);
@@ -489,6 +496,9 @@ namespace Freefall.Player
                         break;
                     case "--scene" when i + 1 < args.Length:
                         startSceneName = args[++i];
+                        break;
+                    case "--no-pcg-cache":
+                        noPcgCache = true;
                         break;
                     case "--remove-device" when i + 1 < args.Length:
                         removeDeviceAfter = double.Parse(args[++i], CultureInfo.InvariantCulture);
