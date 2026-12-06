@@ -271,6 +271,44 @@ namespace Freefall.UI
 
         private static readonly List<Control> _top = new();
 
+        /// <summary>
+        /// A point of the desktop (in units, as <c>Gui.MousePosition</c>) lies on the picture itself, clear of every panel
+        /// and piece of the HUD: what a drag lets go there falls into the world (ItemUI destroys one of the player's items
+        /// there). Layers over the whole picture (the marks, a fade) do not count. The bands are looked into, since they
+        /// only hold what game code adds: in a band, or in a layer as large as what holds it, a control smaller than what
+        /// holds it is a piece and a control as large is a layer, looked into in turn. A test of the desktop's own controls
+        /// alone takes the band for a layer at <see cref="Width"/> 1, finds no panel anywhere, and destroyed every item
+        /// moved within the pack in 0.1.62 and 0.1.63.
+        /// </summary>
+        public static bool OverPicture(Point at)
+        {
+            var desktop = Desktop;
+            if (desktop == null) return false;
+            foreach (var control in desktop.Controls)
+            {
+                if (!control.Visible || !control.Hit(at.x, at.y)) continue;
+                if (control == _band || control == _topBand)
+                {
+                    if (OnPiece(((Frame)control).Controls, at, control.Size)) return false;
+                }
+                else if (control.Size.x < desktop.Size.x || control.Size.y < desktop.Size.y)
+                    return false;
+            }
+            return true;
+        }
+
+        // A visible control under the point that is smaller than what holds it, or such a one inside a frame as large
+        private static bool OnPiece(ControlCollection controls, Point at, Point holder)
+        {
+            foreach (var control in controls)
+            {
+                if (!control.Visible || !control.Hit(at.x, at.y)) continue;
+                if (control.Size.x < holder.x || control.Size.y < holder.y) return true;
+                if (control is Frame layer && OnPiece(layer.Controls, at, control.Size)) return true;
+            }
+            return false;
+        }
+
         // Where a cover of the whole picture goes in: under the top band and the top covers
         private static int UnderTop(Desktop desktop)
         {
