@@ -9,9 +9,10 @@ namespace Freefall.Net
     /// The world's shared numbers, kept in step from the server (SERVER_PLAN.md 4c): the game hour, the sea's wave time and
     /// state, each water's ice. Everything else of the world either is the same bytes on both sides (terrain, placements,
     /// the PCG cache: the world fingerprint checks it) or follows from these (the weather is a function of the game hour).
-    ///   • The clock: in the welcome and then every 10 s. A client takes the server's hour once its scene is loaded (its
-    ///     WorldClock set the scene's own as it loaded), then steers by rate (<see cref="GameClock.RateScale"/>) and jumps
-    ///     only forward, never back: a backward jump makes every NPC plan its day again.
+    ///   • The clock: in the welcome and then every 10 s, and at once when the server's is set, stopped, started or paced
+    ///     anew (an admin's /api/server/clock). A client takes the server's hour once its scene is loaded (its WorldClock
+    ///     set the scene's own as it loaded), then steers by rate (<see cref="GameClock.RateScale"/>) and jumps only
+    ///     forward, never back: a backward jump makes every NPC plan its day again. A set on the server it follows either way.
     ///   • The sea: its wave time with the clock (a client slews towards it, and jumps when more than a second off); its
     ///     state (<see cref="SeaState"/>: the wind that raised it, its heading, the swell) in the welcome and whenever its
     ///     steps change, held on the client over its own weather, since ships float on the server's sea.
@@ -173,6 +174,9 @@ namespace Freefall.Net
         // ── Server ──
 
         private static long _clockSentAt;
+        private static int _clockSentJumps;
+        private static bool _clockSentRunning;
+        private static float _clockSentRate;
         private static SeaValues _seaSent;
         private static bool _seaSentOnce;
         private static int _iceTick = -1;
@@ -197,16 +201,29 @@ namespace Freefall.Net
             return all.Count > 0 ? all[0] : null;
         }
 
-        /// <summary>Net.Flush on the server while players are in: the clock every 10 s, the sea when it changed, the ice when it moved.</summary>
+        /// <summary>
+        /// Net.Flush on the server while players are in: the clock every 10 s and at once when it was set, stopped, started
+        /// or paced anew; the sea when it changed; the ice when it moved.
+        /// </summary>
         public static void ServerTick()
         {
             if (SceneManager.IsLoading) return;
             long now = Stopwatch.GetTimestamp();
-            if (_clockSentAt == 0 || Stopwatch.GetElapsedTime(_clockSentAt, now).TotalSeconds >= ClockEvery)
+            bool clockChanged = GameClock.Jumps != _clockSentJumps || GameClock.Running != _clockSentRunning
+                                || GameClock.GameSecondsPerSecond != _clockSentRate;
+            bool due = _clockSentAt == 0 || Stopwatch.GetElapsedTime(_clockSentAt, now).TotalSeconds >= ClockEvery;
+            if (due || clockChanged)
             {
+                // Said only when the change sends it early (with no players in, nothing is sent and the welcome carries it)
+                if (!due)
+                    Debug.LogAlways($"[Net] The clock was set: day {GameClock.Day}, hour {GameClock.TimeOfDay:0.000}, " +
+                                    $"{(GameClock.Running ? $"running at {GameClock.GameSecondsPerSecond:0.#} game s/s" : "stopped")}: sent at once");
                 _clockSentAt = now;
                 var clock = new ClockMessage { Tick = Engine.TickCount, TickRate = Net.TickRate };
                 ReadState(ref clock.World);
+                _clockSentJumps = clock.World.Jumps;
+                _clockSentRunning = clock.World.Running;
+                _clockSentRate = clock.World.Rate;
                 Net.SendToAll(clock);
             }
 

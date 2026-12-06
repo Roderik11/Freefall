@@ -44,6 +44,11 @@
         <div class="big"><span id="ws">-</span> <span class="muted small">MB working set</span></div>
         <div class="muted small">private <span id="private">-</span> MB, heap <span id="heap">-</span> MB, GC <span id="gc">-</span></div>
       </div>
+      <div class="card">
+        <h2>Clock</h2>
+        <div class="big"><span id="clockTime">-</span> <span class="muted small">day <span id="clockDay">-</span></span></div>
+        <div id="clockInfo" class="muted small"></div>
+      </div>
     </section>
 
     <section class="panel">
@@ -142,6 +147,13 @@
         <form id="loadScene" class="row">
           <select id="scenes" name="scene"></select>
           <button type="submit">Load scene</button>
+        </form>
+        <form id="setClock" class="row">
+          <input name="hour" placeholder="hour (21:30)" size="11">
+          <input name="day" placeholder="day" inputmode="numeric" size="5">
+          <input name="rate" placeholder="game s/s" inputmode="decimal" size="8">
+          <button type="submit">Set clock</button>
+          <button type="button" id="runClock">Stop clock</button>
         </form>
         <form id="shutdown" class="row">
           <input name="seconds" value="60" inputmode="decimal" size="5"> <span class="muted small">s</span>

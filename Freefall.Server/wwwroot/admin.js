@@ -99,8 +99,20 @@ function showStatus(s) {
   $('shutdownInfo').textContent = s.shutdown
     ? 'Shutdown in ' + Math.ceil(s.shutdown.inSeconds) + ' s' + (s.shutdown.reason ? ': ' + s.shutdown.reason : '') : '';
 
+  showClock(s.clock);
   showViewers(s.viewers);
   showPlayers(s.players || [], s.gamePort);
+}
+
+// The game time; the button stops a running clock and starts a stopped one
+let clockRunning = true;
+function showClock(c) {
+  if (!c) return;
+  clockRunning = c.running;
+  $('clockTime').textContent = c.time;
+  $('clockDay').textContent = c.day;
+  $('clockInfo').textContent = c.running ? 'running at ' + c.rate + ' game s/s' : 'stopped';
+  $('runClock').textContent = c.running ? 'Stop clock' : 'Run clock';
 }
 
 function bytes(n) {
@@ -396,6 +408,20 @@ $('loadScene').addEventListener('submit', e => {
   if (!scene || !confirm(`Load ${scene}? The scene now loaded goes.`)) return;
   act('POST', '/api/server/scene/load', { scene }, r => `Loading ${r.scene}`).then(refreshStatus);
 });
+
+$('setClock').addEventListener('submit', e => {
+  e.preventDefault();
+  const f = e.target;
+  const body = {};
+  if (f.hour.value.trim()) body.hour = f.hour.value.trim();
+  if (f.day.value.trim()) body.day = parseInt(f.day.value, 10);
+  if (f.rate.value.trim()) body.rate = parseFloat(f.rate.value);
+  if (!Object.keys(body).length) { say('Give an hour (21:30 or 21.5), a day or a pace in game seconds per second', false); return; }
+  act('POST', '/api/server/clock', body, r => r.said).then(r => { if (r) showClock(r.clock); });
+});
+
+$('runClock').addEventListener('click', () =>
+  act('POST', '/api/server/clock', { running: !clockRunning }, r => r.said).then(r => { if (r) showClock(r.clock); }));
 
 $('shutdown').addEventListener('submit', e => {
   e.preventDefault();

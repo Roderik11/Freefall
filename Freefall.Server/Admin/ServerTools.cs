@@ -137,6 +137,22 @@ namespace Freefall.Server.Admin
             [Description("Cancel a pending shutdown instead")] bool cancel = false)
             => cancel ? McpBridge.Post("/api/server/shutdown/cancel") : McpBridge.Post("/api/server/shutdown", new { seconds, reason });
 
+        [McpServerTool(Name = "server_clock", Title = "Game time", OpenWorld = false)]
+        [Description("The game time, read or set. With no arguments it reads it: day, hour, whether it runs and how fast. " +
+                     "'hour' sets that hour of today, as the Dev tab's slider does (earlier hours go back); 'day' moves the " +
+                     "calendar (moons and the climate's weather with it); 'running' false stops the clock at its hour; 'rate' " +
+                     "paces it in game seconds per real second (TestWorld's 3.6: a game hour in about 17 min). Every player's " +
+                     "clock follows at once, and the weather, the sky and the NPCs' days with it.")]
+        public static Task<CallToolResult> Clock(
+            [Description("Hour of the day: 21.5, or \"21:30\"")] string? hour = null,
+            [Description("Day number, 0 or more")] int? day = null,
+            [Description("Run (true) or stop (false) the clock")] bool? running = null,
+            [Description("Game seconds per real second")] float? rate = null)
+        {
+            if (hour == null && day == null && running == null && rate == null) return McpBridge.Get("/api/server/clock");
+            return McpBridge.Post("/api/server/clock", new { hour, day, running, rate });
+        }
+
         [McpServerTool(Name = "audit_log", Title = "Audit log", ReadOnly = true, OpenWorld = false)]
         [Description("The audit log's last entries: every command that changed something, when, from which endpoint and client, " +
                      "with what arguments and its status.")]

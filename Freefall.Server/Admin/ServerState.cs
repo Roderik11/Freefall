@@ -212,6 +212,7 @@ namespace Freefall.Server.Admin
                 Sockets = Program.Host?.Sockets.Count ?? 0,
                 GamePort = Freefall.Net.Net.Port,
                 Players = ServerPlayers.Describe(),
+                Clock = ServerClock.Now(),
             };
             Snapshot = snapshot;
             return snapshot;
@@ -263,6 +264,8 @@ namespace Freefall.Server.Admin
         public int GamePort { get; init; }
         /// <summary>The players who joined and those still joining: endpoint, round trip, loss, bytes.</summary>
         public List<PlayerStatus> Players { get; init; } = new();
+        /// <summary>The game time: day, hour, whether it runs and how fast (POST /api/server/clock sets it).</summary>
+        public ClockStatus Clock { get; init; } = null!;
     }
 
     /// <summary>The process's memory from GetProcessMemoryInfo: cheap, where Process.WorkingSet64 walks every process.</summary>
