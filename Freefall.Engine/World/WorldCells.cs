@@ -1009,10 +1009,59 @@ namespace Freefall.World
                 ulong id = IdOf(o, record);
                 if (kept != null) WorldState.Put(id, o.Uid, kept);
                 else WorldState.Remove(id);
+                UnnameCopy(copy, id);
             }
             s_states.Clear();   // script components: held here they would keep a reloaded script assembly from unloading
             slice.Stateful = null;
         }
+
+        // ── Copies by their record's id ──
+        // A record's id comes from its owner's UID, its prefab and its place alone, so every machine that placed the same
+        // records gives it the same id: a game names a placement by it across the network (a node worked online, SERVER_PLAN
+        // 5e). The copies with state that are spawned now, by id and back; a scene load forgets them all.
+
+        private static readonly Dictionary<ulong, Entity> s_copyById = new();
+        private static readonly Dictionary<Entity, ulong> s_idByCopy = new();
+        private static bool s_namesListening;
+
+        private static void NameCopy(Entity copy, ulong id)
+        {
+            if (!s_namesListening)
+            {
+                s_namesListening = true;
+                SceneManager.LoadStarted += _ =>
+                {
+                    s_copyById.Clear();
+                    s_idByCopy.Clear();
+                };
+            }
+            s_copyById[id] = copy;
+            s_idByCopy[copy] = id;
+        }
+
+        private static void UnnameCopy(Entity copy, ulong id)
+        {
+            if (s_copyById.TryGetValue(id, out var named) && named == copy) s_copyById.Remove(id);
+            s_idByCopy.Remove(copy);
+        }
+
+        /// <summary>
+        /// The id of the record a near cell's copy with state shows (<paramref name="entity"/>, or the copy it is part of): the
+        /// same on every machine that placed the same records, which is how a game names a placement across the network. False
+        /// for anything that is no such copy (a copy without state of its own has no id).
+        /// </summary>
+        public static bool RecordIdOf(Entity? entity, out ulong id)
+        {
+            id = 0;
+            if (s_idByCopy.Count == 0) return false;
+            for (var t = entity?.Transform; t != null; t = t.Parent)
+                if (t.Entity != null && s_idByCopy.TryGetValue(t.Entity, out id)) return true;
+            return false;
+        }
+
+        /// <summary>The copy spawned now for the record with id <paramref name="id"/> (<see cref="RecordIdOf"/>), or null while its cell is away.</summary>
+        public static Entity? CopyOf(ulong id)
+            => s_copyById.TryGetValue(id, out var copy) && !copy.IsBeingDestroyed && copy.Transform != null ? copy : null;
 
         /// <summary>Everything the owner placed goes: its cells' entities, instances, far form and records.</summary>
         public static void Clear(Component owner)
@@ -1312,6 +1361,7 @@ namespace Freefall.World
                 {
                     (slice.Stateful ??= new()).Add((e, i));
                     LoadState(o, e, i);
+                    NameCopy(e, IdOf(o, i));
                 }
             }
             slice.Spawned = root;
