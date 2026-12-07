@@ -16,10 +16,12 @@ namespace Freefall.Animation
         /// <summary>
         /// <paramref name="clip"/>, made on <paramref name="source"/>, as a clip of <paramref name="target"/>: a
         /// rotation channel for every target bone the rigs share, and the hips' travel as position keys, scaled from
-        /// the one rig's height to the other's. Null when the rigs share no bones.
+        /// the one rig's height to the other's. Null when the rigs share no bones. With <paramref name="aboveAtBind"/>
+        /// the source's bones above its hips keep their bind and the clip's keys on them are passed over: for clip files
+        /// whose top bone hangs under a node the source rig does not have (ModelImporter.RetargetAboveAtBind).
         /// </summary>
         public static AnimationClip Bake(AnimationClip clip, Skeleton source, Skeleton target,
-            FingerRetargeting fingers = FingerRetargeting.KeepShape)
+            FingerRetargeting fingers = FingerRetargeting.KeepShape, bool aboveAtBind = false)
         {
             if (clip == null || source?.Bones == null || target?.Bones == null) return null;
             var map = HumanoidTemplate.TryMap(source, target, fingers) ?? BoneMap.CreateFromNames(source, target);
@@ -40,6 +42,15 @@ namespace Freefall.Animation
                 for (int p = dstBones[dstRoot].Parent; p >= 0; p = dstBones[p].Parent)
                     dstParentWorld = dstParentWorld * dstBones[p].BindPoseMatrix;
             if (!Matrix4x4.Invert(dstParentWorld, out var toDstParent)) toDstParent = Matrix4x4.Identity;
+
+            // The source's bones above its hips, whose keys are passed over (aboveAtBind)
+            bool[] atBind = null;
+            if (aboveAtBind && (uint)srcRoot < (uint)srcBones.Length)
+            {
+                atBind = new bool[srcBones.Length];
+                for (int p = srcBones[srcRoot].Parent; p >= 0; p = srcBones[p].Parent)
+                    atBind[p] = true;
+            }
 
             // A key per frame of the clip, evenly from its start to its end
             int frames = Math.Max(1, (int)MathF.Round(clip.Duration));
@@ -63,7 +74,8 @@ namespace Freefall.Animation
                 for (int j = 0; j < srcBones.Length; j++)
                 {
                     var pose = srcBones[j].BindPose;
-                    channels[j]?.GetBoneTransform(srcBones[j], ticks, ref pose);
+                    if (atBind == null || !atBind[j])
+                        channels[j]?.GetBoneTransform(srcBones[j], ticks, ref pose);
                     var local = Matrix4x4.CreateScale(pose.Scale)
                               * Matrix4x4.CreateFromQuaternion(pose.Rotation)
                               * Matrix4x4.CreateTranslation(pose.Position);

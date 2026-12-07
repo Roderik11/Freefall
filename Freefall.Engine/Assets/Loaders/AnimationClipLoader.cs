@@ -92,7 +92,7 @@ namespace Freefall.Assets.Loaders
                 return clip;
             }
 
-            var baked = ClipRetarget.Bake(clip, source, target);
+            var baked = ClipRetarget.Bake(clip, source, target, aboveAtBind: importer.RetargetAboveAtBind);
             if (baked == null)
             {
                 Debug.LogWarning("AnimationClipLoader", $"'{clip.Name}': {source.Name} and {target.Name} share no bones; it plays as made");

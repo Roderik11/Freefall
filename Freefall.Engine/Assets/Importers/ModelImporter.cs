@@ -346,6 +346,17 @@ namespace Freefall.Assets.Importers
         /// </summary>
         public string RetargetFrom = string.Empty;
 
+        /// <summary>
+        /// With <see cref="RetargetTo"/>: the bones above the hips of the skeleton the clips were made on keep that
+        /// skeleton's bind instead of the clip's keys. For clip files that hang their top bone under a node the rig's
+        /// file does not have, so the keys there are relative to it and say nothing about the rig (Raisecreation's
+        /// Gliding & Aerial Traversal pack: the clips' root under an armature node turned −90° about X, the rig's root
+        /// turned so itself; taken as keyed, every pose came out tipped 90°, 2026-12-07). Off: a turn keyed above the
+        /// hips reaches them (a rider's root turning him from the horse's side to its saddle).
+        /// </summary>
+        [Description("With Retarget To: the bones above the hips stay at the rig's bind, for clip files whose top bone hangs under a node the rig lacks (poses tipped 90° otherwise). Off: a turn keyed above the hips reaches them.")]
+        public bool RetargetAboveAtBind;
+
         /// <summary>The members above, for inspectors that show them next to a mesh.</summary>
         public static readonly string[] LODGenerationMembers =
             { nameof(GenerateLODs), nameof(LODRatios), nameof(LODMinTriangles), nameof(LODPixelError) };
