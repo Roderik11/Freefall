@@ -67,6 +67,13 @@
           <tbody id="players"></tbody>
         </table>
       </div>
+      <form id="lift" class="row" title="Puts a player straight up from where it stands, to fall into the sky; its client takes it there through the dark">
+        <input name="player" placeholder="player (empty: everyone)" size="24">
+        <input name="up" value="2000" required inputmode="decimal" size="6"> <span class="muted small">m over the ground</span>
+        <button type="submit">Up into the air</button>
+        <span class="muted small">click a player's row to choose it</span>
+      </form>
+      <div id="liftMessage" class="small"></div>
     </section>
 
     <section class="panel">

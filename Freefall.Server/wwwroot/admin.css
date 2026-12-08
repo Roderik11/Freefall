@@ -149,8 +149,9 @@ td button { padding: 1px 6px; font-size: 12px; }
 .log .warnline { color: var(--warn); }
 .log .admin { color: var(--accent); }
 
-#message.ok { color: var(--ok); }
-#message.bad { color: var(--bad); }
+#message.ok, #liftMessage.ok { color: var(--ok); }
+#message.bad, #liftMessage.bad { color: var(--bad); }
+#players tr.can-lift { cursor: pointer; }
 
 /* A text box that filters a list under it (the Gifts panel) */
 .picker { position: relative; display: inline-block; }

@@ -11,6 +11,7 @@ let hz = 60;
 let points = [];           // {t, avg, max} per second for the chart
 let socket = null;
 let connected = false;
+let playerEntries = [];    // the players in the world with an account, for the lift into the air (from the status)
 
 // --- REST ---
 
@@ -127,6 +128,7 @@ function showPlayers(players, port) {
     (players.length > joined ? ', ' + (players.length - joined) + ' joining' : '');
   const body = $('players');
   body.replaceChildren();
+  playerEntries = [];
   for (const p of players) {
     const tr = document.createElement('tr');
     const cells = [p.id, p.name, p.account || '-', p.state, p.endPoint || '-', fixed(p.roundTripMs, 0) + ' ms', fixed(p.lossPercent, 1) + ' %',
@@ -136,6 +138,14 @@ function showPlayers(players, port) {
       const td = document.createElement('td');
       td.textContent = value;
       tr.appendChild(td);
+    }
+    if (p.state === 'joined' && p.account) {
+      const entry = { name: p.name, key: String(p.account), hint: '#' + p.id + ', account ' + p.account };
+      playerEntries.push(entry);
+      tr.className = 'can-lift';
+      tr.title = 'Click: choose ' + p.name + ' to put into the air';
+      // On the press, not the click: the table is drawn anew every second, which can swallow a click
+      tr.addEventListener('mousedown', () => pick($('lift').player, entry));
     }
     body.appendChild(tr);
   }
@@ -669,6 +679,37 @@ $('train').addEventListener('submit', e => {
   const account = giftAccount();
   if (!account) return;
   gift('/api/game/train', { account, training: pickedKey(e.target.training, catalog.trainings), times: parseFloat(e.target.times.value) || 1 });
+});
+
+// --- Into the air: the game's teleport route with "up", for one player or everyone in the world, each where it stands ---
+
+picker($('lift').player, () => playerEntries, () => 'no player is in the world');
+
+function liftSays(text, ok) {
+  const m = $('liftMessage');
+  m.textContent = text;
+  m.className = 'small ' + (ok ? 'ok' : 'bad');
+}
+
+$('lift').addEventListener('submit', async e => {
+  e.preventDefault();
+  const up = parseFloat(e.target.up.value);
+  if (!(up >= 0 && up <= 20000)) { liftSays('Give the height over the ground in metres, from 0 to 20000', false); return; }
+  const named = pickedKey(e.target.player, playerEntries);
+  const everyone = !named;
+  const accounts = everyone ? playerEntries.map(p => p.key) : [named];
+  if (!accounts.length) { liftSays('No player is in the world', false); return; }
+  if (everyone && !confirm('Put all ' + accounts.length + ' players ' + up + ' m into the air, each where it stands?')) return;
+
+  // All at once, so players standing together arrive in the sky together
+  const results = await Promise.allSettled(accounts.map(account => api('POST', '/api/game/teleport', { account, up })));
+  const nameOf = key => (playerEntries.find(p => p.key === key) || { name: key }).name;
+  const failed = results.map((r, i) => r.status === 'rejected' ? nameOf(accounts[i]) + ': ' + r.reason.message : null).filter(Boolean);
+  const done = results.length - failed.length;
+  if (!everyone) liftSays(failed.length ? failed[0] : results[0].value.said, !failed.length);
+  else liftSays(done + (done === 1 ? ' player' : ' players') + ' put ' + up + ' m over the ground where each stands' +
+                (failed.length ? '; not: ' + failed.join('; ') : ''), !failed.length);
+  refreshAudit();
 });
 
 async function loadScenes() {
