@@ -641,7 +641,7 @@ namespace Freefall.Components
         {
             TerrainCollisionSystem.Register(this);
             _sinceLook = float.MaxValue;
-            SceneManager.Loading?.WaitFor(_ => UpdatePages(Engine.Settings.TerrainCollisionRadius, force: true), "Terrain collision");
+            SceneManager.Loading?.WaitForGround(_ => UpdatePages(Engine.Settings.TerrainCollisionRadius, force: true), "Terrain collision");
             return NoPieces;
         }
 

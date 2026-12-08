@@ -204,24 +204,69 @@ namespace Freefall.World
                     var slice = _toSpawn[next++].Slice;
                     if (slice.Gone || !slice.Near || slice.Spawned != null) continue;
                     copiesLeft -= slice.Records.Count;
-                    long t0 = Stopwatch.GetTimestamp();
-                    Spawn(slice);
-                    Stats.SpawnMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
-                    if (slice.Spawned == null) continue;
-                    Stats.SpawnedEntities += slice.Records.Count;
-                    Stats.Spawned++;
-                    done++;
-                    foreach (var g in slice.Groups)
-                        if (g.Draws != null)
-                        {
-                            g.DropInstancesIn = 2;
-                            Dropping.Add(g);
-                        }
+                    if (SpawnNear(slice)) done++;
                 }
             _toSpawn.RemoveRange(0, next);
 
             Stats.MaxFrameMs = Math.Max(Stats.MaxFrameMs, Stopwatch.GetElapsedTime(start).TotalMilliseconds);
             Queued = _toSpawn.Count + _toInstance.Count;
+        }
+
+        // A near slice's entities made; its groups' instances go two frames later, once the entities draw. Whether they were
+        private static bool SpawnNear(Slice slice)
+        {
+            if (slice.Gone || !slice.Near || slice.Spawned != null) return false;
+            long t0 = Stopwatch.GetTimestamp();
+            Spawn(slice);
+            Stats.SpawnMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            if (slice.Spawned == null) return false;
+            Stats.SpawnedEntities += slice.Records.Count;
+            Stats.Spawned++;
+            foreach (var g in slice.Groups)
+                if (g.Draws != null)
+                {
+                    g.DropInstancesIn = 2;
+                    Dropping.Add(g);
+                }
+            return true;
+        }
+
+        protected internal override void Initialize() => SceneManager.LoadStarted += OnLoadStarted;
+
+        protected internal override void Destroy() => SceneManager.LoadStarted -= OnLoadStarted;
+
+        private bool _loadLooked;
+
+        // Every scene load waits for the slices near the viewers as ground work (SceneLoad.WaitForGround)
+        private void OnLoadStarted(SceneLoad load)
+        {
+            _loadLooked = false;
+            load.WaitForGround(SpawnNearForLoad, "World cells round the viewers");
+        }
+
+        /// <summary>
+        /// A scene load's ground work, in its waiting step once everything generated is placed: a look round the viewers,
+        /// then their near slices spawned nearest first within the slice's deadline. The containers' bodies wake in the
+        /// load's waking step (the load goes back to it for what this made), so their colliders are in before the player is
+        /// stood on the ground (2026-12-08: a player saved on a rock or a kit house's floor fell into it in the first
+        /// frames, before its cell came). Instances and the far tier still come in the first frames. Main thread.
+        /// </summary>
+        private bool SpawnNearForLoad(long deadline)
+        {
+            if (OwnerCount == 0) return true;
+            if (!_loadLooked)
+            {
+                _loadLooked = true;
+                using (s_lookMarker.Auto()) Look();
+                Looks++;
+            }
+            int next = 0;
+            using (s_spawnMarker.Auto())
+                while (next < _toSpawn.Count && (next == 0 || Stopwatch.GetTimestamp() < deadline))
+                    SpawnNear(_toSpawn[next++].Slice);
+            _toSpawn.RemoveRange(0, next);
+            Queued = _toSpawn.Count + _toInstance.Count;
+            return _toSpawn.Count == 0;
         }
 
         // The viewers, with the camera last (it alone when there are no viewers): who a look is made for. A server has no

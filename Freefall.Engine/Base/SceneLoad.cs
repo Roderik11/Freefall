@@ -242,6 +242,22 @@ namespace Freefall.Base
         }
 
         /// <summary>
+        /// As <see cref="WaitFor(Func{long, bool}, string)"/>, for the ground round the viewers that other work stands
+        /// things on: the terrain's collision, the world cells' entities with their colliders. It runs before any other
+        /// main-thread work, in the order given among ground work, so the player stood on the ground in the load
+        /// (CharacterController's "Player") finds the rock or the house floor it was saved on. Until 2026-12-08 the
+        /// terrain's collision came after the player in TestWorld's loads, and no world cell was spawned in a load at all:
+        /// a player saved on a rock fell into it in the first frames, before its cell came.
+        /// </summary>
+        public void WaitForGround(Func<long, bool> work, string what)
+        {
+            if (work == null || IsDone) return;
+            _work.Insert(_groundWork++, (work, what));
+        }
+
+        private int _groundWork;   // how many of the first items of _work are ground work
+
+        /// <summary>
         /// Run steps until done, <paramref name="deadline"/> (a Stopwatch timestamp) has passed, or the step
         /// <paramref name="stopBefore"/> is reached (LoadNow: clear and read, nothing more). Main thread.
         /// </summary>
@@ -406,7 +422,13 @@ namespace Freefall.Base
                         }
                         if (done)
                         {
-                            _work.RemoveAt(0);
+                            // By identity: ground work given while it ran went in front of it
+                            int at = _work.IndexOf((work, what));
+                            if (at >= 0)
+                            {
+                                if (at < _groundWork) _groundWork--;
+                                _work.RemoveAt(at);
+                            }
                             _workDone.Add(what);
                         }
                         // What it made wakes first
