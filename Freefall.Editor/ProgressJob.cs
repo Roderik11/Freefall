@@ -111,6 +111,7 @@ namespace Freefall.Editor
         {
             _popup.Close();
             Interlocked.CompareExchange(ref _running, null, this);
+            ScriptCompiler.JobEnded();   // scripts saved during the job are swapped in now
         }
 
         void Publish(string step, string detail, float stepFraction)

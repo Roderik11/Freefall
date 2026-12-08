@@ -226,8 +226,30 @@ namespace Freefall.Editor
             {
                 // A newer change already compiled (or is compiling): only the latest build gets swapped in
                 if (generation != Volatile.Read(ref _buildGeneration)) return;
+                // A long job runs (the world map's bake, a publish): the swap waits for its end (JobEnded). Swapped under it,
+                // the job's own code was cut off mid-await on the old assembly, its popup never closed and what it had set
+                // for its run was never put back (2026-12-08: a map bake hung at tile 53 of 256 when a script was saved)
+                if (ProgressJob.Running is { } job)
+                {
+                    bool first = _held == null;
+                    _held = build;
+                    if (first) Debug.LogAlways($"[ScriptCompiler] Scripts compiled; they are swapped in when {job.Title} is done");
+                    return;
+                }
+                _held = null;
                 Swap(build);
             });
+        }
+
+        // The latest build compiled while a job ran, swapped in at its end
+        private static BuildResult? _held;
+
+        /// <summary>Main thread, by ProgressJob as a job ends: the scripts saved during it are swapped in now.</summary>
+        internal static void JobEnded()
+        {
+            if (_held is not { } build || ProgressJob.Running != null) return;
+            _held = null;
+            Swap(build);
         }
 
         /// <summary>
