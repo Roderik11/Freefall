@@ -35,6 +35,32 @@ namespace Freefall.UI
         // Rasterizations started before anyone asked (Prefetch), taken by the registration that needs them
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<(string, int, int), System.Threading.Tasks.Task<Raster>> _prefetched = new();
 
+        // Where each glyph's outline lies against its pen position on the line's top, in ems: left, top, right,
+        // bottom per Charset entry, NaN for one without ink. Read once per font file and scaled to each size
+        // (outlines are unhinted, so they scale exactly): a fresh font collection pays 12-17 ms to read them, and
+        // every size and UI scale of a face builds one, the scaled ones on the main thread (SquidRenderer.FontToDraw).
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<byte[], float[]> _outlinesByData = new();
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, float[]> _outlinesByPath = new();
+
+        private static float[] Outlines(FontFamily family, FontStyle style, StringFormat format)
+        {
+            const float em = 1000f;
+            var extents = new float[Charset.Length * 4];
+            using var outline = new System.Drawing.Drawing2D.GraphicsPath();
+            for (int i = 0; i < Charset.Length; i++)
+            {
+                outline.Reset();
+                outline.AddString(Charset[i].ToString(), family, (int)style, em, PointF.Empty, format);
+                var bounds = outline.GetBounds();
+                bool ink = bounds.Width > 0 && bounds.Height > 0;
+                extents[i * 4] = ink ? bounds.Left / em : float.NaN;
+                extents[i * 4 + 1] = bounds.Top / em;
+                extents[i * 4 + 2] = bounds.Right / em;
+                extents[i * 4 + 3] = bounds.Bottom / em;
+            }
+            return extents;
+        }
+
         /// <summary>Start rasterizing on a worker now; SquidRenderer.RegisterRuntimeFont takes the result.</summary>
         public static void Prefetch(string ttfPath, int pixelSize, int letterSpacing)
         {
@@ -60,7 +86,7 @@ namespace Freefall.UI
         {
             using var collection = new PrivateFontCollection();
             collection.AddFontFile(ttfPath);
-            return Rasterize(collection.Families[0], pixelSize, letterSpacing);
+            return Rasterize(collection.Families[0], ttfPath, pixelSize, letterSpacing);
         }
 
         /// <summary>Rasterize a font file's bytes. Any thread.</summary>
@@ -72,7 +98,7 @@ namespace Freefall.UI
             {
                 using var collection = new PrivateFontCollection();
                 collection.AddMemoryFont(pinned.AddrOfPinnedObject(), fontFile.Length);
-                return Rasterize(collection.Families[0], pixelSize, letterSpacing);
+                return Rasterize(collection.Families[0], fontFile, pixelSize, letterSpacing);
             }
             finally
             {
@@ -89,7 +115,8 @@ namespace Freefall.UI
             return result;
         }
 
-        private static Raster Rasterize(FontFamily family, int pixelSize, int letterSpacing)
+        /// <param name="file">The font file's path or bytes, which its outlines are kept by.</param>
+        private static Raster Rasterize(FontFamily family, object file, int pixelSize, int letterSpacing)
         {
             // A single-weight file only answers to the style it was built as.
             var style = new[] { FontStyle.Regular, FontStyle.Bold, FontStyle.Italic, FontStyle.Bold | FontStyle.Italic }
@@ -106,7 +133,22 @@ namespace Freefall.UI
             const int pad = 1;
             int atlasWidth = pixelSize >= 20 ? 1024 : 512;
             int lineHeight;
+            var measured = new List<(char c, int w, float advance)>(Charset.Length);
             var cells = new List<(char c, int x, int y, int w, float advance)>();
+
+            // A glyph is drawn from the line's top at its pen position, but its ink may leave the cell that gives
+            // it: the accents on capitals rise above the font's ascent (Alegreya Sans: 2-3 px at 14-34 px) and
+            // tails reach past the advance. The atlas keeps that much empty room around every cell, and the
+            // glyph's quad covers the room above, below and to the right, so the ink is drawn with its own glyph.
+            // Rows 1 px apart let it into the bottom of the glyph above, which then showed faint dashes a line gap
+            // under the text (2026-12-08). Measured from the outlines; the extra pixel is for hinting and
+            // anti-aliasing. Ink left of the pen position stays clipped (Font.DrawString does not use OffsetX;
+            // Roboto Condensed's accents on ì, ï, Ì, Ï reach there); the room there only keeps it out of the glyph
+            // before.
+            int above = 0, below = 0, left = 0, right = 0;
+            float[] outlines = file is byte[] bytes
+                ? _outlinesByData.GetValue(bytes, _ => Outlines(family, style, format))
+                : _outlinesByPath.GetOrAdd((string)file, _ => Outlines(family, style, format));
 
             using (var scratch = new Bitmap(1, 1, PixelFormat.Format32bppArgb))
             using (var g = System.Drawing.Graphics.FromImage(scratch))
@@ -114,22 +156,42 @@ namespace Freefall.UI
                 g.TextRenderingHint = hint;
                 lineHeight = (int)Math.Ceiling(font.GetHeight(g));
 
-                int x = 0, y = 0;
-                foreach (char c in Charset)
+                for (int i = 0; i < Charset.Length; i++)
                 {
+                    char c = Charset[i];
                     float width = g.MeasureString(c.ToString(), font, PointF.Empty, format).Width;
                     int cellWidth = (int)Math.Ceiling(width) + pad * 2;
-                    if (x + cellWidth > atlasWidth)
-                    {
-                        x = 0;
-                        y += lineHeight + pad;
-                    }
-                    cells.Add((c, x, y, cellWidth, width));
-                    x += cellWidth + pad;
+                    measured.Add((c, cellWidth, width));
+
+                    // Where its outline lies against its cell (drawn at the cell's top left + pad)
+                    if (float.IsNaN(outlines[i * 4])) continue;
+                    above = Math.Max(above, (int)Math.Ceiling(-outlines[i * 4 + 1] * pixelSize));
+                    below = Math.Max(below, (int)Math.Ceiling(outlines[i * 4 + 3] * pixelSize - lineHeight));
+                    left = Math.Max(left, (int)Math.Ceiling(-(pad + outlines[i * 4] * pixelSize)));
+                    right = Math.Max(right, (int)Math.Ceiling(pad + outlines[i * 4 + 2] * pixelSize - cellWidth));
                 }
             }
 
-            int atlasHeight = cells[^1].y + lineHeight;
+            above = Math.Max(0, above) + 1;
+            below = Math.Max(0, below) + 1;
+            left = Math.Max(0, left) + 1;
+            right = Math.Max(0, right) + 1;
+
+            {
+                int x = left, y = above;
+                foreach (var (c, cellWidth, width) in measured)
+                {
+                    if (x + cellWidth + right > atlasWidth)
+                    {
+                        x = left;
+                        y += below + lineHeight + above;
+                    }
+                    cells.Add((c, x, y, cellWidth, width));
+                    x += cellWidth + right + left;
+                }
+            }
+
+            int atlasHeight = cells[^1].y + lineHeight + below;
 
             using var atlas = new Bitmap(atlasWidth, atlasHeight, PixelFormat.Format32bppArgb);
             using (var g = System.Drawing.Graphics.FromImage(atlas))
@@ -153,11 +215,13 @@ namespace Freefall.UI
             var glyphs = new Dictionary<char, Freefall.Graphics.Font.Glyph>(cells.Count);
             foreach (var cell in cells)
             {
+                // The cell and its room above, below and to the right: the quad is drawn that much higher
                 glyphs[cell.c] = new Freefall.Graphics.Font.Glyph
                 {
-                    Rect = new RectF(cell.x, cell.y, cell.w, lineHeight),
-                    Width = cell.w,
-                    Height = lineHeight,
+                    Rect = new RectF(cell.x, cell.y - above, cell.w + right, above + lineHeight + below),
+                    Width = cell.w + right,
+                    Height = above + lineHeight + below,
+                    OffsetY = -above,
                     Advance = cell.advance,
                 };
             }
