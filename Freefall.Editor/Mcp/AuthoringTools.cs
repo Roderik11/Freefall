@@ -24,6 +24,17 @@ namespace Freefall.Editor.Mcp
                      "and editable settings with their types and defaults. Read this before graph_edit.")]
         public static Task<CallToolResult> NodeTypes() => McpBridge.Get("/api/graph/nodetypes");
 
+        [McpServerTool(Name = "component_docs", Title = "What a component's fields mean", ReadOnly = true, OpenWorld = false)]
+        [Description("What each member of a component or asset type does, from the code itself: type, enum values (each with its meaning), " +
+                     "default, range, header, and the field's description; its inspector buttons and what they do. Works for engine types " +
+                     "(HeightStamp, SplatStamp, DecoStamp, WaterBody, PCGComponent, RuntimeMesh...), assets (TerrainLayer, Biome...) and the " +
+                     "project's script components (TownPad, LaneRoute...). Read it before setting fields you have not used. Without 'types': the " +
+                     "type names with a line each, filtered by 'search'.")]
+        public static Task<CallToolResult> ComponentDocs(
+            [Description("Type names, comma-separated, e.g. 'SplatStamp,DecoStamp'")] string? types = null,
+            [Description("Without 'types': only type names or summaries containing this")] string? search = null)
+            => McpBridge.Get("/api/component/docs", ("types", types), ("search", search));
+
         [McpServerTool(Name = "graph_get", Title = "Get graph", ReadOnly = true, OpenWorld = false)]
         [Description("A node graph asset (e.g. PCGGraph): nodes with ids, types, settings and ports; connections as " +
                      "{from:{node,port}, to:{node,port}} (producer → consumer); and the entities whose PCGComponent uses it.")]

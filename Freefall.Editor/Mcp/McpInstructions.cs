@@ -8,10 +8,26 @@ namespace Freefall.Editor.Mcp
 
             Workflow
             - Start with editor_status. If no project is open, use project_list_recent + project_open.
-            - Scene elements are component compositions (e.g. a paved street = Spline + MeshRenderer + RuntimeMesh; a country
-              road = Spline + SplatStamp + HeightStamp + PCG). Build each with one entity_build call. The how-to for roads,
-              towns, terrain stamps, PCG, lighting and verified asset facts lives in the repo's Claude Code skill
-              'freefall-scene-building' (.claude/skills/freefall-scene-building) — follow it when building scenes.
+            - Before any scene work read the repo's .claude/skills/freefall-scene-building/reference.md whole: the one sheet
+              for stamps, grass, water levels, PCG, town plans, roads, the builders, recipes and the checks after each change.
+              What a component's or asset's field means comes from the code: component_docs types=A,B.
+            - The ten rules that cost the most when broken:
+              1. Look at the spot (pictures from above and at eye height, the stamps under it) before changing it, and
+                 check with pictures after; a script's numbers are not a check.
+              2. Find the builder that owns a thing (TownPlan, RiverBuilder, WoodlandBuilder, RockDresser, LaneRoute...)
+                 and change its input; hand edits to its output are undone by its next run.
+              3. Stamps run in ascending Priority within three separate stacks (height, paint, decoration). A Set only
+                 flattens what lower priorities built: read the stamps under a site and outrank every Add you cross.
+              4. A closed-spline HeightStamp fades INWARD and grows by its Radius (default 4): Radius 0 ends it on the outline.
+              5. Grass grows through meshes and water. Clear it by painting a layer the grass does not need under the
+                 surface, or with a DecoStamp Multiply 0 above every Add (P1000) on the surface's own outline. Paint
+                 does not clear entries that need no layer, such as the rushes along every shore.
+              6. A river's surface is its spline Y + Depth x width^DepthWithWidth; build decks and floors from that level.
+              7. Scatter moves only when its PCG reruns: pcg_execute the areas round a new stamp or building. ExcludeStamps
+                 sees only local SplatStamps.
+              8. Doors are never blocked; nothing (walls, hedges, props) crosses a street or a door. Check doors at eye height.
+              9. Never save the scene unasked (the user saves). Prefab instances keep no overrides.
+              10. Every scene-building lesson goes into reference.md as a rule.
             - Verify visual changes with screenshot: target='editor' shows the whole UI (inspector, console, panels),
               target='viewport' only the 3D view; use 'crop' at maxSize=0 to inspect small details at full resolution.
             - After an action, console_log shows warnings/errors it produced (console_clear first to isolate them).
@@ -51,9 +67,8 @@ namespace Freefall.Editor.Mcp
             - Spline entity pivots belong at the centre of their points, not at the origin, so users can move them by the transform.
               entity_build takes world points and sets the pivot. After editing Spline.Points directly, call spline_recenter.
             - Author graphs with graph_node_types → graph_get → graph_edit (add/set/remove/connect in one call; re-runs users).
-              Key nodes: SplineSampler (Area / PerEdge + EdgeInset/OrientOutward), TerrainProjection, HeightFilter, SlopeFilter,
-              DensityNoise(Scale)+DensityFilter, ExcludeStamps (roads/fields), ExcludeObstacles (buildings/props), TranformPoints,
-              SelfPruning, SpawnPrefab. pcg_execute reports spawn counts.
+              A node's seed hangs on its id: change settings with 'set', never by removing and re-adding nodes. graph_edit
+              re-runs every user of the graph. With Cells on, pcg_execute's counts are containers, not placements: look.
             - Bulk stamp or spline work (tens or hundreds of HeightStamps/SplatStamps placed, edited, moved or deleted): call
               pcg_pause paused=true first and pcg_pause paused=false when done. Paused, each change only queues the PCG
               components it touches; the resume regenerates each of them once. A scene load resumes it; editor_status shows it.
@@ -64,7 +79,9 @@ namespace Freefall.Editor.Mcp
 
             Limits
             - C# engine/editor changes need a rebuild and editor restart (editor_shutdown first; the DLL is locked while running).
-            - Shaders/effects compile at startup — no hot reload; a restart is needed to see shader edits.
+            - Shaders hot-reload from the checkout's Freefall.Engine/Resources/Shaders when saved.
+            - Saving a project script reloads scripts and re-lays every TownPlan: the editor may not answer for a while;
+              wait with editor_status, then read console_log.
             - This server is stateless: after an editor restart, calls simply work again once it is back up.
             """;
     }
