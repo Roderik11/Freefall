@@ -221,7 +221,7 @@ namespace Freefall.Assets
         /// on Save Changed Assets. A terrain saved before 4c has no pages file, so its first bake puts it there. Compared, not assumed from an edit: stamps and the generators that move them
         /// also rebake while a scene loads, to the same maps. Editor only, without the splat rebake <see cref="MarkDirty"/> adds.
         /// </summary>
-        internal void CheckMapsAgainstSaved()
+        internal void CheckMapsAgainstSaved(bool afterLoad = false)
         {
             if (!Engine.IsEditor || IsDirty) return;
 
@@ -234,7 +234,7 @@ namespace Freefall.Assets
                     load.Completed += _ =>
                     {
                         _checkAfterLoad = false;
-                        CheckMapsAgainstSaved();
+                        CheckMapsAgainstSaved(afterLoad: true);
                     };
                 }
                 return;
@@ -242,6 +242,7 @@ namespace Freefall.Assets
 
             if (MapsHash() != _savedMapsHash)
             {
+                if (afterLoad) TellChangedByLoad("its heights or holes differ from the saved ones");
                 base.MarkDirty();
                 return;
             }
@@ -250,9 +251,19 @@ namespace Freefall.Assets
             // before the hash existed): now they are known. Saved once, a load can keep the map without baking.
             if (PagesStampsHash != 0 && BakedStampsHash != PagesStampsHash)
             {
+                if (afterLoad) TellChangedByLoad("its heights equal the saved ones, but its stamps hash otherwise");
                 BakedStampsHash = PagesStampsHash;
                 base.MarkDirty();
             }
+        }
+
+        // A load left the terrain changed with nothing edited: which stamps differ from those the saved heights came from
+        private void TellChangedByLoad(string what)
+        {
+            string stamps = SavedStampList == null ? "the saved stamps are not known (saved before 2026-12-11)"
+                          : PagesStampList == null ? "this bake's stamps are not known"
+                          : TerrainBaker.DescribeStampChanges(SavedStampList, PagesStampList) ?? "no stamp differs";
+            Debug.LogAlways($"[Terrain] '{Name}' changed by the scene's load: {what}; stamps against the saved heights: {stamps}");
         }
 
         // FNV-1a over the CPU store's heights and holes, page by page (TerrainPages.Hash)
@@ -365,6 +376,13 @@ namespace Freefall.Assets
         [Reflection.DontSerialize]
         [JsonIgnore]
         internal ulong PagesStampsHash;
+
+        /// <summary>The stamps <see cref="HeightmapStampsHash"/> and <see cref="PagesStampsHash"/> came from, one by one
+        /// (<see cref="TerrainBaker.HeightPlan.Contributions"/>), and those of the saved heights: what a save writes beside
+        /// the cache (<c>Cache/Terrain/&lt;pages&gt;.stamps.txt</c>) and a load names when its stamps hash otherwise.</summary>
+        [Reflection.DontSerialize]
+        [JsonIgnore]
+        internal IReadOnlyList<TerrainBaker.StampContribution>? HeightmapStampList, PagesStampList, SavedStampList;
 
         /// <summary>
         /// The pages in <see cref="Pages"/> came from the saved file and the GPU pool has yet to get them: TerrainRenderer

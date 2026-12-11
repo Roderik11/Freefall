@@ -138,6 +138,39 @@ namespace Freefall.PCG
         /// <summary>A saved entity as a load's surroundings found it: its item's hash and where it reaches.</summary>
         private readonly record struct Reached(ulong Item, Reach.Box Box);
 
+        // ── Runs between loads (the editor's) ──
+        // A generator that runs while the scene is edited (its spline moved, its graph or a script it uses changed) put out
+        // what a load would, and a save keeps it (SceneSaved) instead of dropping the entry and leaving the run to the next
+        // load. Until 2026-12-11 a save only dropped: every generator a session's script or graph edit reran ran once more at
+        // the next load (293 of TestWorld's after a day of town work, 98 s). What a run read is not worked out while it runs
+        // (the surroundings come from the saved YAML), so a run is kept only where that cannot have changed under it: its
+        // own and code parts as they were when it ran, its surroundings and ground as at the load or the save before (any
+        // change there and its run is let go, since the editor reruns no generator when a house beside it moves), and a
+        // reader's run after the last run of every generator it reads.
+
+        /// <summary>A run in the editor between loads: its placements as a load's run would keep them.</summary>
+        private sealed class EditRun
+        {
+            public byte[] Data = Array.Empty<byte>();
+            public int Placements;
+            public long Seq;
+            public ulong Own, Code;
+        }
+
+        private static readonly Dictionary<ulong, EditRun> s_edited = new();
+        private static readonly Dictionary<ulong, long> s_lastRun = new();   // by UID: when it last ran or was put back
+        private static readonly HashSet<ulong> s_cleanNow = new();           // whose output now is all in the world cells
+        private static readonly Dictionary<ulong, (ulong Env, ulong Ground)> s_settled = new();   // as at the load or the last save
+        private static long s_runSeq;
+        // One asset-version pass and one hash per entity above generators for every run of a frame (the dresser's tiles rerun
+        // by the hundred), never kept past it
+        private static int s_editTick = -1;
+        private static Env? s_editEnv;
+        private static readonly Dictionary<Entity, ulong> s_editAbove = new();
+
+        /// <summary>The editor, editing: no load running, not in play.</summary>
+        private static bool Editing => Enabled && Engine.HostedByEditor && Engine.IsEditor && !s_active && !SceneManager.IsLoading;
+
         // For the load's summary
         private static int s_restored, s_ran, s_kept, s_missed, s_dropped;
         private static long s_restoredPlacements;
@@ -165,6 +198,11 @@ namespace Freefall.PCG
         internal static void BeginLoad(SceneLoad load, byte[] yaml)
         {
             Reset();
+            // The runs of the scene before are no part of this one
+            s_edited.Clear();
+            s_lastRun.Clear();
+            s_cleanNow.Clear();
+            s_settled.Clear();
             if (!Enabled || load.Scene == null || string.IsNullOrEmpty(load.Scene.Guid)) return;
             s_player = !Engine.HostedByEditor;
             // Only a load of the scene as saved writes the file: its stamp must describe the scene a build packs. Play and
@@ -440,6 +478,7 @@ namespace Freefall.PCG
                 foreach (var (c, entry) in done)
                 {
                     c.RestoreEnd();
+                    s_lastRun[c.UID] = ++s_runSeq;
                     s_turned.Add(c);   // a run after this in the same load works its key out again (Record)
                     s_next[c.UID] = entry;
                     s_clean.Add(c.UID);
@@ -460,7 +499,8 @@ namespace Freefall.PCG
         /// </summary>
         internal static Recorder? Record(PCGComponent c, IPlacementSink? sink)
         {
-            if (!s_active) return null;
+            s_lastRun[c.UID] = ++s_runSeq;
+            if (!s_active) return RecordEdit(c, sink);
             s_ran++;
             // Readers after it read what it puts out, whatever kind of load this is (a generator that woke late too)
             Register(c);
@@ -507,6 +547,11 @@ namespace Freefall.PCG
                         : recorder.Spoiled ? "a prefab or material without a GUID"
                         : output != null && output.Transform.Count != WorldCells.LiveOf(c) ? "entities beside its placements"
                         : null;
+            if (!s_active)
+            {
+                RanEdit(c, recorder, why);
+                return;
+            }
             if (why != null)
             {
                 s_clean.Remove(c.UID);
@@ -529,6 +574,71 @@ namespace Freefall.PCG
         }
 
         private static void NotKept(string why) => s_notKept[why] = s_notKept.GetValueOrDefault(why) + 1;
+
+        // A run while the scene is edited: taken down for the next save when its output goes all into the world cells
+        private static Recorder? RecordEdit(PCGComponent c, IPlacementSink? sink)
+        {
+            if (!Editing) return null;
+            if (sink is not WorldCells.Sink)
+            {
+                s_cleanNow.Remove(c.UID);
+                s_edited.Remove(c.UID);
+                return null;
+            }
+            return new Recorder(sink, writes: true);
+        }
+
+        private static void RanEdit(PCGComponent c, Recorder recorder, string? why)
+        {
+            if (why != null || !Editing || EditParts(c) is not { } parts)
+            {
+                if (why != null) s_cleanNow.Remove(c.UID);
+                s_edited.Remove(c.UID);
+                return;
+            }
+            s_cleanNow.Add(c.UID);
+            var data = recorder.ToArray();
+            s_edited[c.UID] = new EditRun
+            {
+                Data = data, Placements = recorder.Count, Seq = s_lastRun.GetValueOrDefault(c.UID),
+                Own = parts.Own, Code = parts.Code,
+            };
+        }
+
+        // Its own and code parts as they are now, as Compute works them out (the surroundings are not: SceneSaved)
+        private static (ulong Own, ulong Code)? EditParts(PCGComponent c)
+        {
+            if (c.Entity == null || c.Graph == null) return null;
+            if (s_editTick != Engine.TickCount || s_editEnv == null)
+            {
+                s_editTick = Engine.TickCount;
+                s_editEnv = new Env();
+                s_editAbove.Clear();
+            }
+            var env = s_editEnv;
+            try
+            {
+                var types = new HashSet<Type>();
+                ulong own = OwnPart(c, env, types, e =>
+                {
+                    if (s_editAbove.TryGetValue(e, out var known)) return known;
+                    var h = Hasher.Start();
+                    AddEntity(ref h, e, new HashSet<Type>(), env, uid: false);
+                    return s_editAbove[e] = h.Finish64();
+                });
+                return (own, CodePart(c, types, noteUsed: false));
+            }
+            catch (Exception) { return null; }   // kept by the next load's run instead
+        }
+
+        // A load in the editor is over: what it put out and its surroundings are where the runs after it start from
+        private static void SettleLoad()
+        {
+            if (s_player || !Engine.HostedByEditor) return;
+            s_cleanNow.UnionWith(s_clean);
+            foreach (var (c, p) in s_parts)
+                s_settled[c.UID] = (p.Env, p.Ground);
+        }
 
         /// <summary>The load is over: the file is written again on a worker (when it finished), and the state let go.</summary>
         internal static string EndLoad(bool write)
@@ -574,6 +684,7 @@ namespace Freefall.PCG
                     try { File.WriteAllText(Path.ChangeExtension(s_path, ".trace.txt"), s_trace.ToString()); }
                     catch (IOException) { }
                 }
+                SettleLoad();
             }
             Reset();
             return summary;
@@ -928,38 +1039,9 @@ namespace Freefall.PCG
             var env = s_env;
             if (env == null || c.Entity == null || c.Graph == null) return null;
             var parts = new Parts();
-
-            // Itself: its components and its spline's as the scene would save them, with their world matrices
-            var own = Hasher.Start();
-            own.Add(Version);
-            own.Add(c.UID);
             var types = new HashSet<Type>();
-            AddEntity(ref own, c.Entity, types, env);
-            var spline = c.Entity.GetComponentInChildren<Spline>();
-            if (spline?.Entity != null && spline.Entity != c.Entity) AddEntity(ref own, spline.Entity, types, env);
-            // and what is above it, as the scene saves it: a run may read it (the rock dresser's table and reaches under
-            // its tiles), as the code part has its types. Until 2026-12-06 that counted only as surroundings, through a
-            // parent reaching as far as the generators below it (Reach.IsGenerator)
-            for (var t = c.Entity.Transform?.Parent; t != null; t = t.Parent)
-                if (t.Entity != null) own.Add(AboveHash(t.Entity, env));
-            parts.Own = own.Finish64();
-
-            // Its graph's nodes and whatever is above it (the rock dresser over its tiles)
-            foreach (var node in c.Graph.Nodes) types.Add(node.GetType());
-            for (var t = c.Entity.Transform?.Parent; t != null; t = t.Parent)
-                if (t.Entity != null)
-                    foreach (var component in t.Entity.Components) types.Add(component.GetType());
-            var sorted = new List<string>();
-            foreach (var type in types)
-            {
-                var version = Code.VersionOf(type);
-                s_codeUsed[type] = version;
-                sorted.Add(type.FullName + "=" + version);
-            }
-            sorted.Sort(StringComparer.Ordinal);
-            var code = Hasher.Start();
-            foreach (var s in sorted) code.Add(s);
-            parts.Code = code.Finish64();
+            parts.Own = OwnPart(c, env, types, e => AboveHash(e, env));
+            parts.Code = CodePart(c, types, noteUsed: true);
 
             // What lies round it
             bool bounded = c.TryGetRegion(out var min, out var max);
@@ -971,6 +1053,44 @@ namespace Freefall.PCG
             parts.Reads = 0x5EAD5EAD5EAD5EADUL;
             s_trace?.Append($"{c.UID} '{c.Entity.Name}' own {parts.Own:x16} code {parts.Code:x16} env {parts.Env:x16}\n");
             return parts;
+        }
+
+        // Itself: its components and its spline's as the scene would save them, with their world matrices, and what is above
+        // it (its types go into types for the code part)
+        private static ulong OwnPart(PCGComponent c, Env env, HashSet<Type> types, Func<Entity, ulong> above)
+        {
+            var own = Hasher.Start();
+            own.Add(Version);
+            own.Add(c.UID);
+            AddEntity(ref own, c.Entity!, types, env);
+            var spline = c.Entity!.GetComponentInChildren<Spline>();
+            if (spline?.Entity != null && spline.Entity != c.Entity) AddEntity(ref own, spline.Entity, types, env);
+            // and what is above it, as the scene saves it: a run may read it (the rock dresser's table and reaches under
+            // its tiles), as the code part has its types. Until 2026-12-06 that counted only as surroundings, through a
+            // parent reaching as far as the generators below it (Reach.IsGenerator)
+            for (var t = c.Entity.Transform?.Parent; t != null; t = t.Parent)
+                if (t.Entity != null) own.Add(above(t.Entity));
+            return own.Finish64();
+        }
+
+        // Its graph's nodes, its own components' types and whatever is above it (the rock dresser over its tiles)
+        private static ulong CodePart(PCGComponent c, HashSet<Type> types, bool noteUsed)
+        {
+            foreach (var node in c.Graph!.Nodes) types.Add(node.GetType());
+            for (var t = c.Entity!.Transform?.Parent; t != null; t = t.Parent)
+                if (t.Entity != null)
+                    foreach (var component in t.Entity.Components) types.Add(component.GetType());
+            var sorted = new List<string>();
+            foreach (var type in types)
+            {
+                var version = Code.VersionOf(type);
+                if (noteUsed) s_codeUsed[type] = version;
+                sorted.Add(type.FullName + "=" + version);
+            }
+            sorted.Sort(StringComparer.Ordinal);
+            var code = Hasher.Start();
+            foreach (var s in sorted) code.Add(s);
+            return code.Finish64();
         }
 
         private static Key KeyOf(in Parts parts)
@@ -1722,14 +1842,20 @@ namespace Freefall.PCG
                 if (s_engine != null) return s_engine;
                 var names = new List<Type>();
                 foreach (var t in typeof(PCGCache).Assembly.GetTypes())
-                    // Not the cache itself: how it keys and keeps changes nothing a graph puts out (its file says its format)
-                    if (t.DeclaringType == null && t != typeof(PCGCache) && t.Namespace is { } ns && (ns.StartsWith("Freefall.PCG") || ns.StartsWith("Freefall.Graph")))
+                    // Not the cache itself: how it keys and keeps changes nothing a graph puts out (its file says its format).
+                    // The namespaces whole: "Freefall.Graph" as a prefix took in Freefall.Graphics, the renderer's 145 types,
+                    // so an edit of GraphicsDevice made every generator of TestWorld run at the next load (2026-12-11)
+                    if (t.DeclaringType == null && t != typeof(PCGCache) && t.Namespace is { } ns && (InNamespace(ns, "Freefall.PCG") || InNamespace(ns, "Freefall.Graph")))
                         names.Add(t);
                 names.Sort((a, b) => string.CompareOrdinal(a.FullName, b.FullName));
                 var h = Hasher.Start();
                 foreach (var t in names) { h.Add(t.FullName); h.Add(IlOf(t)); }
                 return s_engine = h.Finish64().ToString("x16");
             }
+
+            // A namespace or one inside it ("Freefall.Graph", "Freefall.Graph.Nodes"), never one that only starts alike
+            private static bool InNamespace(string ns, string root)
+                => ns.Length == root.Length ? ns == root : ns.StartsWith(root, StringComparison.Ordinal) && ns[root.Length] == '.';
 
             private const BindingFlags All = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
 
@@ -2162,6 +2288,8 @@ namespace Freefall.PCG
 
             var sw = Stopwatch.StartNew();
             var parts = new Dictionary<ulong, Parts>();
+            Dictionary<ulong, Entry> fresh;
+            Dictionary<string, int> let;
             Stamp stamp;
             string? trace = null;
             // The reach the last load found, if it was of this scene: what is built after a load's keys must not count
@@ -2171,7 +2299,13 @@ namespace Freefall.PCG
                 s_trace = Trace ? new StringBuilder() : null;
                 s_env = Env.Build(scene.Yaml, entities, atLoad);
                 foreach (var c in ComponentCache<PCGComponent>.All)
-                    if (!c.IsDestroyed && c.Entity is { IsBeingDestroyed: false } && Compute(c) is { } p) parts[c.UID] = p;
+                    if (!c.IsDestroyed && c.Entity is { IsBeingDestroyed: false } && Compute(c) is { } p)
+                    {
+                        parts[c.UID] = p;
+                        s_parts[c] = p;
+                        Register(c);
+                    }
+                fresh = KeepEditRuns(parts, out let);
                 stamp = StampOfSave(scene.Yaml);
                 trace = s_trace?.ToString();
             }
@@ -2199,13 +2333,17 @@ namespace Freefall.PCG
                     if (fileStamp == null || entries == null) return;
                     var kept = new List<Entry>(entries.Count);
                     var changes = new Dictionary<string, int>();
+                    int renewed = 0;
                     foreach (var e in entries.Values)
                     {
+                        // Ran again since and kept from that run: this entry's placements are what it put out before
+                        if (fresh.ContainsKey(e.Uid)) { renewed++; continue; }
                         string? change = parts.TryGetValue(e.Uid, out var now) ? Changed(e.Parts, now) : "gone";
                         if (change == null) kept.Add(e);
                         else changes[change] = changes.GetValueOrDefault(change) + 1;
                     }
-                    if (kept.Count == entries.Count && SameStamp(stamp, fileStamp))
+                    kept.AddRange(fresh.Values);
+                    if (fresh.Count == 0 && kept.Count == entries.Count && SameStamp(stamp, fileStamp))
                     {
                         Debug.LogAlways($"[PCGCache] '{name}' saved: all {kept.Count:N0} entries hold, file unchanged (keys {keysMs:F0} ms)");
                         return;
@@ -2213,12 +2351,78 @@ namespace Freefall.PCG
                     var w = Stopwatch.StartNew();
                     Write(path, stamp, kept);
                     s_lastWriteMs = w.Elapsed.TotalMilliseconds;
-                    Debug.LogAlways($"[PCGCache] '{name}' saved: {kept.Count:N0} of {entries.Count:N0} entries hold" +
+                    Debug.LogAlways($"[PCGCache] '{name}' saved: {kept.Count - fresh.Count:N0} of {entries.Count:N0} entries hold" +
                                     (changes.Count > 0 ? " (dropped for a change of " + string.Join(", ", ToList(changes)) + ")" : "") +
+                                    (fresh.Count > 0 ? $"; {fresh.Count:N0} kept from runs since the load ({renewed:N0} of them in place of an entry)" : "") +
+                                    (let.Count > 0 ? "; runs since the load let go: " + string.Join(", ", ToList(let)) : "") +
                                     $", stamped with the saved scene (keys {keysMs:F0} ms, file written in {s_lastWriteMs:F0} ms)");
                 }
                 catch (Exception ex) { Debug.LogWarning("PCGCache", $"Writing '{path}' after the save failed: {ex.Message}"); }
             });
+        }
+
+        /// <summary>
+        /// At a save: the entries of the generators that ran since the load or the save before, from those runs, where the
+        /// runs are what a load would put out now (see <see cref="EditRun"/>). Every generator's surroundings and ground
+        /// become where its next runs start from. <paramref name="let"/> says why runs were not kept. Main thread, inside
+        /// the save's keys (s_env, s_parts, s_order).
+        /// </summary>
+        private static Dictionary<ulong, Entry> KeepEditRuns(Dictionary<ulong, Parts> parts, out Dictionary<string, int> let)
+        {
+            var fresh = new Dictionary<ulong, Entry>();
+            let = new Dictionary<string, int>();
+            // What is all in the world cells now, for the readers' reads (ReadsOf)
+            s_clean.UnionWith(s_cleanNow);
+            var order = new List<PCGComponent>(s_order);
+            order.Sort(PCGComponent.CompareOrder);
+            foreach (var c in order)
+            {
+                if (!parts.TryGetValue(c.UID, out var p)) continue;
+                bool settled = s_settled.TryGetValue(c.UID, out var was) && was.Env == p.Env && was.Ground == p.Ground;
+                s_settled[c.UID] = (p.Env, p.Ground);
+                if (!s_edited.TryGetValue(c.UID, out var run)) continue;
+                string? why = !settled ? "surroundings or ground changed"
+                            : run.Own != p.Own ? "itself changed since"
+                            : run.Code != p.Code ? "code changed since"
+                            : c.ReadStage > 0 && !ReadAfter(c, run.Seq) ? "what it reads ran after it"
+                            : null;
+                if (why == null && c.ReadStage > 0)
+                {
+                    if (ReadsOf(c) is { } reads) p.Reads = reads;
+                    else why = "what it reads has no key";
+                }
+                if (why != null)
+                {
+                    let[why] = let.GetValueOrDefault(why) + 1;
+                    s_edited.Remove(c.UID);   // nothing that changes back can make it right again
+                    continue;
+                }
+                fresh[c.UID] = new Entry
+                {
+                    Uid = c.UID, Key = KeyOf(p), Parts = p, Data = run.Data, Offset = 0, Length = run.Data.Length,
+                    Placements = run.Placements,
+                };
+            }
+            foreach (var uid in fresh.Keys) s_edited.Remove(uid);   // the file has them; a run after this one replaces it
+            return fresh;
+        }
+
+        // Every generator a reader reads round its area last ran or was put back before the reader's run: the editor reruns a
+        // reader after what it reads (PCGScheduler.OutputChanged), and this is that order seen
+        private static bool ReadAfter(PCGComponent c, long seq)
+        {
+            var (min, max, bounded) = s_regions.TryGetValue(c, out var r) ? r : (default, default, false);
+            var lo = min - new Vector2(ReadsPadding);
+            var hi = max + new Vector2(ReadsPadding);
+            foreach (var u in s_order)
+            {
+                if (u == c || u.IsDestroyed || !c.Sees(u)) continue;
+                var (umin, umax, ubounded) = s_regions.TryGetValue(u, out var ur) ? ur : (default, default, false);
+                if (bounded && ubounded && (umax.X < lo.X || umin.X > hi.X || umax.Y < lo.Y || umin.Y > hi.Y)) continue;
+                if (s_lastRun.TryGetValue(u.UID, out var at)) { if (at > seq) return false; }
+                else if (u.HasOutput) return false;
+            }
+            return true;
         }
 
         // Which of the parts known before a run differ ("itself+surroundings"), or null when none does

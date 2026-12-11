@@ -335,6 +335,9 @@ namespace Freefall.Assets
             internal readonly List<HeightStampDescriptorGPU> Descriptors = new();
             internal readonly List<StampSplinePointGPU> SplinePoints = new();
             internal readonly List<string> Sources = new();   // GUIDs of the heightmap textures, in the order the plan uses them
+            /// <summary>Each stamp's own part, in bake order (<see cref="StampContribution"/>): which stamps differ when two
+            /// plans hash otherwise.</summary>
+            internal readonly List<StampContribution> Contributions = new();
 
             // Brushes: the heightmap textures the stamps read, each once, and which descriptor or import step reads which.
             // The plan holds a placeholder (BrushPlaceholder) where a brush's bindless index goes; the indices go in only
@@ -614,6 +617,7 @@ namespace Freefall.Assets
 
             foreach (var stamp in stamps)
             {
+                int d0 = plan.Descriptors.Count, p0 = plan.SplinePoints.Count, st0 = plan.Steps.Count, so0 = plan.Sources.Count;
                 switch (stamp)
                 {
                     case HeightStamp height when height.IsGlobal:
@@ -709,11 +713,78 @@ namespace Freefall.Assets
                     }
 
                 }
+                plan.Contributions.Add(new StampContribution(stamp.UID, StampPath(stamp), ContributionHash(plan, d0, p0, st0, so0)));
             }
             CloseRun();
 
             BuildPageLists(plan);
             return plan;
+        }
+
+        /// <summary>One stamp's part in a height plan: what it added (descriptors, spline points, steps, sources) as a hash
+        /// of its own, the offsets into the plan's lists left out, so a stamp that did not change hashes the same wherever it
+        /// stands in the plan. <see cref="Terrain.SavedStampList"/> keeps the list the saved heights came from.</summary>
+        internal readonly record struct StampContribution(ulong Uid, string Path, ulong Hash);
+
+        private static string StampPath(TerrainStamp stamp)
+        {
+            var names = new List<string>();
+            for (var t = stamp.Transform; t != null && names.Count < 4; t = t.Parent)
+                names.Add(t.Entity?.Name ?? "?");
+            names.Reverse();
+            return $"{string.Join("/", names)} ({stamp.GetType().Name}, P{stamp.Priority})";
+        }
+
+        private static ulong ContributionHash(HeightPlan plan, int d0, int p0, int st0, int so0)
+        {
+            ulong h = Fnv.Start;
+            for (int i = d0; i < plan.Descriptors.Count; i++)
+            {
+                var d = plan.Descriptors[i];
+                d.SplinePointOffset = d.SplinePointCount != 0 ? 0 : d.SplinePointOffset;
+                d.MaskPointOffset = 0;
+                d.HeightmapIdx = d.HeightmapIdx != 0 ? 1u : 0u;
+                h = Fnv.Mix(h, MemoryMarshal.AsBytes(new ReadOnlySpan<HeightStampDescriptorGPU>(ref d)));
+            }
+            for (int i = d0; i < plan.Descriptors.Count; i++)
+                foreach (var (desc, _) in plan.DescriptorBrushes)
+                    if (desc == i) h = Fnv.Mix(h, 1u);
+            for (int i = st0; i < plan.Steps.Count; i++)
+            {
+                var st = plan.Steps[i];
+                if (st.Kind == HeightStepKind.Influence) continue;   // a run of the stamps before it (CloseRun)
+                st.SourceSrv = 0;
+                st.MaskSplineOffset = 0;
+                h = Fnv.Mix(h, MemoryMarshal.AsBytes(new ReadOnlySpan<HeightStep>(ref st)));
+            }
+            var points = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(plan.SplinePoints);
+            h = Fnv.Mix(h, MemoryMarshal.AsBytes(points.Slice(p0)));
+            for (int i = so0; i < plan.Sources.Count; i++)
+                h = Fnv.Mix(h, System.Text.Encoding.UTF8.GetBytes(plan.Sources[i]));
+            return h;
+        }
+
+        /// <summary>
+        /// The stamps that differ between two plans' lists (<see cref="HeightPlan.Contributions"/>): changed, added and gone,
+        /// the first <paramref name="most"/> named. Null when the lists are the same.
+        /// </summary>
+        internal static string? DescribeStampChanges(IReadOnlyList<StampContribution> was, IReadOnlyList<StampContribution> now, int most = 12)
+        {
+            var before = new Dictionary<ulong, StampContribution>();
+            foreach (var c in was) before[c.Uid] = c;
+            var lines = new List<string>();
+            int changed = 0, added = 0, gone = 0;
+            var seen = new HashSet<ulong>();
+            foreach (var c in now)
+            {
+                seen.Add(c.Uid);
+                if (!before.TryGetValue(c.Uid, out var b)) { added++; if (lines.Count < most) lines.Add($"new {c.Path} [{c.Uid}]"); }
+                else if (b.Hash != c.Hash) { changed++; if (lines.Count < most) lines.Add($"changed {c.Path} [{c.Uid}]"); }
+            }
+            foreach (var b in was)
+                if (!seen.Contains(b.Uid)) { gone++; if (lines.Count < most) lines.Add($"gone {b.Path} [{b.Uid}]"); }
+            if (changed + added + gone == 0) return null;
+            return $"{changed} changed, {added} new, {gone} gone: " + string.Join("; ", lines);
         }
 
         /// <summary>

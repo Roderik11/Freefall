@@ -869,6 +869,7 @@ namespace Freefall.Components
                     baker.BakeHeight(terrain, plan, list, pages);
                     PixMarker.End(list);
                     terrain.HeightmapStampsHash = plan.Hash;
+                    terrain.HeightmapStampList = plan.Contributions;
                     _heightRangePyramidBuilt = false; // force rebuild with new heights
                     terrain.MarkForUpdate(TerrainDirtyFlags.AlbedoBake); // re-bake albedo with new terrain shape
                     _needHeightFieldReadback = true; // read the heights back into the CPU store next frame
@@ -2210,6 +2211,7 @@ namespace Freefall.Components
                                 $"({_baker.Pool.Capacity} slots, {_baker.Pool.Slices} slices, detail radius {Engine.Settings.TerrainDetailRadius} m)");
             }
             Terrain.HeightmapStampsHash = Terrain.PagesStampsHash;
+            Terrain.HeightmapStampList = Terrain.PagesStampList;
             _heightRangePyramidBuilt = false;
             return true;
         }
@@ -3728,6 +3730,7 @@ namespace Freefall.Components
             {
                 Terrain.SetPages(heights);
                 Terrain.PagesStampsHash = Terrain.HeightmapStampsHash;   // read back from the map as it is now
+                Terrain.PagesStampList = Terrain.HeightmapStampList;
                 // Streaming: the resident pages over what changed go up again (the coarse ones and those that came in
                 // from the store before this readback), and the height ranges there are built again
                 if (_baker.PoolCapacity != 0 && changed is { } moved)
@@ -3840,7 +3843,19 @@ namespace Freefall.Components
                 : plan.Hash != Terrain.PagesStampsHash ? $"the stamps hash {plan.Hash}, the CPU heights came from {Terrain.PagesStampsHash}"
                 : null;
             if (why != null)
-                Debug.LogAlways($"[Terrain] '{Terrain.Name}': heights baked, not kept: {why}");
+            {
+                // Which stamps, when the saved heights' are known
+                string? stamps = plan.Hash != Terrain.PagesStampsHash && Terrain.SavedStampList != null
+                    ? TerrainBaker.DescribeStampChanges(Terrain.SavedStampList, plan.Contributions) : null;
+                Debug.LogAlways($"[Terrain] '{Terrain.Name}': heights baked, not kept: {why}" + (stamps != null ? $"; against the saved heights' stamps: {stamps}" : ""));
+            }
+            if (why == null && Terrain.SavedStampList == null)
+            {
+                // The saved heights came from these very stamps: their list, until now unknown, is this plan's (a terrain
+                // saved before the lists were written gets one at its first load, not only at its next save)
+                Terrain.SavedStampList = Terrain.PagesStampList = Terrain.HeightmapStampList = plan.Contributions;
+                Freefall.Assets.Loaders.TerrainLoader.WriteStampList(Terrain);
+            }
             return why == null;
         }
 

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -115,6 +116,7 @@ namespace Freefall.Assets.Loaders
                 terrain.SetPages(pages);
                 terrain.PendingPagesUpload = pages.HasHeights;
                 terrain.PagesStampsHash = terrain.BakedStampsHash;   // the saved heights, from the saved stamps
+                terrain.SavedStampList = terrain.PagesStampList = ReadStampList(terrain);
                 Debug.LogAlways($"[TerrainLoader] '{terrain.Name}': {pages.PagesAcross}² pages read ({pages.HolePages} with holes) " +
                                 $"in {System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds:0} ms");
             }
@@ -170,6 +172,7 @@ namespace Freefall.Assets.Loaders
 
             if (terrain.PagesStampsHash != 0)
                 terrain.BakedStampsHash = terrain.PagesStampsHash;
+            WriteStampList(terrain);
 
             string path = string.IsNullOrEmpty(terrain.PagesGuid) ? null : TerrainPagesFile.PathOf(terrain.PagesGuid);
             if (path != null && terrain.MapsAreSaved && File.Exists(path))
@@ -185,6 +188,51 @@ namespace Freefall.Assets.Loaders
             long bytes = TerrainPagesFile.Write(path, pages);
             Debug.LogAlways($"[TerrainLoader] '{terrain.Name}': {pages.PagesAcross}² pages saved ({pages.HolePages} with holes), " +
                             $"{bytes / 1048576.0:0.0} MB in {System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds:0} ms");
+        }
+
+        // -- The stamps the saved heights came from --
+        // One line per stamp (UID, its own hash, where it is) beside the cache, for the editor only: a load whose stamps hash
+        // otherwise than the saved heights says which (Terrain.TellChangedByLoad, TerrainRenderer.KeepsHeights). Nothing
+        // reads it to decide anything.
+
+        private static string? StampListPath(Terrain terrain) =>
+            Engine.Project == null || string.IsNullOrEmpty(terrain.PagesGuid) ? null
+            : Path.Combine(Engine.Project.CacheDirectory, "Terrain", terrain.PagesGuid + ".stamps.txt");
+
+        internal static void WriteStampList(Terrain terrain)
+        {
+            if (!Engine.IsEditor || terrain.PagesStampList is not { } list || terrain.PagesStampsHash == 0) return;
+            if (StampListPath(terrain) is not { } path) return;
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                var text = new System.Text.StringBuilder();
+                text.Append(terrain.PagesStampsHash).Append('\n');
+                foreach (var c in list) text.Append(c.Uid).Append('\t').Append(c.Hash).Append('\t').Append(c.Path).Append('\n');
+                File.WriteAllText(path, text.ToString());
+                terrain.SavedStampList = list;
+            }
+            catch (Exception ex) { Debug.LogWarning("TerrainLoader", $"'{terrain.Name}': its stamp list was not written ({ex.Message})"); }
+        }
+
+        private static IReadOnlyList<TerrainBaker.StampContribution>? ReadStampList(Terrain terrain)
+        {
+            if (!Engine.IsEditor || StampListPath(terrain) is not { } path || !File.Exists(path)) return null;
+            try
+            {
+                var lines = File.ReadAllLines(path);
+                // Only the list of the heights as saved: a pages file written without it leaves an older list behind
+                if (lines.Length == 0 || !ulong.TryParse(lines[0], out var hash) || hash != terrain.BakedStampsHash) return null;
+                var list = new List<TerrainBaker.StampContribution>(lines.Length - 1);
+                for (int i = 1; i < lines.Length; i++)
+                {
+                    var f = lines[i].Split('\t', 3);
+                    if (f.Length == 3 && ulong.TryParse(f[0], out var uid) && ulong.TryParse(f[1], out var h))
+                        list.Add(new TerrainBaker.StampContribution(uid, f[2], h));
+                }
+                return list;
+            }
+            catch (Exception) { return null; }
         }
 
         private static readonly System.Text.RegularExpressions.Regex PagesRef = new(
