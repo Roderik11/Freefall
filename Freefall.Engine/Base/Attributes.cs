@@ -20,6 +20,18 @@ namespace Freefall
     public sealed class ServerOnlyAttribute : Attribute { }
 
     /// <summary>
+    /// The component moves its entity while the game runs, by itself: a ship afloat, a turning wheel, a walking character.
+    /// Where such an entity stands, and what is made under it at run time, is never settled (every scene save writes its
+    /// pose of the moment, and play makes other things under it than editing does), so what generates the world reads
+    /// nothing of it: the PCG cache leaves it, and all below it, out of every generator's surroundings
+    /// (<see cref="Base.Entity.MovesItself"/>). Until 2026-12-06 four moored ships, a water wheel and the Player sent 45
+    /// of TestWorld's generators to run at every Play and every Stop. A body that is not static counts as moving too.
+    /// Inherited by subclasses.
+    /// </summary>
+    [AttributeUsage(AttributeTargets.Class, Inherited = true)]
+    public sealed class MovesItselfAttribute : Attribute { }
+
+    /// <summary>
     /// The <see cref="Base.SystemGroup"/> a system is updated by. Without it a system lands in
     /// <see cref="Base.UpdateGroup"/>.
     /// </summary>

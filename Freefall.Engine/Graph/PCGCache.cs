@@ -111,11 +111,18 @@ namespace Freefall.PCG
         private static bool s_player;      // a published game's load: read only, its own ground and reads checked
         private static bool s_keep;        // this load writes the file (the editor, the scene as saved)
         private static string? s_path;
-        private static Task<(Stamp? Stamp, Dictionary<ulong, Entry>? Entries, double Ms)>? s_reading;
+        private static Task<(Stamp? Stamp, Dictionary<ulong, Entry>? Entries, Dictionary<ulong, Entry>? Aside, double Ms)>? s_reading;
         private static Task? s_writing;
         private static Dictionary<ulong, Entry>? s_old;
         private static Stamp? s_oldStamp;   // what the file read was keyed from
         private static Dictionary<string, ulong>? s_oldVersions;   // its asset versions by GUID (a published game's prefabs in the reads)
+        // A load that keeps nothing (Play or Stop from the scene in memory) sets its runs aside in a file of their own, which
+        // the next save or load takes from where a run's key matches. Until 2026-12-12 such runs went nowhere: with the seabed
+        // lowered under the whole map, every Play and Stop of the Kraken session (from memory) ran all 2,107 generators, and
+        // the user's saves after them could only drop the entries the new ground spoiled, down to an empty file
+        private static Dictionary<ulong, Entry>? s_oldAside;              // the runs set aside, read with the file
+        private static readonly Dictionary<ulong, Entry> s_aside = new();   // this load's runs, when it keeps nothing
+        private static int s_fromAside;                                    // generators decided from a run set aside
         private static ulong s_sceneHash;
         private static readonly Dictionary<Type, string> s_codeUsed = new();
         private static readonly Dictionary<PCGComponent, Key?> s_keys = new();
@@ -137,6 +144,40 @@ namespace Freefall.PCG
 
         /// <summary>A saved entity as a load's surroundings found it: its item's hash and where it reaches.</summary>
         private readonly record struct Reached(ulong Item, Reach.Box Box);
+
+        // The saved entities whose item or reach differs from the scene's last load, in words (null: no load to compare with)
+        private static string? s_envChanges;
+
+        private static string? EnvChanges(Dictionary<ulong, Reached> before, Dictionary<ulong, Reached> now, IReadOnlyList<Entity> entities)
+        {
+            var names = new Dictionary<ulong, string>();
+            foreach (var e in entities)
+                if (e != null) names.TryAdd(e.UID, e.Name);
+            var changed = new List<string>();
+            int gone = 0;
+            foreach (var (uid, was) in before)
+            {
+                bool reached = was.Box.Any;
+                if (!now.TryGetValue(uid, out var is_))
+                {
+                    if (reached) gone++;
+                    continue;
+                }
+                if (!reached && !is_.Box.Any) continue;
+                string? why = was.Item != is_.Item ? "changed"
+                            : !SameBox(was.Box, is_.Box) ? "moved" : null;
+                if (why != null) changed.Add($"{names.GetValueOrDefault(uid, uid.ToString())} ({why})");
+            }
+            foreach (var (uid, is_) in now)
+                if (is_.Box.Any && !before.ContainsKey(uid)) changed.Add($"{names.GetValueOrDefault(uid, uid.ToString())} (new)");
+            if (changed.Count == 0 && gone == 0) return "no saved entity differs from the last load";
+            changed.Sort(StringComparer.Ordinal);
+            return $"{changed.Count + gone} saved entities differ from the last load: " + string.Join(", ", changed.Take(10)) +
+                   (changed.Count > 10 ? $" (+{changed.Count - 10})" : "") + (gone > 0 ? $", {gone} gone" : "");
+        }
+
+        private static bool SameBox(in Reach.Box a, in Reach.Box b) =>
+            a.Global == b.Global && a.HasBox == b.HasBox && (!a.HasBox || (a.Min == b.Min && a.Max == b.Max));
 
         // ── Runs between loads (the editor's) ──
         // A generator that runs while the scene is edited (its spline moved, its graph or a script it uses changed) put out
@@ -194,6 +235,22 @@ namespace Freefall.PCG
         /// <see cref="Artifacts"/>, so a published game finds it in its packs).</summary>
         public static string PathOf(string sceneGuid) => Path.Combine(Engine.Project!.CacheDirectory, "PCG", CacheGuidOf(sceneGuid) + ".pcg");
 
+        // Beside it, the runs of loads that kept nothing (never packed: a build reads only PathOf)
+        private static string AsidePath(string path) => Path.ChangeExtension(path, ".aside.pcg");
+
+        // The runs set aside are in the file now, or matched nothing the scene is now: gone, after the writes before
+        private static void DropAside(string path)
+        {
+            var aside = AsidePath(path);
+            var before = s_writing;
+            s_writing = Task.Run(() =>
+            {
+                before?.Wait();
+                try { if (File.Exists(aside)) File.Delete(aside); }
+                catch (IOException) { }
+            });
+        }
+
         /// <summary>A scene load starts reading: the cache file is read on a worker meanwhile.</summary>
         internal static void BeginLoad(SceneLoad load, byte[] yaml)
         {
@@ -220,12 +277,19 @@ namespace Freefall.PCG
 
             var path = s_path;
             var writing = s_writing;
+            bool editor = !s_player;
             s_reading = Task.Run(() =>
             {
                 writing?.Wait();   // the last load's file first
                 var sw = Stopwatch.StartNew();
                 var (stamp, entries) = Read(path);
-                return (stamp, entries, sw.Elapsed.TotalMilliseconds);
+                Dictionary<ulong, Entry>? aside = null;
+                if (editor)
+                {
+                    try { aside = Read(AsidePath(path)).Entries; }
+                    catch (Exception ex) { Debug.LogWarning("PCGCache", $"Reading the runs set aside beside '{path}' failed: {ex.Message}"); }
+                }
+                return (stamp, entries, aside, sw.Elapsed.TotalMilliseconds);
             });
             if (!s_listening)
             {
@@ -256,6 +320,7 @@ namespace Freefall.PCG
                 var read = s_reading.Result;
                 s_old = read.Entries;
                 s_oldStamp = read.Stamp;
+                s_oldAside = read.Aside;
                 s_readMs = read.Ms;
             }
             catch (Exception ex)
@@ -286,6 +351,10 @@ namespace Freefall.PCG
                 scene.Add(s_yaml!);
                 s_sceneHash = scene.Finish64();
                 s_env = Env.Build(s_yaml!, entities);
+                // What of the saved entities differs from the scene's last load, said in the summary when surroundings
+                // send generators to run (2026-12-06: every Play and every Stop ran some fifty of them)
+                s_envChanges = s_reachAtLoad is { } last && string.Equals(last.Path, s_path, StringComparison.OrdinalIgnoreCase)
+                    ? EnvChanges(last.Items, s_env.Items, entities) : null;
                 s_reachAtLoad = (s_path!, s_env.Items);
             }
             catch (Exception ex)
@@ -303,7 +372,15 @@ namespace Freefall.PCG
             order.Sort(PCGComponent.CompareOrder);
             foreach (var c in order)
             {
-                if (PartsOf(c) is not { } parts || s_old == null || !s_old.TryGetValue(c.UID, out var entry)) continue;
+                if (PartsOf(c) is not { } parts) continue;
+                // A run set aside by a load that kept nothing, where the file's own entry does not match: taken in its place
+                if (s_oldAside != null && s_oldAside.TryGetValue(c.UID, out var aside) && Changed(aside.Parts, parts) == null &&
+                    (s_old == null || !s_old.TryGetValue(c.UID, out var main) || Changed(main.Parts, parts) != null))
+                {
+                    (s_old ??= new())[c.UID] = aside;
+                    s_fromAside++;
+                }
+                if (s_old == null || !s_old.TryGetValue(c.UID, out var entry)) continue;
                 if (c.ReadStage > 0)
                 {
                     if (parts.Own == entry.Parts.Own && parts.Code == entry.Parts.Code && parts.Env == entry.Parts.Env && parts.Ground == entry.Parts.Ground) s_maybe.Add(c);
@@ -515,8 +592,9 @@ namespace Freefall.PCG
                 return null;
             }
             // A load that writes nothing (a published game, Play, Stop) still notes whether the run went all into the
-            // world cells: the readers after it then read its placements round them, not its whole key
-            if (!s_keep) return new Recorder(sink, writes: false);
+            // world cells: the readers after it then read its placements round them, not its whole key. In the editor
+            // the run is set aside for the next save or load (s_aside)
+            if (!s_keep) return new Recorder(sink, writes: !s_player);
             if (KeyOf(c) == null) NotKept("no key");
             return new Recorder(sink, writes: true);
         }
@@ -557,6 +635,7 @@ namespace Freefall.PCG
                 s_clean.Remove(c.UID);
                 if (s_keep) NotKept(why);
                 s_next.Remove(c.UID);
+                s_aside.Remove(c.UID);
                 return;
             }
             s_clean.Add(c.UID);
@@ -565,11 +644,18 @@ namespace Freefall.PCG
             {
                 if (s_keep) NotKept("paint changed round it during the load");
                 s_next.Remove(c.UID);
+                s_aside.Remove(c.UID);
                 return;
             }
             if (!recorder.Writes || KeyOf(c) is not { } key) return;
             var data = recorder.ToArray();
-            s_next[c.UID] = new Entry { Uid = c.UID, Key = key, Parts = s_parts[c], Data = data, Offset = 0, Length = data.Length, Placements = recorder.Count };
+            var entry = new Entry { Uid = c.UID, Key = key, Parts = s_parts[c], Data = data, Offset = 0, Length = data.Length, Placements = recorder.Count };
+            if (!s_keep)
+            {
+                s_aside[c.UID] = entry;
+                return;
+            }
+            s_next[c.UID] = entry;
             s_kept++;
         }
 
@@ -653,7 +739,7 @@ namespace Freefall.PCG
                     // Nothing new kept, every entry of the file put back, and keyed from the same scene, assets and code: the
                     // file stays as it is (a stamp that differs, the scene saved with a change no generator reads, must be
                     // written, or the next publish leaves the file out)
-                    if (s_kept == 0 && s_old != null && s_next.Count == s_old.Count && s_oldStamp != null && SameStamp(stamp, s_oldStamp))
+                    if (s_kept == 0 && s_fromAside == 0 && s_old != null && s_next.Count == s_old.Count && s_oldStamp != null && SameStamp(stamp, s_oldStamp))
                         file = ", file unchanged";
                     else
                     {
@@ -671,13 +757,36 @@ namespace Freefall.PCG
                             s_lastWriteMs = sw.Elapsed.TotalMilliseconds;
                         });
                     }
+                    // What was set aside is in the file now, or matched nothing of the scene as saved
+                    if (s_oldAside != null) DropAside(s_path);
+                }
+                else if (write && !s_keep && !s_player && s_path != null && s_aside.Count > 0)
+                {
+                    // The scene as it was in memory: its runs go beside the file, with those set aside before that this load
+                    // did not run again, for the next save (SceneSaved) or load to take where their keys match
+                    var all = s_oldAside != null ? new Dictionary<ulong, Entry>(s_oldAside) : new Dictionary<ulong, Entry>();
+                    foreach (var (uid, e) in s_aside) all[uid] = e;
+                    var entries = new List<Entry>(all.Values);
+                    var path = AsidePath(s_path);
+                    var stamp = new Stamp { Scene = s_sceneHash };
+                    var before = s_writing;
+                    file = $", {s_aside.Count} runs set aside for the next save or load";
+                    s_writing = Task.Run(() =>
+                    {
+                        before?.Wait();
+                        try { Write(path, stamp, entries); }
+                        catch (Exception ex) { Debug.LogWarning("PCGCache", $"Setting runs aside in '{path}' failed: {ex.Message}"); }
+                        finally { entries.Clear(); }
+                    });
                 }
                 summary = $"; PCG cache: {s_restored} of {s_missed} generators restored ({s_restoredPlacements:N0} placements, {s_restoreMs:F0} ms), {s_ran} ran" +
                           $" ({s_kept} kept), keys {s_keysMs:F0} ms and {s_readsMs:F0} ms in readers' turns (env {s_env?.BuildMs ?? 0:F0}: reach {s_env?.ReachMs ?? 0:F0}, entities and assets {s_env?.ItemsMs ?? 0:F0}, pages {s_env?.PagesMs ?? 0:F0}), file read {s_readMs:F0} ms" +
                           (s_lastWriteMs > 0 ? $" (the last write {s_lastWriteMs:F0} ms)" : "") + file +
+                          (s_fromAside > 0 ? $", {s_fromAside} keyed from runs set aside by a load from memory" : "") +
                           (s_dropped > 0 ? $", {s_dropped} dropped by a ground change" : "") +
                           (s_changed.Count > 0 ? "; ran for a change of " + string.Join(", ", ToList(s_changed)) : "") +
-                          (!s_keep && !s_player ? "; nothing kept: the scene as it was in memory (Play, Stop), not as saved" : "") +
+                          (s_envChanges != null && s_changed.Keys.Any(k => k.Contains("surroundings")) ? "; surroundings: " + s_envChanges : "") +
+                          (!s_keep && !s_player ? "; the scene as it was in memory (Play, Stop), not as saved: the file is left as it is" : "") +
                           (s_notKept.Count > 0 && s_keep ? "; not kept: " + string.Join(", ", ToList(s_notKept)) : "");
                 if (s_trace != null && !s_player && s_path != null)
                 {
@@ -717,9 +826,13 @@ namespace Freefall.PCG
             s_old = null;
             s_oldStamp = null;
             s_oldVersions = null;
+            s_oldAside = null;
+            s_aside.Clear();
+            s_fromAside = 0;
             s_keys.Clear();
             s_parts.Clear();
             s_changed.Clear();
+            s_envChanges = null;
             s_trace = null;
             s_regions.Clear();
             s_order.Clear();
@@ -1199,6 +1312,10 @@ namespace Freefall.PCG
                 foreach (var (uid, start, length) in groups)
                 {
                     if (!byUid.TryGetValue(uid, out var entity) || entity.Transform == null || entity.IsBeingDestroyed) continue;
+                    // What moves by itself, or rides on what does, is nobody's surroundings: a moored ship's bob, a turning
+                    // wheel's angle and the Player's walk were written by every save, and play makes other things under
+                    // them than editing does; four ships, a wheel and the Player ran 45 generators at every Play and Stop
+                    if (entity.MovesWithParents) continue;
                     long r0 = Stopwatch.GetTimestamp();
                     var box = reach.Of(entity.Transform);
                     env.ReachMs += Stopwatch.GetElapsedTime(r0).TotalMilliseconds;
@@ -1493,7 +1610,7 @@ namespace Freefall.PCG
             private void CollectTypes(Transform t, HashSet<ulong> saved)
             {
                 var e = t.Entity;
-                if (e == null || MadeAtLoad(e)) return;
+                if (e == null || e.MovesItself) return;
                 foreach (var component in e.Components) _types.Add(component.GetType());
                 for (int i = 0; i < t.Count; i++)
                 {
@@ -1503,10 +1620,6 @@ namespace Freefall.PCG
                     CollectTypes(child, saved);
                 }
             }
-
-            // A body made at the load (a settlement's people, a herd's animals): it stands wherever it was put this time
-            private static bool MadeAtLoad(Entity e) =>
-                e.DontSave && (e.GetComponent<Animator>() != null || e.GetComponent<NavMeshAgent>() != null);
 
             // A generator below an entity (the rock dresser's tiles, made at the load): neither its reach nor its code is
             // the entity's. Its code is in its own key, and what it puts out reaches its neighbours through what they read
@@ -1543,9 +1656,9 @@ namespace Freefall.PCG
                 if (_known.TryGetValue(t, out var known)) return known;
                 var box = new Box();
                 var e = t.Entity;
-                // A body made at the load (a settlement's people, a herd's animals) stands wherever it was put this time:
-                // where the entity above it reaches must be the same in every load
-                if (e != null && MadeAtLoad(e))
+                // What moves by itself (a body made at the load, a ship afloat, a turning wheel: Entity.MovesItself) stands
+                // wherever it is this time: where the entity above it reaches must be the same in every load
+                if (e != null && e.MovesItself)
                 {
                     _known[t] = box;
                     return box;
@@ -2331,28 +2444,51 @@ namespace Freefall.PCG
                 {
                     var (fileStamp, entries) = Read(path);
                     if (fileStamp == null || entries == null) return;
+                    // The runs a load from memory set aside (Play or Stop without a save): an entry whose own one no longer
+                    // matches takes the run set aside for it where that matches the scene as saved, all four parts
+                    var asidePath = AsidePath(path);
+                    Dictionary<ulong, Entry>? aside = null;
+                    try { aside = Read(asidePath).Entries; }
+                    catch (Exception ex) { Debug.LogWarning("PCGCache", $"Reading the runs set aside in '{asidePath}' failed: {ex.Message}"); }
                     var kept = new List<Entry>(entries.Count);
                     var changes = new Dictionary<string, int>();
-                    int renewed = 0;
+                    int renewed = 0, fromAside = 0;
                     foreach (var e in entries.Values)
                     {
                         // Ran again since and kept from that run: this entry's placements are what it put out before
                         if (fresh.ContainsKey(e.Uid)) { renewed++; continue; }
                         string? change = parts.TryGetValue(e.Uid, out var now) ? Changed(e.Parts, now) : "gone";
                         if (change == null) kept.Add(e);
+                        else if (change != "gone" && aside != null && aside.TryGetValue(e.Uid, out var set) && Changed(set.Parts, now) == null)
+                        {
+                            kept.Add(set);
+                            fromAside++;
+                        }
                         else changes[change] = changes.GetValueOrDefault(change) + 1;
                     }
+                    // and the runs set aside of generators the file had no entry for
+                    if (aside != null)
+                        foreach (var set in aside.Values)
+                            if (!entries.ContainsKey(set.Uid) && !fresh.ContainsKey(set.Uid) && parts.TryGetValue(set.Uid, out var now) && Changed(set.Parts, now) == null)
+                            {
+                                kept.Add(set);
+                                fromAside++;
+                            }
                     kept.AddRange(fresh.Values);
-                    if (fresh.Count == 0 && kept.Count == entries.Count && SameStamp(stamp, fileStamp))
+                    if (fresh.Count == 0 && fromAside == 0 && kept.Count == entries.Count && SameStamp(stamp, fileStamp))
                     {
+                        if (aside != null) try { File.Delete(asidePath); } catch (IOException) { }
                         Debug.LogAlways($"[PCGCache] '{name}' saved: all {kept.Count:N0} entries hold, file unchanged (keys {keysMs:F0} ms)");
                         return;
                     }
                     var w = Stopwatch.StartNew();
                     Write(path, stamp, kept);
                     s_lastWriteMs = w.Elapsed.TotalMilliseconds;
-                    Debug.LogAlways($"[PCGCache] '{name}' saved: {kept.Count - fresh.Count:N0} of {entries.Count:N0} entries hold" +
+                    // What was set aside and matched is in the file now; the rest was of a scene that is not this one
+                    if (aside != null) try { File.Delete(asidePath); } catch (IOException) { }
+                    Debug.LogAlways($"[PCGCache] '{name}' saved: {kept.Count - fresh.Count - fromAside:N0} of {entries.Count:N0} entries hold" +
                                     (changes.Count > 0 ? " (dropped for a change of " + string.Join(", ", ToList(changes)) + ")" : "") +
+                                    (fromAside > 0 ? $"; {fromAside:N0} taken from runs a load from memory set aside" : "") +
                                     (fresh.Count > 0 ? $"; {fresh.Count:N0} kept from runs since the load ({renewed:N0} of them in place of an entry)" : "") +
                                     (let.Count > 0 ? "; runs since the load let go: " + string.Join(", ", ToList(let)) : "") +
                                     $", stamped with the saved scene (keys {keysMs:F0} ms, file written in {s_lastWriteMs:F0} ms)");

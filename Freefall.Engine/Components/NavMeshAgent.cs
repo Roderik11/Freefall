@@ -18,6 +18,7 @@ namespace Freefall.Components
     /// <see cref="NavMeshAgentSystem"/>, not as an IUpdate.
     /// </summary>
     [Icon("icon_nav_agent.png")]
+    [MovesItself]
     public class NavMeshAgent : Component
     {
         [Category("Agent")]

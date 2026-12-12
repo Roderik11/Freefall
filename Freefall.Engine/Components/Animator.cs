@@ -21,6 +21,7 @@ namespace Freefall.Components
     /// disabled Animator does neither and keeps its pose.
     /// </summary>
     [Icon("icon_animator.png")]
+    [MovesItself]
     public class Animator : Component, ISceneGizmo
     {
         /// <summary>The animation state machine (shared definition).</summary>

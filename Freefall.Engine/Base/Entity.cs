@@ -25,6 +25,54 @@ namespace Freefall.Base
 
         internal void NoteLeftOut(Type type) => (_leftOut ??= new List<Type>(1)).Add(type);
 
+        /// <summary>
+        /// Whether the entity moves by itself while the game runs: a component of a type marked
+        /// <see cref="MovesItselfAttribute"/> (also one this process left out, <see cref="LeftOut"/>), or a body that is
+        /// not static. What generates the world reads nothing of it. Not its parents': ask each one up for what rides
+        /// along (<see cref="MovesWithParents"/>).
+        /// </summary>
+        public bool MovesItself
+        {
+            get
+            {
+                foreach (var component in _components)
+                {
+                    if (component is RigidBody { IsStatic: false }) return true;
+                    if (Moves(component.GetType())) return true;
+                }
+                if (_leftOut != null)
+                    foreach (var left in _leftOut)
+                        if (Moves(left)) return true;
+                return false;
+            }
+        }
+
+        /// <summary>Whether the entity or any entity above it moves by itself (<see cref="MovesItself"/>).</summary>
+        public bool MovesWithParents
+        {
+            get
+            {
+                for (var t = Transform; t != null; t = t.Parent)
+                    if (t.Entity != null && t.Entity.MovesItself) return true;
+                return false;
+            }
+        }
+
+        // Made anew when a script assembly comes or goes (Reflector.Generation), as _cacheOps: never keeps an unloaded type
+        private static System.Collections.Concurrent.ConcurrentDictionary<Type, bool> s_moves = new();
+        private static int s_movesGeneration = -1;
+
+        private static bool Moves(Type type)
+        {
+            int generation = Reflection.Reflector.Generation;
+            if (s_movesGeneration != generation)
+            {
+                s_moves = new System.Collections.Concurrent.ConcurrentDictionary<Type, bool>();
+                s_movesGeneration = generation;
+            }
+            return s_moves.GetOrAdd(type, t => t.IsDefined(typeof(MovesItselfAttribute), inherit: true));
+        }
+
         /// <summary>Whether the scene puts a component of this type (or a derived one) on the entity: one it holds, or one
         /// this process left out (<see cref="LeftOut"/>). For generation, which must come out alike on a server.</summary>
         public bool HasInScene(Type type)

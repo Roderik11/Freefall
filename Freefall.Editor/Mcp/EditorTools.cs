@@ -244,9 +244,9 @@ namespace Freefall.Editor.Mcp
 
         [McpServerTool(Name = "play_mode", Title = "Play mode", OpenWorld = false)]
         [Description("Enter or leave play mode, and open or close the game's menu (what Escape toggles: the game's windows, a free " +
-                     "cursor, no player control). No arguments = report only. By default this does NOT save the scene: it is kept in " +
-                     "memory and Stop goes back to it, so the scene file is untouched (save=true writes it first, as the toolbar's Play " +
-                     "does). Play and Stop are scene loads behind the editor's progress popup; this waits until the load is done " +
+                     "cursor, no player control). No arguments = report only. Play saves the scene first, as the toolbar's Play does " +
+                     "(the user's rule, 2026-12-12: a play that kept the scene in memory loaded what the PCG cache could not keep). " +
+                     "save=false only when the scene must not be written: it is kept in memory and Stop goes back to it. Play and Stop are scene loads behind the editor's progress popup; this waits until the load is done " +
                      "(Play on Eldermoor ~12 s, most of it physics cooking; Stop ~5 s), unless wait=false. " +
                      "The game's UI is drawn over the scene viewport: screenshot target='viewport' shows it. Drive the game with " +
                      "play_input; read the game UI's controls with game_ui. timeScale slows the game clock (Time.Scale) to catch a " +
@@ -255,7 +255,7 @@ namespace Freefall.Editor.Mcp
         public static async Task<CallToolResult> PlayMode(
             [Description("true = Play, false = Stop")] bool? play = null,
             [Description("true = game menu open, false = closed (play mode only)")] bool? menu = null,
-            [Description("Play only: write the scene to its file first (the toolbar's way). Default false: kept in memory")] bool save = false,
+            [Description("Play only: write the scene to its file first (the toolbar's way, the default). false: kept in memory, the file untouched")] bool save = true,
             [Description("Wait until the game runs (Play) or the scene is back (Stop), and has settled")] bool wait = true,
             [Description("Max seconds to wait")] int waitSeconds = 120,
             [Description("The game clock's pace (Time.Scale, 0..4): 0.1 slow motion, 0 stood still, 1 normal")] float? timeScale = null)
