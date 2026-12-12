@@ -315,9 +315,9 @@ namespace Freefall.Graphics
             }
 
             bool hasMouths = !snap.DisableRiverMouths && IsNearAnyRiverMouth(xz);
-            height = SeaHeight(snap, xz, hasMouths, out Vector2 convergedDxz);
-            float hx = SeaHeightWarm(snap, new Vector2(xz.X + ProbeStep, xz.Y), convergedDxz, hasMouths);
-            float hz = SeaHeightWarm(snap, new Vector2(xz.X, xz.Y + ProbeStep), convergedDxz, hasMouths);
+            height = SeaHeight(snap, xz, hasMouths);
+            float hx = SeaHeight(snap, new Vector2(xz.X + ProbeStep, xz.Y), hasMouths);
+            float hz = SeaHeight(snap, new Vector2(xz.X, xz.Y + ProbeStep), hasMouths);
             slope = new Vector2((hx - height) / ProbeStep, (hz - height) / ProbeStep);
             return true;
         }
@@ -978,22 +978,13 @@ namespace Freefall.Graphics
             return false;
         }
 
-        private static float SeaHeight(Snapshot snap, Vector2 xz, bool hasMouths, out Vector2 convergedDxz)
+        private static float SeaHeight(Snapshot snap, Vector2 xz, bool hasMouths)
         {
+            // Three fixed-point steps from xz, matching CSProbe's exact trajectory even on folded choppy crests (1 + λ·∂D/∂x < 0).
             Vector2 p = xz;
             Vector2 dxz = SampleHorizontalDisplacement(snap, p, hasMouths);
             p = xz - dxz;
-            convergedDxz = SampleHorizontalDisplacement(snap, p, hasMouths);
-            p = xz - convergedDxz;
-            return snap.OceanPlaneY + SampleVerticalHeightAt(snap, p, hasMouths);
-        }
-
-        private static float SeaHeightWarm(Snapshot snap, Vector2 xz, Vector2 initialDxz, bool hasMouths)
-        {
-            // At +0.35 m, starting from the centre's converged horizontal offset lands within centimetres of the fixed
-            // point on the first guess; one refinement step settles it identically to two steps from zero.
-            Vector2 p = xz - initialDxz;
-            Vector2 dxz = SampleHorizontalDisplacement(snap, p, hasMouths);
+            dxz = SampleHorizontalDisplacement(snap, p, hasMouths);
             p = xz - dxz;
             return snap.OceanPlaneY + SampleVerticalHeightAt(snap, p, hasMouths);
         }

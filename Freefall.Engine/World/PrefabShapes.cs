@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
@@ -63,6 +63,10 @@ namespace Freefall.World
             /// <summary>Under a NavMeshBlocker in the prefab: the bake clears the navmesh over and round it.</summary>
             public bool Blocks;
 
+            /// <summary>Leaves and nothing solid: it draws with a foliage effect and has no collider on it or above it in
+            /// the prefab (a bush, a hedge, a grass cluster). Bodies go through it, so the navmesh bake leaves it out.</summary>
+            public bool Plant;
+
             /// <summary>Where it reaches its coarsest LOD: its radius × LODBias × its scale in the prefab over the coarsest
             /// LOD's screen size; × the placement's scale × LODScale × √FoVFactor = the distance (as cull_instances.hlsl
             /// switches). 0 = no LOD chain: it looks the same at every distance.</summary>
@@ -111,6 +115,25 @@ namespace Freefall.World
 
         // A plant's leaves (gbuffer_foliage, a project's OpaqueFoliage: Far=Foliage), as Impostors takes it
         private static bool IsFoliage(Material? m) => FarOf(m) == "Foliage";
+
+        /// <summary>Whether any part the renderer draws uses a foliage effect (leaves, grass blades).</summary>
+        internal static bool DrawsFoliage(MeshRenderer r)
+        {
+            var mesh = r.Mesh;
+            if (mesh == null) return false;
+            for (int pi = 0; pi < mesh.MeshParts.Count; pi++)
+            {
+                var part = mesh.MeshParts[pi];
+                if (!part.Enabled) continue;
+                var m = r.Materials.FirstOrDefault(x => x.MaterialSlot == part.MaterialSlot)?.Material ?? r.Material;
+                if (IsFoliage(m)) return true;
+            }
+            return false;
+        }
+
+        /// <summary>A plant bodies go through: it draws foliage and nothing on it or above it has a collider. The navmesh
+        /// bake leaves it out (bushes and hedges cut holes in the navmesh round them until 2026-12-12).</summary>
+        internal static bool IsSoftPlant(MeshRenderer r) => DrawsFoliage(r) && r.Entity?.GetComponentInParents<Collider>() == null;
         private static readonly Dictionary<Prefab, Renderer[]> s_renderers = new();
 
         public static Renderer[] RenderersOf(Prefab prefab)
@@ -237,7 +260,7 @@ namespace Freefall.World
 
                     // Its place under the root, level by level; a body or blocker on its way up
                     var chain = new List<Matrix4x4>();
-                    bool isStatic = true, bodyFound = false, blocks = false;
+                    bool isStatic = true, bodyFound = false, blocks = false, solid = false;
                     for (var t = r.Transform; t != null; t = t.Parent)
                     {
                         var e = t.Entity;
@@ -245,10 +268,12 @@ namespace Freefall.World
                         // only the cell's or the output's static body
                         if (!bodyFound && e?.GetComponent<RigidBody>() is { } body) { bodyFound = true; isStatic = body.IsStatic; }
                         if (e?.GetComponent<NavMeshBlocker>() is { Enabled: true }) blocks = true;
+                        if (e?.GetComponent<Collider>() != null) solid = true;
                         if (t == root.Transform) break;
                         chain.Add(LocalMatrix(t));
                     }
-                    var renderer = new Renderer { Mesh = mesh, Chain = chain.ToArray(), Enabled = r.Enabled, Static = isStatic, Blocks = blocks };
+                    var renderer = new Renderer { Mesh = mesh, Chain = chain.ToArray(), Enabled = r.Enabled, Static = isStatic, Blocks = blocks,
+                                                  Plant = !solid && DrawsFoliage(r) };
                     var toRoot = renderer.WorldOf(Matrix4x4.Identity);
 
                     var chains = new List<(int, Material)>();

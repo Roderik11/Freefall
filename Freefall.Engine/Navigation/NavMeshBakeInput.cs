@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.InteropServices;
@@ -464,6 +464,9 @@ namespace Freefall.Navigation
                 var body = entity.GetComponentInParents<RigidBody>();
                 if (body != null && !body.IsStatic) continue;
 
+                // Leaves bodies go through (a bush, a hedge, grass with no collider) are no obstacle
+                if (World.PrefabShapes.IsSoftPlant(renderer)) continue;
+
                 Add(mesh, renderer.Transform?.Matrix ?? Matrix4x4.Identity, blocked.Contains(renderer));
             }
 
@@ -471,7 +474,7 @@ namespace Freefall.Navigation
             // the same whichever cells are spawned, and the same as with every placement an entity
             World.WorldCells.ForEachRenderer((rd, world) =>
             {
-                if (rd.Enabled && rd.Static) Add(rd.Mesh, world, rd.Blocks);
+                if (rd.Enabled && rd.Static && !rd.Plant) Add(rd.Mesh, world, rd.Blocks);
             });
 
             input.Instances = instances.ToArray();
