@@ -17,8 +17,8 @@ namespace Freefall.Graphics
     ///
     /// The surface near the camera: a lake's level or a river's slope from Water.SurfaceAt (the CPU); the sea's with its
     /// waves, measured on the GPU at the camera by the probe kernel from the ocean's own displacement (ocean_surf.hlsli),
-    /// at the places swimmers asked for too (Water.WatchSea), read back a few frames later for them. A dedicated server, with
-    /// no camera and no view, measures only those places, with the same kernel, in its compute frame (<see cref="MeasureOnServer"/>).
+    /// at the places swimmers asked for too (Water.WatchSea), read back a few frames later for them. A dedicated server
+    /// measures nothing here: its sea is on the CPU (OceanCpu), which Water.SurfaceAt reads directly.
     /// Docs: .agent/knowledge/ocean_system/underwater.md.
     /// </summary>
     public sealed class Underwater : IDisposable
@@ -333,103 +333,6 @@ namespace Freefall.Graphics
             _probe.Transition(list, ResourceStates.CopySource);
             list.CopyBufferRegion(_readback[slot].Native, 0, _probe.Native, 0, (ulong)(probes * 16));
             _askedCount[slot] = probes;
-        }
-
-        // ── On a dedicated server (Engine.IsClient false): no camera and no view, only the places asked for (Water.WatchSea),
-        // measured in the tick's compute frame after the FFT (OceanRenderer.Update) and handed back as soon as the GPU is done
-        // (ComputeFrame waits for it), so the ships read them at the next tick's update: one tick late, not FrameCount ──
-
-        private static Underwater? _server;
-        private static int _serverTick = -1;
-        private Action<ID3D12GraphicsCommandList>? _measureOnServer;
-        private Action? _answersOnServer;
-        private int _serverSlot;
-
-        /// <summary>
-        /// A dedicated server's probe: the sea measured this tick at the places asked for, in the compute frame (once a tick,
-        /// whichever ocean asks; the one simulated this tick is measured, <see cref="OceanRenderer.DrawnThisTick"/>). Main
-        /// thread, after this tick's FFT was enqueued.
-        /// </summary>
-        internal static void MeasureOnServer()
-        {
-            if (Engine.IsClient || _serverTick == Engine.TickCount) return;
-            _serverTick = Engine.TickCount;
-            var probe = _server ??= new Underwater();
-            ComputeFrame.Enqueue(probe._measureOnServer ??= probe.MeasureSea);
-        }
-
-        /// <summary>A dedicated server's probe made ahead, its kernels compiled while the scene loads (OceanRenderer.Awake).</summary>
-        internal static void PrepareOnServer()
-        {
-            if (!Engine.IsClient) _server ??= new Underwater();
-        }
-
-        // Recorded into the compute frame (ComputeFrame.Run, main thread): the bindless heap is bound, nothing else
-        private unsafe void MeasureSea(ID3D12GraphicsCommandList list)
-        {
-            int watchedCount = Water.TakeWatched(_watched);
-            var ocean = OceanRenderer.DrawnThisTick;
-            if (ocean == null || ocean.SurfDataSrv == 0 || watchedCount == 0) return;
-
-            int slot = Engine.TickCount % FrameCount;
-            int probes = AskPlaces(slot, null, watchedCount);
-            // CSProbe reads only these two of the frame
-            *_frames[slot].WritePtr<Frame>() = new Frame { ProbeCount = (uint)probes, OceanData = ocean.SurfDataSrv };
-
-            list.SetComputeRootSignature(Engine.Device.GlobalRootSignature);
-            _shader.SetPushConstant("Frame", _frames[slot].SrvIndex);
-            _shader.SetPushConstant("Places", _places[slot].SrvIndex);
-            _shader.SetPushConstant("ProbeUAV", _probe.UavIndex);
-            PixMarker.Begin(list, "Sea probe");
-            DispatchProbe(list, probes);
-            CopyAnswers(list, slot, probes);
-            PixMarker.End(list);
-
-            StampOnServer(list, end: true);
-
-            _serverSlot = slot;
-            _serverRecorded = System.Diagnostics.Stopwatch.GetTimestamp();
-            ComputeFrame.AfterCompletion(_answersOnServer ??= () =>
-            {
-                TakeAnswers(_serverSlot);
-                Water.TraceServer(System.Diagnostics.Stopwatch.GetElapsedTime(_serverRecorded).TotalMilliseconds, SeaGpuMs());
-            });
-        }
-
-        private long _serverRecorded;
-
-        // The sea's GPU time on a server while it is traced (Water.Tracing): a timestamp before the FFT
-        // (OceanRenderer.Simulate) and one after the probe, resolved into a readback read once the frame is done. The
-        // compute frame's wall time also holds the submit and whatever else the GPU was doing (an editor on the same card)
-        private static ID3D12QueryHeap? _seaTimer;
-        private static GraphicsBuffer? _seaTimes;
-        private static double _timerTicksPerMs;
-        private static bool _seaStamped;
-
-        /// <summary>A timestamp of the sea's work on a server, while it is traced: before the FFT, and after the probe (<paramref name="end"/>).</summary>
-        internal static void StampOnServer(ID3D12GraphicsCommandList list, bool end)
-        {
-            if (Engine.IsClient || !Water.Tracing) return;
-            if (_seaTimer == null)
-            {
-                _seaTimer = Engine.Device.NativeDevice.CreateQueryHeap<ID3D12QueryHeap>(new QueryHeapDescription(QueryHeapType.Timestamp, 2));
-                _seaTimes = GraphicsBuffer.CreateReadback<ulong>(2);
-                Engine.Device.CommandQueue.GetTimestampFrequency(out ulong frequency).CheckError();
-                _timerTicksPerMs = frequency / 1000.0;
-            }
-            list.EndQuery(_seaTimer, QueryType.Timestamp, end ? 1u : 0u);
-            if (!end) return;
-            list.ResolveQueryData(_seaTimer, QueryType.Timestamp, 0, 2, _seaTimes!.Native, 0);
-            _seaStamped = true;
-        }
-
-        // The last frame's FFT-to-probe GPU time (ms); -1 when it was not stamped
-        private static unsafe double SeaGpuMs()
-        {
-            if (!_seaStamped || _seaTimes == null) return -1;
-            _seaStamped = false;
-            var t = _seaTimes.ReadPtr<ulong>();
-            return t[1] > t[0] ? (t[1] - t[0]) / _timerTicksPerMs : -1;
         }
 
         // RenderTexture2D.Dispose hides Texture.Dispose: wrapped, DeferDispose releases its descriptors too

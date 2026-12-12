@@ -687,6 +687,15 @@ namespace Freefall.Serialization
         /// </summary>
         private void ReadNodeValue(ref YamlParser parser, object parent, Field field)
         {
+            // Never written ([DontSerialize], [NonSerialized]), so never read either: a file saved before the member was
+            // marked keeps the old value (the ocean's WaveTime, saved with every scene until 2026-12-12, started every
+            // server and client hours in)
+            if (field.Ignored)
+            {
+                parser.SkipCurrentNode();
+                return;
+            }
+
             // Only the editor works with it (NotInBuild): a published game holds none of what it names, so it stays as
             // the type made it, and nothing is looked for
             if (field.NotInBuild && !Engine.HostedByEditor)

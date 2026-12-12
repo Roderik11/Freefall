@@ -82,6 +82,23 @@ namespace Freefall.Graphics
             Initialize();
         }
 
+        /// <summary>
+        /// Make the device on WARP, Windows' software adapter, instead of the first hardware one: every Windows has it, no
+        /// graphics card or driver needed. Set before the device is made (the server's <c>--warp</c>, or FREEFALL_WARP=1).
+        /// For measuring what a server's compute work costs on a machine with no GPU (SERVER_PLAN.md "Hosting with a GPU").
+        /// </summary>
+        public static bool UseWarp;
+
+        /// <summary>The adapter the device was made on, as DXGI names it.</summary>
+        public string AdapterName
+        {
+            get
+            {
+                try { return Adapter().Description1.Description; }
+                catch { return "?"; }
+            }
+        }
+
         public bool DredEnabled { get; private set; }
         public bool DebugLayerEnabled { get; private set; }
 
@@ -287,11 +304,39 @@ namespace Freefall.Graphics
             }
 
             _factory = DXGI.CreateDXGIFactory1<IDXGIFactory5>();
-            _device = D3D12CreateDevice<ID3D12Device>(null, FeatureLevel.Level_11_0);
+            if (UseWarp || Environment.GetEnvironmentVariable("FREEFALL_WARP") == "1")
+            {
+                UseWarp = true;
+                using var warp = _factory.EnumWarpAdapter<IDXGIAdapter>();
+                _device = D3D12CreateDevice<ID3D12Device>(warp, FeatureLevel.Level_11_0);
+            }
+            else
+            {
+                try
+                {
+                    _device = D3D12CreateDevice<ID3D12Device>(null, FeatureLevel.Level_11_0);
+                }
+                catch when (!Engine.IsClient)
+                {
+                    UseWarp = true;
+                    using var warp = _factory.EnumWarpAdapter<IDXGIAdapter>();
+                    _device = D3D12CreateDevice<ID3D12Device>(warp, FeatureLevel.Level_11_0);
+                }
+            }
 
-            // Check Shader Model 6.6 Support
+            // Check Shader Model 6.6 Support (a headless server on a basic display adapter without SM 6.6 falls back to WARP)
             var featureData = new FeatureDataShaderModel { HighestShaderModel = (ShaderModel)0x66 };
             bool sm66Supported = _device.CheckFeatureSupport(Vortice.Direct3D12.Feature.ShaderModel, ref featureData) && (int)featureData.HighestShaderModel >= 0x66;
+            if (!sm66Supported && !UseWarp && !Engine.IsClient)
+            {
+                _device.Dispose();
+                UseWarp = true;
+                using var warp = _factory.EnumWarpAdapter<IDXGIAdapter>();
+                _device = D3D12CreateDevice<ID3D12Device>(warp, FeatureLevel.Level_11_0);
+                featureData = new FeatureDataShaderModel { HighestShaderModel = (ShaderModel)0x66 };
+                sm66Supported = _device.CheckFeatureSupport(Vortice.Direct3D12.Feature.ShaderModel, ref featureData) && (int)featureData.HighestShaderModel >= 0x66;
+            }
+            Debug.LogAlways($"[GraphicsDevice] Adapter: {AdapterName}{(UseWarp ? " (WARP, software)" : "")}");
             
             // Check Root Signature Version Support
             var rootSigFeatureData = new FeatureDataRootSignature { HighestVersion = RootSignatureVersion.Version11 };

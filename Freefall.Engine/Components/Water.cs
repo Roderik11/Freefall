@@ -51,8 +51,8 @@ namespace Freefall.Components
     /// Where the water is: the surface of the sea, the lakes and the rivers over a place, for whatever needs to know it on
     /// the CPU (a swimmer, the camera going under). Lakes and rivers answer from their built surface (WaterBody's lookup, made
     /// with the mesh); the sea from its sea mask, at rest, or with its waves where the underwater pass has measured them for
-    /// someone who asked (<see cref="WatchSea"/>); on a dedicated server, which draws no view, its compute frame measures
-    /// them with the same kernel (Graphics.Underwater.MeasureOnServer). Any thread: what it reads is replaced, never written,
+    /// someone who asked (<see cref="WatchSea"/>); on a dedicated server, which draws no view, from the sea simulated on
+    /// the CPU (Graphics.OceanCpu), at any place and in the same tick. Any thread: what it reads is replaced, never written,
     /// while it is read. Docs: .agent/knowledge/ocean_system/underwater.md.
     /// </summary>
     public static class Water
@@ -98,7 +98,16 @@ namespace Freefall.Components
                 if (ocean == null || !ocean.Enabled || !ocean.IsSea(point.X, point.Z)) continue;
                 float y = ocean.PlaneY;
                 var slope = Vector2.Zero;
-                if (SeaWaveAt(new Vector2(point.X, point.Z), out float wave, out var waveSlope))
+                if (!Engine.IsClient)
+                {
+                    if (ocean.MaxCpuSurfaceY < floor) continue;
+                    if (ocean.TrySampleCpu(new Vector2(point.X, point.Z), out float cpuWave, out var cpuSlope))
+                    {
+                        y = cpuWave;
+                        slope = cpuSlope;
+                    }
+                }
+                else if (SeaWaveAt(new Vector2(point.X, point.Z), out float wave, out var waveSlope))
                 {
                     y = wave;
                     slope = waveSlope;
@@ -162,6 +171,7 @@ namespace Freefall.Components
         /// </summary>
         public static void WatchSea(Vector2 xz)
         {
+            if (!Engine.IsClient && !Trace) return;
             int cx = (int)MathF.Floor(xz.X), cz = (int)MathF.Floor(xz.Y);
             lock (_watchLock)
             {
@@ -226,72 +236,54 @@ namespace Freefall.Components
         /// <summary>The server's sea is traced (FREEFALL_SEA_TRACE=1): its GPU time is stamped too (Graphics.Underwater).</summary>
         internal static bool Tracing => Trace;
 
+        private static readonly Vector2[] _cpuTraceWatched = new Vector2[SeaProbes];
+
         /// <summary>
-        /// After a server's probe handed back what it measured (Graphics.Underwater): the trace, when switched on.
-        /// <paramref name="frameMs"/>: from the probe's recording to the answers (the compute frame's submit and wait);
-        /// <paramref name="gpuMs"/>: the GPU's time from the FFT's start to the probe's end (-1 unknown).
+        /// A dedicated server's trace of its CPU sea (FREEFALL_SEA_TRACE=1): evaluates the places asked for this tick on the
+        /// CPU and logs the step and probe times once a second.
         /// </summary>
-        internal static void TraceServer(double frameMs, double gpuMs)
+        internal static void TraceCpuServer(OceanRenderer ocean, Graphics.OceanCpu cpu)
         {
             if (!Trace) return;
-            if (_traceAt is { } keep) WatchSea(keep);   // measured from the next tick on, first of all
+            if (_traceAt is { } keep) WatchSea(keep);
+            int n = TakeWatched(_cpuTraceWatched);
             float now = Base.Time.TotalTime;
-            if (now - _tracedAt < 1f) return;
+            if (n == 0 || now - _tracedAt < 1f) return;
 
-            int n;
+            long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
             float low = float.MaxValue, high = float.MinValue;
-            Vector2 first = default;
-            lock (_measuredLock)
+            for (int i = 0; i < n; i++)
             {
-                n = _measuredCount;
-                for (int i = 0; i < n; i++)
-                {
-                    low = MathF.Min(low, _measured[i].Z);
-                    high = MathF.Max(high, _measured[i].Z);
-                }
-                if (n > 0) first = new Vector2(_measured[0].X, _measured[0].Y);
+                if (!ocean.TrySampleCpu(_cpuTraceWatched[i], out float ph, out _)) continue;
+                low = MathF.Min(low, ph);
+                high = MathF.Max(high, ph);
             }
-            if (n == 0) return;
+            double probeMs = System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+
             _tracedAt = now;
             if (_traceAt == null)
             {
-                _traceAt = first;
-                WatchSea(first);
+                _traceAt = _cpuTraceWatched[0];
+                WatchSea(_cpuTraceWatched[0]);
             }
 
             var at = _traceAt.Value;
-            string kept = SeaWaveAt(at, out float h, out var slope)
+            string kept = ocean.TrySampleCpu(at, out float h, out var slope)
                 ? $"{h:+0.000;-0.000} m, slope ({slope.X:+0.000;-0.000}, {slope.Y:+0.000;-0.000})" : "not measured yet";
             string ship = "no hull within 300 m";
             var hull = Graphics.WaterHulls.NearestWithin(new Vector3(at.X, 0f, at.Y), 300f);
-            if (hull != null && System.Numerics.Matrix4x4.Invert(hull.WorldToLocal, out var toWorld))
+            if (hull != null && Matrix4x4.Invert(hull.WorldToLocal, out var toWorld))
             {
-                // Its pivot is on its waterline amidships: against the sea under it, from the nearest place measured
                 var pivot = toWorld.Translation;
                 var xz = new Vector2(pivot.X, pivot.Z);
-                string under = "not measured";
-                lock (_measuredLock)
-                {
-                    int best = -1;
-                    float bestD = float.MaxValue;
-                    for (int i = 0; i < _measuredCount; i++)
-                    {
-                        float d = Vector2.DistanceSquared(new Vector2(_measured[i].X, _measured[i].Y), xz);
-                        if (d < bestD) { bestD = d; best = i; }
-                    }
-                    if (best >= 0)
-                    {
-                        var place = new Vector2(_measured[best].X, _measured[best].Y);
-                        float sea = _measured[best].Z + Vector2.Dot(_measuredSlope[best], xz - place);
-                        under = $"{sea:+0.000;-0.000} m (from {MathF.Sqrt(bestD):0.0} m off)";
-                    }
-                }
+                string under = ocean.TrySampleCpu(xz, out float sea, out _)
+                    ? $"{sea:+0.000;-0.000} m (exact CPU)" : "not measured";
                 ship = $"hull pivot ({pivot.X:0.0}, {pivot.Z:0.0}) at {pivot.Y:+0.000;-0.000} m, the sea under it {under}";
             }
-            Debug.LogAlways($"[SeaProbe] tick {Engine.TickCount}, {now:0.00} s: {n} places measured, " +
+            Debug.LogAlways($"[SeaProbe] tick {Engine.TickCount}, {now:0.00} s, wave time {ocean.WaveTime:0.00}: {n} places measured on CPU, " +
                             $"{low:+0.00;-0.00} .. {high:+0.00;-0.00} m; at ({at.X:0.0}, {at.Y:0.0}) {kept}; {ship}; " +
-                            $"compute frame {frameMs:0.00} ms (FFT to probe on the GPU {gpuMs:0.000} ms); the sea's wind {Graphics.SeaState.Strength:0.0} m/s, swell {Graphics.SeaState.Swell:0.00}; " +
-                            $"Camera.Main {(Camera.Main is { } eye ? $"at ({eye.Position.X:0}, {eye.Position.Z:0})" : "none")}");
+                            $"CPU FFT {cpu.LastStepMs:0.000} ms, {n} probes {probeMs:0.000} ms ({cpu.ActiveModeCount} modes); " +
+                            $"the sea's wind {Graphics.SeaState.Strength:0.0} m/s, swell {Graphics.SeaState.Swell:0.00}");
         }
 
         // The sea's surface at a place measured lately (within 2 m of it, at most 20 ticks ago): the nearest of the places

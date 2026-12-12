@@ -412,9 +412,8 @@ namespace Freefall.Components
             _baker = new TerrainBaker();
 
             // A dedicated server draws nothing: no patch mesh, no quadtree, culling or shadow buffers (about 50 MB of them
-            // for three frames in flight). It keeps the heights and holes the loader read from the pages file
-            // (Terrain.Pages), which GetHeight, IsHole, the collision, the navmesh and PCG read; KeepUpWithoutDraw does
-            // what of the draw's work is not drawing, the height pages on the GPU among it (the sea reads them)
+            // for three frames in flight), and no GPU height pages (558 MB on TestWorld: the CPU sea reads Terrain.Pages).
+            // KeepUpWithoutDraw does what of the draw's work is not drawing (standing heights, hole rebakes).
             if (!Engine.IsClient)
             {
                 AddListeners();
@@ -3957,59 +3956,9 @@ namespace Freefall.Components
                 NotifyHolesChanged(_holeChanges);
                 _holeChanges.Clear();
             }
-
-            KeepGpuHeights(terrain);
         }
 
-        private bool _lookedWithoutDraw, _gpuHeightsWarned;
-
-        /// <summary>
-        /// The heights on the GPU too, for the compute work a server does without a view: the sea reads them through
-        /// <see cref="GpuTerrainIdx"/> (its shore attenuation, the surf's warp and the swash), and without them a server's
-        /// sea was open sea up to the beach, so a ship at anchor heaved on the full swell. Every page from the CPU store
-        /// while the pool can hold them all (TestWorld at 1 m per vertex: 4,096 pages in 1,024 slices, 558 MB), so wherever
-        /// a player or a ship is the heights are whole; a terrain past D3D12's slice cap streams the windows round the
-        /// first viewer at the detail radius instead (TerrainHeightResidency, as round a client's camera), the pages going
-        /// up on the tick's compute list (Graphics.ComputeFrame). Nothing else of the GPU terrain is made: no paint,
-        /// decorations, hole pages, height ranges or quadtree, which only drawing reads.
-        /// </summary>
-        private void KeepGpuHeights(Terrain terrain)
-        {
-            if (terrain.Pages is not { HasHeights: true } cpu || cpu.Resolution != terrain.EffectiveHeightmapResolution) return;
-            _baker.AttachPool(terrain);
-
-            int resolution = cpu.Resolution;
-            float radius = Engine.Settings.TerrainDetailRadius;
-            int capacity = Graphics.HeightPool.SlicesFor(resolution) <= Graphics.HeightPool.MaxSlices ? 0
-                : Graphics.TerrainHeightResidency.CapacityFor(resolution, terrain.VertexSpacing, radius);
-            if (capacity == 0 && Graphics.HeightPool.SlicesFor(resolution) > Graphics.HeightPool.MaxSlices)
-            {
-                if (!_gpuHeightsWarned)
-                    Debug.LogError("[Terrain]", $"'{terrain.Name}': its height pages do not fit D3D12's {Graphics.HeightPool.MaxSlices} " +
-                                   "slices and no TerrainDetailRadius streams them: the GPU has no heights on this server");
-                _gpuHeightsWarned = true;
-                return;
-            }
-            _baker.PoolCapacity = capacity;
-
-            if (_baker.Pool.Texture == null || !_baker.Pool.Matches(resolution, capacity) || !_baker.Pool.Filled)
-            {
-                var started = System.Diagnostics.Stopwatch.GetTimestamp();
-                if (FillPoolFromCpu())
-                    Debug.LogAlways($"[Terrain] '{terrain.Name}': height pages on the GPU, " +
-                                    (capacity == 0 ? $"all {cpu.PagesAcross * cpu.PagesAcross}" : $"{Residency.UploadedLastFrame} round the first viewer") +
-                                    $", {_baker.Pool.Slices} slices, in {System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds:0} ms");
-                return;
-            }
-            if (capacity == 0) return;
-
-            Residency.Update(cpu, CameraLocal(), terrain.VertexSpacing, radius, Engine.Settings.TerrainPageUploadsPerFrame);
-            if (Residency.HasWork)
-            {
-                var residency = Residency;
-                Graphics.ComputeFrame.Enqueue(list => residency.Record(list));
-            }
-        }
+        private bool _lookedWithoutDraw;
 
         private readonly Dictionary<TerrainStamp, (Vector2 min, Vector2 max)> _stampRegions = new();
         private bool _heightChangeAll = true;   // the first bake covers everything

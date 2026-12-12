@@ -25,7 +25,7 @@ namespace Freefall.Server
     /// <c>--status &lt;seconds&gt;</c> (a status line that often, 10), <c>--log &lt;file&gt;</c> (instead of server.log),
     /// <c>--admin-port &lt;n&gt;</c> (21730; 0 = no admin host), <c>--port &lt;n&gt;</c> (the players' UDP port, 21740; 0 = none),
     /// <c>--allow-wrong-world</c> (a client whose world fingerprint differs is let in with a warning instead of refused),
-    /// <c>--net-test fingerprint</c> (takes every client's world for another: tests the refusal), <c>--no-tray</c> (no icon in
+    /// <c>--net-test fingerprint</c> (takes every client's world for another: tests the refusal), <c>--warp</c> (the device on WARP, Windows' software adapter: no GPU), <c>--no-tray</c> (no icon in
     /// the notification area: <see cref="ServerTray"/>), <c>--bind &lt;address&gt;</c> (the players' UDP port on that IPv4
     /// address only; 127.0.0.1: players on this PC, no firewall question), <c>--db &lt;file&gt;</c> (the store, instead of
     /// world.db in the user folder; <c>none</c>: no store, any name plays as account 0), <c>--user &lt;folder&gt;</c> (a user
@@ -366,6 +366,9 @@ namespace Freefall.Server
                         break;
                     case "--no-tray":
                         tray = false;
+                        break;
+                    case "--warp":
+                        Freefall.Graphics.GraphicsDevice.UseWarp = true;
                         break;
                     case "--net-test" when i + 1 < args.Length:
                         var test = args[++i];

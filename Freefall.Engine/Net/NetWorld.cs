@@ -44,7 +44,7 @@ namespace Freefall.Net
             public bool Running;
             public float Rate;          // game seconds per second
             public bool HasWave;
-            public float WaveTime;
+            public double WaveTime;     // a double: as a float, hours in it rounded every tick by milliseconds, and the client snapped back every few seconds
             public SeaValues Sea;
 
             public void Write(NetWriter w)
@@ -65,7 +65,7 @@ namespace Freefall.Net
                 Running = r.GetBool();
                 Rate = r.GetFloat();
                 HasWave = r.GetBool();
-                WaveTime = r.GetFloat();
+                WaveTime = r.GetDouble();
                 Sea.Read(r);
             }
         }
@@ -191,7 +191,7 @@ namespace Freefall.Net
             state.Rate = GameClock.GameSecondsPerSecond;
             var ocean = Ocean();
             state.HasWave = ocean != null;
-            state.WaveTime = ocean?.WaveTime ?? 0f;
+            state.WaveTime = ocean?.WaveTime ?? 0.0;
             state.Sea = SeaValues.Now();
         }
 
@@ -408,9 +408,9 @@ namespace Freefall.Net
             // The waves: slewed toward the server's, set when more than a second off
             if (_server.HasWave && Ocean() is { } ocean)
             {
-                float target = _server.WaveTime + (float)(since * ocean.WaveSpeed);
-                float error = target - ocean.WaveTime;
-                if (MathF.Abs(error) > 1f)
+                double target = _server.WaveTime + since * ocean.WaveSpeed;
+                double error = target - ocean.WaveTime;
+                if (Math.Abs(error) > 1.0)
                 {
                     ocean.WaveTime = target;
                     _waveJumps++;
@@ -418,7 +418,7 @@ namespace Freefall.Net
                         Debug.LogAlways($"[Net] The waves set to the server's: {error:+0.00;-0.00} s off ({_waveJumps} times)");
                 }
                 else
-                    ocean.WaveTime += error * MathF.Min(1f, (float)Time.Delta * 0.5f);
+                    ocean.WaveTime += error * Math.Min(1.0, Time.Delta * 0.5);
             }
 
             // The ice: whenever the server sent some, or waters came (a near cell's copies)
@@ -449,7 +449,7 @@ namespace Freefall.Net
             if (!_steering) return default;
             double since = Stopwatch.GetElapsedTime(_serverAt).TotalSeconds;
             double clock = _server.Running && _server.Rate > 0f ? (ServerHoursNow(since) - GameClock.Hours) * 3600.0 / _server.Rate : 0.0;
-            float wave = _server.HasWave && Ocean() is { } ocean ? _server.WaveTime + (float)(since * ocean.WaveSpeed) - ocean.WaveTime : 0f;
+            float wave = _server.HasWave && Ocean() is { } ocean ? (float)(_server.WaveTime + since * ocean.WaveSpeed - ocean.WaveTime) : 0f;
             return (clock, wave, _clockJumps, _waveJumps);
         }
     }

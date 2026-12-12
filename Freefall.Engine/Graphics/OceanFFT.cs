@@ -18,15 +18,11 @@ namespace Freefall.Graphics
         public int NumBands => _numBands;
 
         /// <summary>
-        /// The sea's GPU work of this tick (the FFT, an upload of the surf's warp): on a client into the opaque pass of the
-        /// view that draws, ahead of what reads it; on a dedicated server, which draws no view, into its compute frame
-        /// (<see cref="ComputeFrame"/>), so the ships float on waves there too. Main thread.
+        /// The sea's GPU work of this frame (the FFT, an upload of the surf's warp), into the opaque pass of the view that
+        /// draws, ahead of what reads it. Only a client runs the sea on the GPU: a dedicated server's is on the CPU
+        /// (<see cref="OceanCpu"/>). Main thread.
         /// </summary>
-        internal static void EnqueueWork(Action<ID3D12GraphicsCommandList> work)
-        {
-            if (Engine.IsClient) CommandBuffer.Enqueue(RenderPass.Opaque, work);
-            else ComputeFrame.Enqueue(work);
-        }
+        internal static void EnqueueWork(Action<ID3D12GraphicsCommandList> work) => CommandBuffer.Enqueue(RenderPass.Opaque, work);
 
         // ── Compute shaders (multi-kernel, reflection-based binding) ──
         private ComputeShader? _spectrumShader;   // ocean_spectrum.hlsl

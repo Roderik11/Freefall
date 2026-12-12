@@ -300,6 +300,8 @@ namespace Freefall.Components
         private Material _lipMaterial = null!;
         private MaterialBlock _params = new MaterialBlock();
         private OceanFFT? _oceanFFT;
+        private OceanCpu? _oceanCpu;
+        private ShoreWarp.Result? _cpuShoreWarp;
 
         /// <summary>The wave simulation. WaterBody borrows its slope and noise textures for ripples.</summary>
         public OceanFFT? FFT => _oceanFFT;
@@ -314,7 +316,7 @@ namespace Freefall.Components
         /// per band, vertical displacement in .y) and the shore surge it adds on top; null when none did.
         /// </summary>
         internal static OceanRenderer? DrawnThisTick =>
-            _drawn != null && _drawn._drawnTick == Engine.TickCount && _drawn._oceanFFT != null ? _drawn : null;
+            _drawn != null && _drawn._drawnTick == Engine.TickCount && (_drawn._oceanFFT != null || _drawn._oceanCpu != null) ? _drawn : null;
 
         /// <summary>
         /// The sea's rest height while an ocean is drawn (this tick or the last: read before this tick's Draw), else null.
@@ -324,6 +326,19 @@ namespace Freefall.Components
             _drawn != null && _drawn._drawnTick >= Engine.TickCount - 1 ? _drawn.Transform.WorldPosition.Y : null;
 
         internal float PlaneY => Transform.WorldPosition.Y;
+
+        /// <summary>Strict upper bound on any wave crest's world Y on a CPU-simulated server this tick.</summary>
+        internal float MaxCpuSurfaceY => _oceanCpu is { HasSnapshot: true } cpu ? cpu.MaxSurfaceY : PlaneY;
+
+        /// <summary>Evaluate the sea's height and slope at <paramref name="xz"/> on a dedicated server's CPU simulation.</summary>
+        internal bool TrySampleCpu(Vector2 xz, out float height, out Vector2 slope)
+        {
+            if (_oceanCpu != null && _oceanCpu.TrySample(xz, out height, out slope))
+                return true;
+            height = 0f;
+            slope = Vector2.Zero;
+            return false;
+        }
 
         /// <summary>
         /// The sea mask as uploaded last, on the CPU, with where it lies over the terrain then: what Water.SurfaceAt asks.
@@ -422,7 +437,7 @@ namespace Freefall.Components
         // sun shadow receivers mark the band they stand in per pixel instead of that sphere
         internal Effect LipEffect => _lipMaterial.Effect;
         internal bool LipsDrawn { get; private set; }
-        private float _waveTime;
+        private double _waveTime;
         private DirectionalLight? _sunLight;
         private TerrainRenderer? _terrain;
 
@@ -553,7 +568,6 @@ namespace Freefall.Components
             }
             else
             {
-                Underwater.PrepareOnServer();   // the probe's kernels compiled during the load, not at the first tick
                 // A client's first sea mask is asked for by Draw, which runs in a load's frames; nothing draws on a server,
                 // so it is asked for once the heights are in, and the load waits for it (and the surf's warp) as a client's
                 // does: the world is ready with its sea, not 5 s later
@@ -573,8 +587,7 @@ namespace Freefall.Components
             var spectrums = BuildSpectrumParams();
             var lengthScales = BuildLengthScales();
 
-            _oceanFFT = new OceanFFT();
-            _oceanFFT.Create(Engine.Device, new OceanFFT.OceanParams
+            var oceanParams = new OceanFFT.OceanParams
             {
                 Gravity = 9.81f,
                 Depth = Depth,
@@ -589,10 +602,18 @@ namespace Freefall.Components
                 FoamAdd = FoamAdd,
                 LengthScales = lengthScales,
                 Spectrums = spectrums,
-            });
+            };
 
-            // Create tile scales buffer for the render shader
-            CreateTileScalesBuffer();
+            if (Engine.IsClient)
+            {
+                _oceanFFT = new OceanFFT();
+                _oceanFFT.Create(Engine.Device, oceanParams);
+                CreateTileScalesBuffer();
+            }
+            else
+            {
+                _oceanCpu = new OceanCpu(oceanParams);
+            }
 
             MessageDispatcher.AddListener(EngineMsg.TerrainHeightsChanged, OnTerrainHeightsChanged);
             Transform?.OnChanged += OnTransformChanged;
@@ -1132,18 +1153,29 @@ namespace Freefall.Components
         /// <summary>
         /// The waves' clock (seconds × <see cref="WaveSpeed"/>): where the FFT's phases are. Each frame adds its time. A
         /// client of a server keeps it in step with the server's (Freefall.Net.NetWorld), since the ships float on the
-        /// server's sea and are shown where it says.
+        /// server's sea and are shown where it says. A double: as a float it rounded every tick by milliseconds once it
+        /// held hours, a 60 Hz server's down and a 140 fps client's up, and the client was set back to the server's every
+        /// few seconds (2026-12-12). Not saved: until then every scene save kept the editor's running clock (TestWorld's
+        /// stood at 109,374 s), and every server and client began hours in.
         /// </summary>
-        public float WaveTime
+        [Reflection.DontSerialize]
+        public double WaveTime
         {
             get => _waveTime;
             set => _waveTime = value;
         }
 
+        /// <summary>
+        /// The time the FFTs evolve the spectrum to: the wave time within one <see cref="RepeatTime"/>. Both FFTs round every
+        /// wave's frequency to a whole multiple of 2π / RepeatTime (ocean_spectrum.hlsl, OceanCpu), so the sea is the same
+        /// at t and t + RepeatTime, and a phase taken in floats stays exact however long the sea has run.
+        /// </summary>
+        private float FftTime => RepeatTime > 0f ? (float)(_waveTime % RepeatTime) : (float)_waveTime;
+
         public void Update()
         {
-            if (_oceanFFT == null || (Engine.IsClient && _material == null)) return;
-            _waveTime += (float)Time.Delta * WaveSpeed;
+            if (Engine.IsClient ? (_oceanFFT == null || _material == null) : _oceanCpu == null) return;
+            _waveTime += (double)Time.Delta * WaveSpeed;
 
             // The spectrum's parameters (the bands, the weather's wind): the initial spectrum is rebuilt only when they
             // changed, e.g. while a preset transition turns the wind (until 2026-10-17 it was rebuilt every frame)
@@ -1153,10 +1185,17 @@ namespace Freefall.Components
             if (!MemoryExtensions.SequenceEqual<byte>(MemoryMarshal.AsBytes(spectrums.AsSpan()), MemoryMarshal.AsBytes(_appliedSpectrums.AsSpan()))
                 || !lengthScales.AsSpan().SequenceEqual(_appliedLengthScales) || Depth != _appliedDepth)
             {
-                _oceanFFT.RequestSpectrumReinit(spectrums, lengthScales);
+                _oceanFFT?.RequestSpectrumReinit(spectrums, lengthScales);
+                _oceanCpu?.RequestSpectrumReinit(spectrums, lengthScales, Depth);
                 _appliedSpectrums = spectrums;
                 _appliedLengthScales = lengthScales;
                 _appliedDepth = Depth;
+            }
+
+            if (!Engine.IsClient)
+            {
+                SimulateCpu();
+                return;
             }
 
             // Push runtime-tweakable params to OceanFFT each frame. The whitecaps follow the wind of the moment (whitecaps
@@ -1165,17 +1204,11 @@ namespace Freefall.Components
             int capBand = WhitecapBand();
             var wind = Wind.Current;
             WhitecapsWanted = capBand >= 0 ? MonahanCover(MathF.Sqrt(wind.X * wind.X + wind.Z * wind.Z)) * Whitecaps : 0f;
-            _oceanFFT.UpdateParams(Depth, FoamBias, FoamDecayRate, FoamThreshold, FoamAdd,
+            _oceanFFT!.UpdateParams(Depth, FoamBias, FoamDecayRate, FoamThreshold, FoamAdd,
                 new Vector2(Choppiness, Choppiness), NoWhitecapBands(), capBand, WhitecapsWanted);
 
             // Update tile scales buffer (in case LengthScale changed)
             UpdateTileScalesBuffer();
-
-            if (!Engine.IsClient)
-            {
-                Simulate();
-                return;
-            }
 
             // Dispatch FFT compute before enqueueing draw
             CommandBuffer.Enqueue(RenderPass.Opaque, (cmd) =>
@@ -1183,33 +1216,75 @@ namespace Freefall.Components
                 PixMarker.Begin(cmd, "Ocean FFT");
                 _oceanFFT.GenerateNoise(cmd);
                 _oceanFFT.InitSpectrum(cmd);
-                _oceanFFT.Update(cmd, _waveTime, (float)Time.Delta);
+                _oceanFFT.Update(cmd, FftTime, (float)Time.Delta);
                 PixMarker.End(cmd);
             });
         }
 
-        // ── On a dedicated server (Engine.IsClient false): nothing draws the sea, but ships float on it. Each tick the FFT
-        // runs in the compute frame (Graphics.ComputeFrame) without what only drawing needs (the whitecaps' tallies, the
-        // mips, the noise), the sea mask is kept on the CPU for Water.SurfaceAt, the surf's whole-terrain warp is uploaded,
-        // this tick's OceanData is written as Draw writes it, and the places asked for (Water.WatchSea) are measured from it
-        // by the underwater pass's probe kernel (Underwater.MeasureOnServer). No quadtree, lips, surf pages or sea mask
-        // texture: they only draw. Docs: .agent/knowledge/ocean_system/overview.md "On a dedicated server" ──
+        // ── On a dedicated server (Engine.IsClient false): nothing draws the sea, and no GPU runs it. Each tick OceanCpu
+        // evolves the active modes from the same 512² seeds as the clients and runs small per-band SIMD inverse FFTs on the
+        // CPU; Water.SurfaceAt samples the stepped tiles directly over Terrain.Pages, the CPU's ShoreWarp.Result and
+        // RiverMouths.WavesLeftAt, with no ComputeFrame dispatch, no GPU height pool (558 MB) and no readback lag ──
 
-        private Action<ID3D12GraphicsCommandList>? _simulateFft;
         private bool _serverSeaLogged;
 
-        private void Simulate()
+        private void SimulateCpu()
         {
-            OceanFFT.EnqueueWork(_simulateFft ??= cmd =>
+            _drawn = this;
+            _drawnTick = Engine.TickCount;
+
+            if (_terrain == null)
+                _terrain = EntityManager.FindComponent<TerrainRenderer>();
+
+            if (_seaMaskRequest == 0)
+                RequestSeaMask();
+            if (Interlocked.Exchange(ref _builtSeaMask, null) is { } seaMask)
             {
-                Underwater.StampOnServer(cmd, end: false);   // the sea's GPU time, while traced
-                PixMarker.Begin(cmd, "Ocean FFT");
-                _oceanFFT!.InitSpectrum(cmd);
-                _oceanFFT.Update(cmd, _waveTime, (float)Time.Delta, drawn: false);
-                PixMarker.End(cmd);
-            });
-            Prepare(drawn: false);
-            Underwater.MeasureOnServer();
+                Debug.LogAlways($"[SeaMask] {seaMask.Size}² cells at sea level {seaMask.SeaLevel:0.##} m: {seaMask.SeaShare:P1} sea, " +
+                                $"flooded in {seaMask.Milliseconds:0} ms; on the CPU only (a server draws no sea)");
+                SeaCells = new SeaPlaces(seaMask, _terrain);
+            }
+            if (Interlocked.Exchange(ref _builtShoreWarp, null) is { } shoreWarp)
+            {
+                _cpuShoreWarp = shoreWarp;
+                _warpSeeds = shoreWarp.Seeds;
+                Debug.LogAlways($"[ShoreWarp] {shoreWarp.Size}² cells, {shoreWarp.Bands.Length} band(s), baked in {shoreWarp.Milliseconds:0} ms (CPU)");
+            }
+            if (_seaMaskOwed && Volatile.Read(ref _warpRunning) == 0 && !SceneManager.IsLoading)
+                RequestSeaMask();
+            UpdateShoreWarpBands();
+
+            var terrainAsset = _terrain?.Terrain;
+            var terrainPos = _terrain?.Transform?.WorldPosition ?? Vector3.Zero;
+            var shore = new OceanCpu.ShoreParams
+            {
+                OceanPlaneY = Transform.WorldPosition.Y,
+                ShoreDepth = ShoreDepth,
+                ShoreMinWave = ShoreMinWave,
+                ShoreSurge = ShoreSurge,
+                TerrainPages = terrainAsset?.Pages,
+                MaxTerrainHeight = terrainAsset?.MaxHeight ?? 0f,
+                TerrainBaseY = terrainPos.Y,
+                TerrainOrigin = new Vector2(terrainPos.X, terrainPos.Z),
+                TerrainSize = terrainAsset?.TerrainSize ?? Vector2.One,
+                ShoreWarp = _cpuShoreWarp,
+                DisableShoreWarp = Engine.Settings.DisableShoreWarp,
+                DisableRiverMouths = Engine.Settings.DisableRiverMouths,
+            };
+
+            _oceanCpu!.Step(FftTime, new Vector2(Choppiness, Choppiness), in shore);
+
+            if (!_serverSeaLogged && (_cpuShoreWarp != null || terrainAsset == null))
+            {
+                _serverSeaLogged = true;
+                var sizes = string.Join(", ", _oceanCpu.BandSizes.ToArray().Select(s => s > 0 ? $"{s}²" : "off"));
+                Debug.LogAlways($"[Ocean] The server's sea (CPU): grids [{sizes}], {_oceanCpu.ActiveModeCount} active modes " +
+                                $"({_oceanCpu.LastStepMs:0.00} ms), terrain pages {(shore.TerrainPages is { HasHeights: true } ? "in" : "missing")}, " +
+                                $"warp bands {_cpuShoreWarp?.Bands.Length ?? 0}, {RiverMouths.All.Length} river mouths, " +
+                                $"sea mask {(SeaCells != null ? "in" : "missing")}");
+            }
+
+            Water.TraceCpuServer(this, _oceanCpu);
         }
 
         public void Draw()
@@ -1325,7 +1400,7 @@ namespace Freefall.Components
             // it and for the probe a ship floats on and a swimmer reads, so a server and its clients measure one sea
             var data = new OceanData
             {
-                WaveTime = _waveTime,
+                WaveTime = (float)_waveTime,
                 Choppiness = Choppiness,
                 FoamDecayRate = FoamDecayRate,
                 FoamThreshold = FoamThreshold,

@@ -32,8 +32,9 @@ namespace Freefall.Net
         /// <summary>
         /// The engine's join and world messages; a client and server of different protocols are refused at the connect.
         /// 2 (2026-12-05): the account key in the Hello, the account and the game's data in the Welcome, strings of any length.
+        /// 3 (2026-12-12): the wave time as a double in the Welcome and the clock message.
         /// </summary>
-        public const int ProtocolVersion = 2;
+        public const int ProtocolVersion = 3;
 
         /// <summary>UDP port of the game's traffic (the admin host is TCP 21730, localhost only).</summary>
         public const int DefaultPort = 21740;
