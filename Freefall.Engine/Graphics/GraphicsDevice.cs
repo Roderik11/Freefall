@@ -82,6 +82,19 @@ namespace Freefall.Graphics
             Initialize();
         }
 
+        private GraphicsDevice(bool headless) => IsHeadless = headless;
+
+        /// <summary>
+        /// A device with no Direct3D in it, for a dedicated server that has none (<see cref="Engine.HasDevice"/>): letting
+        /// go of things works as on a real one (<see cref="DeferDispose"/>, <see cref="ReleaseBindlessIndex"/>, the frame's
+        /// upkeep), so code that only disposes and releases needs no check, scripts included; making anything on it
+        /// (<see cref="NativeDevice"/> is null) fails at once. Code a server runs keeps to its CPU data instead.
+        /// </summary>
+        public static GraphicsDevice CreateHeadless() => new(headless: true);
+
+        /// <summary>No Direct3D device behind this one (<see cref="CreateHeadless"/>).</summary>
+        public bool IsHeadless { get; }
+
         /// <summary>
         /// Make the device on WARP, Windows' software adapter, instead of the first hardware one: every Windows has it, no
         /// graphics card or driver needed. Set before the device is made (the server's <c>--warp</c>, or FREEFALL_WARP=1).

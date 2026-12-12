@@ -94,9 +94,12 @@ namespace Freefall.Graphics
             }
         }
 
+        /// <param name="device">Headless on a server with no graphics device (Engine.HasDevice): the buffer is then its CPU
+        /// array alone (Set, Get, growing), and nothing is uploaded. The transform, light and decal registries keep their
+        /// slots and lookups that way.</param>
         public StreamingBuffer(GraphicsDevice device, int initialCapacity = 1024)
         {
-            _device = device;
+            _device = device is { IsHeadless: false } ? device : null!;   // null: CPU array only
             _stride = sizeof(T);
             _capacity = initialCapacity;
             _staging = new T[initialCapacity];
@@ -115,6 +118,7 @@ namespace Freefall.Graphics
         public void Set(int slot, T value)
         {
             _staging[slot] = value;
+            if (_device == null) return;
 
             // Dirty for all 3 frame buffers: a bit already set costs a read, a new one an atomic or (two threads may set
             // two bits of one word). Upload never runs beside a Set: it is the main thread's, between parallel work.
@@ -143,6 +147,7 @@ namespace Freefall.Graphics
         /// <returns>The number of slots written.</returns>
         public int Upload(uint[]? uploadedBits = null)
         {
+            if (_device == null) return 0;
             int frame = Engine.FrameIndex % FrameCount;
 
             if (!_anyDirty[frame]) return 0;
@@ -188,6 +193,7 @@ namespace Freefall.Graphics
         public void BulkWrite(ReadOnlySpan<T> data)
         {
             EnsureCapacity(data.Length);
+            if (_device == null) return;
             int frame = Engine.FrameIndex % FrameCount;
             T* dst = _mapped[frame];
             fixed (T* src = data)
@@ -204,6 +210,7 @@ namespace Freefall.Graphics
         public void BulkWriteNext(ReadOnlySpan<T> data)
         {
             EnsureCapacity(data.Length);
+            if (_device == null) return;
             _writtenSlot = (_writtenSlot + 1) % FrameCount;
             T* dst = _mapped[_writtenSlot];
             fixed (T* src = data)
@@ -224,6 +231,11 @@ namespace Freefall.Graphics
 
             // Resize CPU staging
             Array.Resize(ref _staging, target);
+            if (_device == null)
+            {
+                _capacity = target;
+                return;
+            }
 
             // Defer disposal of old GPU resources
             for (int f = 0; f < FrameCount; f++)
@@ -295,6 +307,7 @@ namespace Freefall.Graphics
 
         private void AllocateGPUResources(int capacity)
         {
+            if (_device == null) return;
             int bufferSize = capacity * _stride;
 
             for (int f = 0; f < FrameCount; f++)

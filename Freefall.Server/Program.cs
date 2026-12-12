@@ -25,7 +25,7 @@ namespace Freefall.Server
     /// <c>--status &lt;seconds&gt;</c> (a status line that often, 10), <c>--log &lt;file&gt;</c> (instead of server.log),
     /// <c>--admin-port &lt;n&gt;</c> (21730; 0 = no admin host), <c>--port &lt;n&gt;</c> (the players' UDP port, 21740; 0 = none),
     /// <c>--allow-wrong-world</c> (a client whose world fingerprint differs is let in with a warning instead of refused),
-    /// <c>--net-test fingerprint</c> (takes every client's world for another: tests the refusal), <c>--warp</c> (the device on WARP, Windows' software adapter: no GPU), <c>--no-tray</c> (no icon in
+    /// <c>--net-test fingerprint</c> (takes every client's world for another: tests the refusal), <c>--device</c> (makes a graphics device, which nothing on a server uses since 2026-12-12: by default it has none), <c>--warp</c> (a device on WARP, Windows' software adapter), <c>--no-tray</c> (no icon in
     /// the notification area: <see cref="ServerTray"/>), <c>--bind &lt;address&gt;</c> (the players' UDP port on that IPv4
     /// address only; 127.0.0.1: players on this PC, no firewall question), <c>--db &lt;file&gt;</c> (the store, instead of
     /// world.db in the user folder; <c>none</c>: no store, any name plays as account 0), <c>--user &lt;folder&gt;</c> (a user
@@ -43,6 +43,7 @@ namespace Freefall.Server
         static int adminPort = AdminHost.DefaultPort;
         static int gamePort = Freefall.Net.Net.DefaultPort;
         static bool allowWrongWorld;
+        static bool makeDevice;
         static bool noPcgCache;
         static bool tray = true;
         static string? logPath;
@@ -124,7 +125,7 @@ namespace Freefall.Server
                 EngineFiles.Mount(PackSet.Open(new[] { Path.Combine(dataFolder, manifest.EnginePack) }));
 
             var engineUp = Stopwatch.StartNew();
-            Engine.InitializeServer();
+            Engine.InitializeServer(device: makeDevice);
             Engine.UserFolder = UserFolder;
             Time.Initialize();
             Log($"[Server] Engine up in {engineUp.Elapsed.TotalSeconds:0.0} s");
@@ -367,8 +368,12 @@ namespace Freefall.Server
                     case "--no-tray":
                         tray = false;
                         break;
+                    case "--device":
+                        makeDevice = true;
+                        break;
                     case "--warp":
                         Freefall.Graphics.GraphicsDevice.UseWarp = true;
+                        makeDevice = true;
                         break;
                     case "--net-test" when i + 1 < args.Length:
                         var test = args[++i];

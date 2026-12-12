@@ -676,6 +676,14 @@ namespace Freefall.Graphics
             Positions = positions;
             CpuIndices = indices;
 
+            // A dedicated server draws nothing: a mesh built there (RuntimeMesh, a kit's pieces) is its CPU data, as an
+            // imported one is (CreateAsync). Until 2026-12-12 these made 1,411 GPU buffers on TestWorld's server (100 MB)
+            if (!Engine.IsClient)
+            {
+                _indexCount = indices?.Length ?? 0;
+                return;
+            }
+
             // All of the mesh's buffers in one copy list, submitted without a CPU wait (GraphicsDevice.SubmitCommandList
             // makes every direct-queue list GPU-wait for earlier copies). One wait per buffer, polled with Thread.Sleep(1),
             // made a generated mesh cost ~5 ms: RuntimeMesh took ~0.8 s of a scene load's wake-up on Eldermoor.
@@ -732,6 +740,7 @@ namespace Freefall.Graphics
         /// </summary>
         private void CreateWindBuffers(GraphicsDevice device, MeshData data, bool streamed)
         {
+            if (!Engine.IsClient) return;   // nothing sways on a server
             var wind = data.Wind;
             var branches = data.WindBranches;
             if (wind == null || wind.Length != data.Positions.Length || branches is not { Length: > 0 })
@@ -870,6 +879,14 @@ namespace Freefall.Graphics
             // Retain CPU-side data for physics cooking
             Positions = positions;
             CpuIndices = indices;
+
+            // A dedicated server draws nothing: a mesh built there (RuntimeMesh, a kit's pieces) is its CPU data, as an
+            // imported one is (CreateAsync). Until 2026-12-12 these made 1,411 GPU buffers on TestWorld's server (100 MB)
+            if (!Engine.IsClient)
+            {
+                _indexCount = indices?.Length ?? 0;
+                return;
+            }
             _posBuffer = device.CreateDefaultBuffer(positions.Length * 12, ResourceFlags.None);
             _normBuffer = device.CreateDefaultBuffer(normals.Length * 12, ResourceFlags.None);
             _uvBuffer = device.CreateDefaultBuffer(uvs.Length * 8, ResourceFlags.None);
@@ -1222,7 +1239,7 @@ namespace Freefall.Graphics
 
         public void CreateBoneWeightBuffer(GraphicsDevice device)
         {
-            if (BoneWeights == null || BoneWeights.Length == 0) return;
+            if (BoneWeights == null || BoneWeights.Length == 0 || !Engine.IsClient) return;
             
             _boneWeightBuffer = CreateBuffer(device, BoneWeights);
             BoneWeightBufferIndex = device.AllocateBindlessIndex();

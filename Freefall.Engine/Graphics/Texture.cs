@@ -70,6 +70,7 @@ namespace Freefall.Graphics
         public static Texture CreateTexture2DArray(GraphicsDevice device, IList<Texture> textures, bool stripSrgb = false, bool forceDecompress = false)
         {
              if (textures.Count == 0) return null;
+             if (device is null or { IsHeadless: true }) return new Texture();   // a server with no graphics device (Engine.HasDevice)
              
              // Ensure all source textures have been uploaded before GPU-to-GPU copy
              StreamingManager.Instance?.Flush();
@@ -433,6 +434,10 @@ void CSCopySlice(uint3 id : SV_DispatchThreadID) {
         /// </summary>
         private void CreateGpuCopy(GraphicsDevice device, CpuTextureData cpuData, bool trackUpload)
         {
+            // A server with no graphics device (Engine.HasDevice): the texture is a name and nothing else. Nothing there reads
+            // pixels through a texture (heights and brushes come from their CPU data), and its bindless index stays 0
+            if (device is null or { IsHeadless: true }) return;
+
             // 1. Create committed resource (fast on main thread)
             var desc = ResourceDescription.Texture2D(cpuData.Format, (uint)cpuData.Width, (uint)cpuData.Height, (ushort)cpuData.ArraySize, (ushort)cpuData.MipLevels);
 

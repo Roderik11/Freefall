@@ -21,6 +21,15 @@ namespace Freefall
 
         public static AssetManager Assets { get; private set; }
         public static GraphicsDevice Device { get; private set; }
+
+        /// <summary>
+        /// Whether this process has a graphics device. Every client has one; a dedicated server has none unless it was asked
+        /// for one (<see cref="InitializeServer"/>): its <see cref="Device"/> is then a headless one
+        /// (<see cref="GraphicsDevice.CreateHeadless"/>), never null: nothing on a server draws or computes on a GPU since its sea moved to the
+        /// CPU (2026-12-12), so it runs where there is no GPU and no Direct3D at all (WARP's absence on Linux under Wine).
+        /// Code a server runs that would make a GPU resource checks this (or <see cref="IsClient"/>) and keeps to its CPU data.
+        /// </summary>
+        public static bool HasDevice => Device is { IsHeadless: false };
         public static EngineSettings Settings { get; private set; }
         public static string RootDirectory { get; private set; }
         public static FreefallProject Project { get; private set; }
@@ -301,11 +310,13 @@ namespace Freefall
         }
 
         /// <summary>
-        /// A dedicated server: a GPU device for compute work (the sea's FFT that ships float on), assets, physics. No
-        /// window, no view, no input, no audio: nothing draws, so material textures are never read
-        /// (<see cref="Graphics.OnDemandTextures"/>). GPU work recorded for the tick runs in <see cref="Graphics.ComputeFrame"/>.
+        /// A dedicated server: assets, physics, no window, no view, no input, no audio. Nothing draws, so material textures
+        /// are never read (<see cref="Graphics.OnDemandTextures"/>), and with <paramref name="device"/> false (the default
+        /// since 2026-12-12) there is no graphics device at all (<see cref="HasDevice"/>): meshes and textures are their CPU
+        /// data, and the GPU registries, the streaming manager and <see cref="Graphics.ComputeFrame"/> are not made. With a
+        /// device, GPU work recorded for the tick still runs in the compute frame.
         /// </summary>
-        public static void InitializeServer()
+        public static void InitializeServer(bool device = false)
         {
             MainThreadId = Environment.CurrentManagedThreadId;
             IsClient = false;
@@ -328,13 +339,13 @@ namespace Freefall
                 return ms;
             }
 
-            Device = new GraphicsDevice();
+            Device = device ? new GraphicsDevice() : GraphicsDevice.CreateHeadless();
+            if (device) _ = new StreamingManager(Device);
             double deviceMs = Took();
+            // With no device these are their CPU arrays (StreamingBuffer): slots, the entity by slot, transforms read back
             TransformBuffer.Initialize(Device);
             PointLightBuffer.Initialize(Device);
             DecalBuffer.Initialize(Device);
-
-            var streaming = new StreamingManager(Device);
             Assets = new AssetManager(Device);
             double assetsMs = Took();
 
@@ -345,7 +356,8 @@ namespace Freefall
             PhysicsWorld.Initialize();
             double physicsMs = Took();
             var shaders = Graphics.Shader.CacheStats;
-            Debug.LogAlways($"[Engine] Initialized (dedicated server): device {deviceMs:0} ms, buffers and assets {assetsMs:0} ms, " +
+            Debug.LogAlways($"[Engine] Initialized (dedicated server): " + (device ? $"device {deviceMs:0} ms" : "no graphics device") +
+                $", assets {assetsMs:0} ms, " +
                 $"internal assets {internalMs:0} ms, physics {physicsMs:0} ms; shaders: {shaders.DiskHits} from the disk cache, " +
                 $"{shaders.Misses} compiled ({shaders.CompileMs / 1000.0:0.0} s)");
         }
@@ -543,7 +555,7 @@ namespace Freefall
                     if (!loading) Update();
                     Transform.FireChangesFromWorkers();   // what parallel work moved and its systems did not fire yet
                 }
-                catch when (!Device.IsDeviceLost && Device.NativeDevice.DeviceRemovedReason.Failure)
+                catch when (HasDevice && !Device.IsDeviceLost && Device.NativeDevice.DeviceRemovedReason.Failure)
                 {
                     // A component creating GPU resources in Update is often the first to notice a removed
                     // device. Write the reason (+ DRED) before the exception takes the process down.
@@ -574,7 +586,7 @@ namespace Freefall
 
             // A removed device makes every later Map fail (null pointer): report the reason (+ DRED) once, up front,
             // instead of dying with an NRE somewhere in the renderer.
-            if (!Device.IsDeviceLost && Device.NativeDevice.DeviceRemovedReason.Failure)
+            if (HasDevice && !Device.IsDeviceLost && Device.NativeDevice.DeviceRemovedReason.Failure)
                 Device.LogDeviceRemoved("Engine.Tick");
 
             // --- Apex multi-viewport render loop ---
@@ -614,7 +626,7 @@ namespace Freefall
             }
 
             // No view drew this tick (a dedicated server): the GPU work recorded for it runs on a list of its own
-            if (!IsClient)
+            if (!IsClient && HasDevice)
                 Graphics.ComputeFrame.Run(Device);
 
             CommandBuffer.Clear();
