@@ -32,6 +32,32 @@ namespace Freefall
     public sealed class MovesItselfAttribute : Attribute { }
 
     /// <summary>
+    /// The component builds only in the editor, into entities and settings the scene file keeps: a town's plan lays out
+    /// its pads, streets and houses as saved children. A load reads what it made from the file and the component makes
+    /// nothing then, so its code is in no generator's surroundings (the PCG cache keys a generator by the code of the
+    /// scripts that make what stands round it at the load). Until 2026-12-13 a town plan's version took in 373 script
+    /// types through the items, spells and ships its work places name, and an edit of the kraken's sea system made the
+    /// next save drop the 210 generators round TestWorld's towns. What it makes that is saved still counts, as itself.
+    /// Inherited by subclasses.
+    /// </summary>
+    [AttributeUsage(AttributeTargets.Class, Inherited = true)]
+    public sealed class BuildsInEditorAttribute : Attribute { }
+
+    /// <summary>
+    /// The game's machinery, not its world: nothing a scene load makes (meshes, world-cell records, stamps, what the
+    /// generators put out) comes from this type's code or depends on it. NPCs and the places, settlements, herds, camps
+    /// and sea lanes they come from (their bodies come in play, near a viewer), the world bosses' sites, the network's
+    /// asks, how a character works a node. So the PCG cache counts none of its code in a generator's key, and at a script
+    /// reload a change of it changes none of the types that use it (as a component's or a system's change does not): a
+    /// shop house that names a Work for its stall keeps its version when Work.cs changes. Wrong on a type whose code does
+    /// shape what a load makes: a generator round it keeps what the old code made. Until 2026-12-13 the NPC types were
+    /// in the versions of every settlement's spline, every herd's and sea lane's, and every shop house, so an edit of
+    /// how a guard keeps a gate made the next save drop the generators round them. Inherited by subclasses.
+    /// </summary>
+    [AttributeUsage(AttributeTargets.Class | AttributeTargets.Struct | AttributeTargets.Interface, Inherited = true)]
+    public sealed class GameLogicAttribute : Attribute { }
+
+    /// <summary>
     /// The <see cref="Base.SystemGroup"/> a system is updated by. Without it a system lands in
     /// <see cref="Base.UpdateGroup"/>.
     /// </summary>

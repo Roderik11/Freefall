@@ -483,6 +483,10 @@ namespace Freefall.Editor.Publishing
                                       $"(slower); load {scene.Name} in the editor once and publish again to pack it.");
                     continue;
                 }
+                // Packed, but with generators it holds nothing for: the game runs those at every load
+                if (Freefall.PCG.PCGCache.GapsOf(scene.Guid) is { } gaps)
+                    scan.Warnings.Add($"PCG cache: {scene.Name}'s is packed with gaps: {gaps}. The game generates those at its load " +
+                                      $"(slower); load {scene.Name} in the editor once and publish again to fill them.");
                 var cacheGuid = Freefall.PCG.PCGCache.CacheGuidOf(scene.Guid);
                 Reach(cacheGuid, scene, null, Freefall.PCG.PCGCache.PathOf(scene.Guid), "PCGCache");
                 if (reached.TryGetValue(cacheGuid, out var packedCache)) packedCache.Name = scene.Name + " PCG cache";

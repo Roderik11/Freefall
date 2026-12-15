@@ -12,14 +12,15 @@ namespace Freefall.Assets
     /// <summary>
     /// A Prefab is a reusable entity template — a hierarchy of entities
     /// serialized as a flat list, identical to the .scene YAML format.
-    /// Instantiation clones via serialize/deserialize with fresh UIDs.
+    /// Instantiation clones via serialize/deserialize: a fresh UID for a copy's root, and for its parts ids made from
+    /// the root's (<see cref="GivePartIds"/>), the same at every load of a saved copy.
     /// </summary>
     [AssetTypeAlias("PrefabData")]
     public class Prefab : Asset
     {
         /// <summary>
-        /// Raw YAML source for the prefab. Stored so we can re-parse 
-        /// on each Instantiate() call to get fresh instances with new UIDs.
+        /// Raw YAML source for the prefab. Stored so we can re-parse
+        /// on each Instantiate() call to get fresh instances.
         /// </summary>
         public byte[] SourceYaml { get; set; }
 
@@ -165,13 +166,18 @@ namespace Freefall.Assets
             //   - Deserializes entities (Entity constructor auto-generates fresh UIDs + registers)
             //   - Resolves UID cross-references within the prefab
             //   - Resolves asset references via LoadByGuid
-            var entities = LoadEntities(skipPrefabHydration: false);
+            // The prefabs inside are hydrated here, after the parts have their ids, as ApplyTo does: a copy placed now
+            // has the ids the next load of the scene gives it
+            var entities = LoadEntities(skipPrefabHydration: true);
 
             if (entities.Count == 0)
             {
                 Debug.LogWarning("Prefab", $"Cannot instantiate '{Name}': YAML produced 0 entities");
                 return null;
             }
+
+            GivePartIds(entities[0].UID, entities);
+            HydrateNested(entities, 0);
 
             // Tag all entities as instances of this prefab
             foreach (var e in entities)
@@ -220,28 +226,9 @@ namespace Freefall.Assets
 
             if (prefabEntities.Count == 0) return;
 
-            // The prefab's children that are prefab instances themselves (a building made of its model's own prefabs)
-            // are saved as references only, so they need their prefab's components too. Read without hydration, a
-            // scene load brought them back as bare Transforms: Eldermoor's bank lost its plinth and safe at the first
-            // reload (2026-10-29). Instantiate() hydrated them, so it showed only after a load.
-            _applying ??= new List<string>();
-            _applying.Add(Guid);
-            try
-            {
-                for (int i = 1; i < prefabEntities.Count; i++)
-                {
-                    var child = prefabEntities[i];
-                    var guid = child.Prefab?.Guid;
-                    if (string.IsNullOrEmpty(guid) || _applying.Contains(guid)) continue;
-                    if (Engine.Assets?.LoadByGuid(guid, typeof(Prefab)) is not Prefab nested) continue;
-                    child.Prefab = nested;
-                    nested.ApplyTo(child);
-                }
-            }
-            finally
-            {
-                _applying.RemoveAt(_applying.Count - 1);
-            }
+            // The parts take ids from the saved root before the prefabs inside take theirs from them
+            GivePartIds(target.UID, prefabEntities);
+            HydrateNested(prefabEntities, 1);
 
             // Copy non-Transform components from the prefab's root entity to the target
             // Detach first: the deserializer registered them in ComponentCache under the temporary root, and a
@@ -269,6 +256,69 @@ namespace Freefall.Assets
             // Destroy the now-empty temporary root (children were re-parented above and stay alive). Merely
             // unregistering it leaked it: its Transform keeps a TransformBuffer slot that references the entity.
             root.Destroy();
+        }
+
+        /// <summary>
+        /// A copy's parts take ids made from its root's UID and their place in the prefab, never fresh ones: the root's
+        /// components but its Transform, every other entity and each of its components. A saved copy is its root alone
+        /// in the scene file, so its parts are made again at every load; with fresh ids they came back as others each
+        /// time. The terrain bakes stamps of equal Priority in the order of their UIDs
+        /// (<see cref="Freefall.Components.TerrainStamp.CompareBakeOrder"/>), so the goblin kit's GV Scrape stamps (213 in TestWorld, all at
+        /// P23, a hut's two overlapping) went onto the ground in another order at every load: the heights came out
+        /// otherwise, the editor could not keep its saved ones (a 10 s readback), the terrain stood on Save Changed Assets
+        /// after every load, and the PCG cache's ground keys round the villages changed, so 98 generators ran in every
+        /// load (2026-12-14). The same as the project's StableIds for what scripts make in code (pcg_determinism.md).
+        /// </summary>
+        private static void GivePartIds(ulong rootUid, List<Entity> entities)
+        {
+            ulong place = 0;
+            foreach (var component in entities[0].Components)
+                if (component is not Transform) component.UID = PartId(rootUid, place++);
+            for (int i = 1; i < entities.Count; i++)
+            {
+                var entity = entities[i];
+                entity.UID = PartId(rootUid, (1UL << 32) + (ulong)i);
+                place = 0;
+                foreach (var component in entity.Components) component.UID = PartId(entity.UID, place++);
+            }
+        }
+
+        /// <summary>The id of a copy's part: SplitMix64 of its owner's id and its place. The same in every run, never 0.</summary>
+        internal static ulong PartId(ulong owner, ulong place)
+        {
+            ulong z = owner + 0x9E3779B97F4A7C15UL * (place + 1);
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9UL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBUL;
+            z ^= z >> 31;
+            return z == 0 ? 1 : z;
+        }
+
+        /// <summary>
+        /// The prefab's entities that are prefab instances themselves (a building made of its model's own prefabs) are in
+        /// its YAML as references only, so they need their prefab's components too. Read without hydration, a scene load
+        /// brought them back as bare Transforms: Eldermoor's bank lost its plinth and safe at the first reload
+        /// (2026-10-29). Called once the parts have their ids, so the prefabs inside make theirs from them.
+        /// </summary>
+        private void HydrateNested(List<Entity> entities, int from)
+        {
+            _applying ??= new List<string>();
+            _applying.Add(Guid);
+            try
+            {
+                for (int i = from; i < entities.Count; i++)
+                {
+                    var child = entities[i];
+                    var guid = child.Prefab?.Guid;
+                    if (string.IsNullOrEmpty(guid) || _applying.Contains(guid)) continue;
+                    if (Engine.Assets?.LoadByGuid(guid, typeof(Prefab)) is not Prefab nested) continue;
+                    child.Prefab = nested;
+                    nested.ApplyTo(child);
+                }
+            }
+            finally
+            {
+                _applying.RemoveAt(_applying.Count - 1);
+            }
         }
 
         public static Prefab Create(Entity source)

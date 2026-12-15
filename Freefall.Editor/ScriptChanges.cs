@@ -14,12 +14,17 @@ namespace Freefall.Editor
     /// <summary>
     /// Which script types a hot reload changed (<see cref="ScriptReload"/>): each top-level type's tokens (comments and
     /// layout aside) are hashed and compared with the build before, and the project types each one uses are kept, as the
-    /// compiler binds its names. A type is changed when its own source is, or when it uses a changed type that is not a
-    /// component, and so on round. A changed component does not change those that use it: it rebuilds itself and tells
-    /// them through its own messages, so editing a street does not re-dress the world's rock (the rock dresser names every
-    /// built kind it keeps off). Over-reaching is safe (a type rebuilt for nothing); a use it misses (reflection, a type
+    /// compiler binds its names. A type is changed when its own source is, or when it uses a changed type that is neither a
+    /// component nor a system, and so on round. A changed component does not change those that use it: it rebuilds itself
+    /// and tells them through its own messages, so editing a street does not re-dress the world's rock (the rock dresser
+    /// names every built kind it keeps off). Nor does a changed system (<see cref="EntitySystem"/>): it is the game's
+    /// machinery, made again at the reload, and what names it calls it while the game runs, not to build anything. Over-reaching is safe (a type rebuilt for nothing); a use it misses (reflection, a type
     /// known only through an interface or a value never named) leaves output built by old code until that thing is built
     /// again. <see cref="ScriptReload.Everything"/> switches it off.
+    /// <para>Systems spread until 2026-12-13: an edit of the kraken's sea system (KrakenSea) changed 242 types, through
+    /// CannonSystem, ArrowSystem and the spells to the items and work places a town plan names, so every town's plan and
+    /// every monster camp counted as changed. The PCG cache keys a generator by the code of what stands round it, and the
+    /// next save dropped the 210 generators round the towns and camps; a publish soon after ran them in the game.</para>
     /// <para>Until 2026-12-06 the uses were the identifiers in a type's text, matched by name against the names other
     /// types offer, a static class offering every member it has (for extension methods). WorldMapBake has members named
     /// Add, Floor, Place and Run, so every script calling a list's Add used it; through such names and same-named members
@@ -176,18 +181,18 @@ namespace Freefall.Editor
             var own = now.Where(kv => !last.TryGetValue(kv.Key, out var o) || o.Hash != kv.Value.Hash).Select(kv => kv.Key).ToList();
             var gone = last.Keys.Where(k => !now.ContainsKey(k)).ToList();
 
-            bool IsComponent(string key)
+            bool Stops(string key)
             {
                 foreach (var a in oldAssemblies)
-                    if (a.GetType(key, false) is { } t) return typeof(Component).IsAssignableFrom(t);
+                    if (a.GetType(key, false) is { } t) return StopsSpread(t);
                 return false;
             }
 
             var changed = new HashSet<string>(own, StringComparer.Ordinal);
-            // Changed types that change those that use them: all but components
+            // Changed types that change those that use them: all but components and systems
             var spreading = new HashSet<string>(StringComparer.Ordinal);
             foreach (var k in own.Concat(gone))
-                if (!IsComponent(k)) spreading.Add(k);
+                if (!Stops(k)) spreading.Add(k);
             var via = new List<string>();
             for (bool grew = spreading.Count > 0; grew;)
             {
@@ -197,7 +202,7 @@ namespace Freefall.Editor
                     if (changed.Contains(k) || !f.Uses.Overlaps(spreading)) continue;
                     changed.Add(k);
                     via.Add(k);
-                    if (!IsComponent(k)) spreading.Add(k);
+                    if (!Stops(k)) spreading.Add(k);
                     grew = true;
                 }
             }
@@ -206,6 +211,11 @@ namespace Freefall.Editor
                       + (via.Count > 0 ? $"; and {via.Count} that use them: {Short(via)}" : "");
             return changed;
         }
+
+        /// <summary>A component, a system or the game's machinery (<see cref="GameLogicAttribute"/>): changed, it changes none
+        /// of the types that use it.</summary>
+        internal static bool StopsSpread(Type t) => typeof(Component).IsAssignableFrom(t) || typeof(EntitySystem).IsAssignableFrom(t)
+                                                    || t.IsDefined(typeof(GameLogicAttribute), true);
 
         /// <summary>The build is in: the next reload compares with it.</summary>
         internal static void Commit(Dictionary<string, TypeFacts>? now)
@@ -224,7 +234,8 @@ namespace Freefall.Editor
         /// <summary>
         /// A script type's version for <see cref="Freefall.PCG.PCGCache"/>: its own source and that of every type whose change
         /// would count as its change in <see cref="Compare"/> (what it uses that is not a component, and so on round), so a
-        /// generator kept from an earlier load is made again exactly when a reload would make it again. Null when the build
+        /// generator kept from an earlier load is made again exactly when a reload would make it again (components and
+        /// systems stop it, as there). Null when the build
         /// kept no sources (a release build) or the type is not one of them.
         /// </summary>
         internal static string? VersionOf(Type type)
@@ -249,7 +260,7 @@ namespace Freefall.Editor
                     foreach (var k in last[frontier.Pop()].Uses)
                     {
                         if (included.Contains(k) || !last.ContainsKey(k)) continue;
-                        if (assembly.GetType(k, false) is { } t && typeof(Component).IsAssignableFrom(t)) continue;
+                        if (assembly.GetType(k, false) is { } t && StopsSpread(t)) continue;
                         included.Add(k);
                         frontier.Push(k);
                     }
@@ -269,13 +280,13 @@ namespace Freefall.Editor
         {
             var last = s_last;
             if (last == null || assemblies.Count == 0) return "";
-            bool IsComponent(string key)
+            bool Stops(string key)
             {
                 foreach (var a in assemblies)
-                    if (a.GetType(key, false) is { } t) return typeof(Component).IsAssignableFrom(t);
+                    if (a.GetType(key, false) is { } t) return StopsSpread(t);
                 return false;
             }
-            var components = new HashSet<string>(last.Keys.Where(IsComponent), StringComparer.Ordinal);
+            var components = new HashSet<string>(last.Keys.Where(Stops), StringComparer.Ordinal);
             var sizes = new List<(string Key, int Size)>(last.Count);
             var included = new HashSet<string>(StringComparer.Ordinal);
             var frontier = new Stack<string>();

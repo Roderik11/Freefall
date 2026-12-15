@@ -238,6 +238,40 @@ namespace Freefall.PCG
         // Beside it, the runs of loads that kept nothing (never packed: a build reads only PathOf)
         private static string AsidePath(string path) => Path.ChangeExtension(path, ".aside.pcg");
 
+        // Beside it, how many of the scene's generators the file holds no entry for since its last write, in words; gone
+        // when it holds them all. A save drops the entries whose keys no longer hold and runs nothing in their place, so
+        // the file has gaps until the next load of the scene as saved. Never packed: a build reads only PathOf
+        private static string GapsPath(string path) => Path.ChangeExtension(path, ".gaps.txt");
+
+        // Worker side of a write (inside s_writing's chain): the gaps file follows the file just written
+        private static void WriteGaps(string path, int missing, int generators, string? why)
+        {
+            var file = GapsPath(path);
+            try
+            {
+                if (missing <= 0) { if (File.Exists(file)) File.Delete(file); }
+                else File.WriteAllText(file, $"{missing:N0} of {generators:N0} generators have no entry since {DateTime.Now:yyyy-MM-dd HH:mm}" +
+                                             (why != null ? $" ({why})" : ""));
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
+        /// <summary>
+        /// For a publish: how many of the scene's generators its cache file holds no entry for, in words, or null when it
+        /// holds them all. The file is packed all the same (what it holds is put back) and the game runs the rest at its
+        /// load. A save in the editor drops the entries whose keys no longer hold; the next load of the scene as saved fills
+        /// them. On 2026-12-13 a save dropped 210 of TestWorld's 2,107 and a publish a few minutes later called the file
+        /// packed: the game ran the 210 at every load.
+        /// </summary>
+        public static string? GapsOf(string sceneGuid)
+        {
+            WaitForWrite();
+            var file = GapsPath(PathOf(sceneGuid));
+            try { return File.Exists(file) ? File.ReadAllText(file).Trim() : null; }
+            catch (IOException) { return null; }
+        }
+
         // The runs set aside are in the file now, or matched nothing the scene is now: gone, after the writes before
         private static void DropAside(string path)
         {
@@ -736,11 +770,18 @@ namespace Freefall.PCG
                 if (write && s_keep && s_path != null)
                 {
                     var stamp = StampOfLoad();
+                    // What ran and was not kept has no entry: the gaps beside the file say so for a publish
+                    int missing = Math.Max(0, s_missed - s_next.Count), generators = s_missed;
+                    string gapsPath = s_path;
                     // Nothing new kept, every entry of the file put back, and keyed from the same scene, assets and code: the
                     // file stays as it is (a stamp that differs, the scene saved with a change no generator reads, must be
                     // written, or the next publish leaves the file out)
                     if (s_kept == 0 && s_fromAside == 0 && s_old != null && s_next.Count == s_old.Count && s_oldStamp != null && SameStamp(stamp, s_oldStamp))
+                    {
                         file = ", file unchanged";
+                        var before = s_writing;
+                        s_writing = Task.Run(() => { before?.Wait(); WriteGaps(gapsPath, missing, generators, "runs of the load not kept"); });
+                    }
                     else
                     {
                         var entries = new List<Entry>(s_next.Values);
@@ -751,7 +792,7 @@ namespace Freefall.PCG
                         {
                             before?.Wait();
                             var sw = Stopwatch.StartNew();
-                            try { Write(path, stamp, entries); }
+                            try { Write(path, stamp, entries); WriteGaps(path, missing, generators, "runs of the load not kept"); }
                             catch (Exception ex) { Debug.LogWarning("PCGCache", $"Writing '{path}' failed: {ex.Message}"); }
                             finally { entries.Clear(); }   // the entries put back hold the whole file read
                             s_lastWriteMs = sw.Elapsed.TotalMilliseconds;
@@ -786,6 +827,8 @@ namespace Freefall.PCG
                           (s_dropped > 0 ? $", {s_dropped} dropped by a ground change" : "") +
                           (s_changed.Count > 0 ? "; ran for a change of " + string.Join(", ", ToList(s_changed)) : "") +
                           (s_envChanges != null && s_changed.Keys.Any(k => k.Contains("surroundings")) ? "; surroundings: " + s_envChanges : "") +
+                          (s_oldStamp != null && s_changed.Keys.Any(k => k.Contains("code") || k.Contains("surroundings"))
+                           && CodeChanges(s_oldStamp, StampOfLoad()) is { } scripts ? "; scripts changed since the file's keys: " + scripts : "") +
                           (!s_keep && !s_player ? "; the scene as it was in memory (Play, Stop), not as saved: the file is left as it is" : "") +
                           (s_notKept.Count > 0 && s_keep ? "; not kept: " + string.Join(", ", ToList(s_notKept)) : "");
                 if (s_trace != null && !s_player && s_path != null)
@@ -807,6 +850,26 @@ namespace Freefall.PCG
             for (int i = 0; i < a.Code.Count; i++)
                 if (a.Code[i] != b.Code[i]) return false;
             return true;
+        }
+
+        // The project scripts whose version differs between two stamps (or that one of them lacks), by short name, the first
+        // eight; null when none. What a save names when it drops entries for a change of code or surroundings: on 2026-12-13
+        // the 210 dropped took a day to trace to the kraken's sea system, through the town plans' versions
+        private static string? CodeChanges(Stamp before, Stamp now)
+        {
+            var was = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var (type, version) in before.Code) was[type] = version;
+            var changed = new List<string>();
+            foreach (var (type, version) in now.Code)
+            {
+                if (was.TryGetValue(type, out var old) && old == version) { was.Remove(type); continue; }
+                was.Remove(type);
+                changed.Add(type[(type.LastIndexOf('.') + 1)..]);
+            }
+            foreach (var type in was.Keys) changed.Add(type[(type.LastIndexOf('.') + 1)..] + " (gone)");
+            if (changed.Count == 0) return null;
+            changed.Sort(StringComparer.Ordinal);
+            return string.Join(", ", changed.Take(8)) + (changed.Count > 8 ? $" (+{changed.Count - 8})" : "");
         }
 
         private static IEnumerable<string> ToList(Dictionary<string, int> counts)
@@ -1196,6 +1259,8 @@ namespace Freefall.PCG
             var sorted = new List<string>();
             foreach (var type in types)
             {
+                // A town's plan over its gardens, a camp over its wood: nothing the load makes comes from their code
+                if (MakesNothingAtLoad(type)) continue;
                 var version = Code.VersionOf(type);
                 if (noteUsed) s_codeUsed[type] = version;
                 sorted.Add(type.FullName + "=" + version);
@@ -1205,6 +1270,16 @@ namespace Freefall.PCG
             foreach (var s in sorted) code.Add(s);
             return code.Finish64();
         }
+
+        /// <summary>
+        /// A script whose code makes nothing a load makes: one that builds only in the editor into what the scene file keeps
+        /// (<see cref="BuildsInEditorAttribute"/>: a town's plan) or the game's machinery (<see cref="GameLogicAttribute"/>:
+        /// a settlement, a herd, a camp). No generator's key holds its code, whether it stands round the generator or above
+        /// it. Until 2026-12-13 the town plans' versions took in 373 script types, the kraken's sea system among them, and
+        /// an edit of it made the next save drop the 210 generators round TestWorld's towns and camps.
+        /// </summary>
+        internal static bool MakesNothingAtLoad(Type type) =>
+            type.IsDefined(typeof(BuildsInEditorAttribute), true) || type.IsDefined(typeof(GameLogicAttribute), true);
 
         private static Key KeyOf(in Parts parts)
         {
@@ -1628,12 +1703,14 @@ namespace Freefall.PCG
             private static bool IsGenerator(Entity? e) => e?.GetComponent<PCGComponent>() != null;
 
             // A project script's type and version, hashed (0 for an engine or editor type), and noted for the stamp. Engine
-            // code outside the PCG namespaces is Version's, as for the generators themselves
+            // code outside the PCG namespaces is Version's, as for the generators themselves. A script that makes nothing at
+            // the load (MakesNothingAtLoad: a town's plan, a settlement) is 0, and not in the stamp
             private ulong ScriptCode(Type type)
             {
                 if (_scripts.TryGetValue(type, out var known)) return known;
                 ulong v = 0;
-                if (type.Assembly != typeof(PCGCache).Assembly && type.FullName is { } name && ScriptType?.Invoke(name) == type)
+                if (type.Assembly != typeof(PCGCache).Assembly && type.FullName is { } name && ScriptType?.Invoke(name) == type
+                    && !MakesNothingAtLoad(type))
                 {
                     var version = Code.VersionOf(type);
                     s_codeUsed[type] = version;
@@ -2475,6 +2552,12 @@ namespace Freefall.PCG
                                 fromAside++;
                             }
                     kept.AddRange(fresh.Values);
+                    // The scene's generators the file holds no entry for now: a publish before the next load says so
+                    var held = new HashSet<ulong>(kept.Count);
+                    foreach (var e in kept) held.Add(e.Uid);
+                    int missing = 0;
+                    foreach (var uid in parts.Keys) if (!held.Contains(uid)) missing++;
+                    WriteGaps(path, missing, parts.Count, changes.Count > 0 ? "dropped at a save for a change of " + string.Join(", ", ToList(changes)) : null);
                     if (fresh.Count == 0 && fromAside == 0 && kept.Count == entries.Count && SameStamp(stamp, fileStamp))
                     {
                         if (aside != null) try { File.Delete(asidePath); } catch (IOException) { }
@@ -2488,6 +2571,7 @@ namespace Freefall.PCG
                     if (aside != null) try { File.Delete(asidePath); } catch (IOException) { }
                     Debug.LogAlways($"[PCGCache] '{name}' saved: {kept.Count - fresh.Count - fromAside:N0} of {entries.Count:N0} entries hold" +
                                     (changes.Count > 0 ? " (dropped for a change of " + string.Join(", ", ToList(changes)) + ")" : "") +
+                                    (changes.Count > 0 && CodeChanges(fileStamp, stamp) is { } scripts ? "; scripts changed since its keys: " + scripts : "") +
                                     (fromAside > 0 ? $"; {fromAside:N0} taken from runs a load from memory set aside" : "") +
                                     (fresh.Count > 0 ? $"; {fresh.Count:N0} kept from runs since the load ({renewed:N0} of them in place of an entry)" : "") +
                                     (let.Count > 0 ? "; runs since the load let go: " + string.Join(", ", ToList(let)) : "") +
