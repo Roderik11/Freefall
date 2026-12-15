@@ -57,6 +57,15 @@ namespace Freefall.Animation
         /// </summary>
         public static float ServerEveryTickWithin = 24f, ServerEverySecondWithin = 70f, ServerEveryFourthWithin = 160f;
 
+        /// <summary>
+        /// On a dedicated server: how many ticks apart a character is posed at most while nothing wants its bones
+        /// (<see cref="Animator.WantPoses"/>: a hit test against its body, its own blow, draw or cast, a ragdoll). Its
+        /// state machine still steps by its distance, so it walks as before; only its bones are older, by up to this many
+        /// ticks (8 at 60 Hz: 133 ms, about what a client's proxies lag). Posing was two thirds of the animation's work on a
+        /// server with the four human towns watched (2026-12-15: 102 poses a tick, 40 µs each).
+        /// </summary>
+        public static int ServerIdleEvery = 8;
+
         // Smaller than the GPU draws, with some to spare: the tiers go by the camera of the last frame
         const float Culled = Mesh.LODCullScreenSize * 0.8f;
 
@@ -68,12 +77,14 @@ namespace Freefall.Animation
 
         private readonly List<Animator> _animators = [];
         private readonly List<Animator> _stepped = [];
+        private readonly List<Animator> _posing = [];
         private readonly List<Vector3> _viewers = [];   // a server's viewers this frame, for the tiers by distance
         private int _stagger;
         private static int _rendererChanges;
 
         // The tiers on the main thread (items: the Animators stepped), then stepping and posing (items: those posed)
         private static readonly ProfilerMarker TiersMarker = ProfilerMarker.Get("Animator tiers");
+        private static readonly ProfilerMarker StepsMarker = ProfilerMarker.Get("Animator steps");
         private static readonly ProfilerMarker PosesMarker = ProfilerMarker.Get("Animator poses");
 
         /// <summary>
@@ -133,6 +144,7 @@ namespace Freefall.Animation
             long frame = Time.FrameCount;
             int posed = 0;
             _stepped.Clear();
+            _posing.Clear();
 
             using (TiersMarker.Auto(_animators.Count))
             {
@@ -157,6 +169,10 @@ namespace Freefall.Animation
                         : server ? EveryByDistance(animator)
                         : view.Valid ? Every(animator, view)
                         : 1;
+
+                    // The state machine steps by the distance; on a server the bones only as often as something wants them
+                    int tier = every;
+                    if (server && every > 0 && every < ServerIdleEvery && !animator.PosesWanted) every = ServerIdleEvery;
                     animator.PoseEvery = every;
 
                     // The first pose whatever the size: root motion is read off the skeleton it finds. Then by turns,
@@ -173,7 +189,7 @@ namespace Freefall.Animation
                     // Not drawn: the state machine too only by turns, by the time since its last step. On a server, one
                     // far from every player steps with its poses (every fourth or eighth tick)
                     animator.Unstepped += Time.SmoothDelta;
-                    int stepEvery = every == 0 ? UnseenStepEvery : server && every >= 4 ? every : 1;
+                    int stepEvery = tier == 0 ? UnseenStepEvery : server && tier >= 4 ? tier : 1;
                     if (!due && stepEvery > 1 && (frame + animator.Stagger) % stepEvery != 0)
                     {
                         animator.Skip();
@@ -183,27 +199,34 @@ namespace Freefall.Animation
                     animator.Unstepped = 0f;
 
                     _stepped.Add(animator);
+                    if (due) _posing.Add(animator);
                 }
             }
 
             Stepped = _stepped.Count;
             Posed = posed;
 
-            using (PosesMarker.Auto(posed))
+            // The state machines, then the poses: apart, so the profiler shows what each costs
+            using (StepsMarker.Auto(_stepped.Count))
                 ParallelWork.For(_stepped.Count, _stepOne ??= StepOne);
+            using (PosesMarker.Auto(_posing.Count))
+                ParallelWork.For(_posing.Count, _poseOne ??= PoseOne);
         }
 
         // The parallel loops' bodies, made once: ParallelWork.For allocates nothing with a kept delegate
-        private Action<int>? _stepOne, _poseFirstOne;
+        private Action<int>? _stepOne, _poseOne, _poseFirstOne;
 
         private void StepOne(int i)
         {
             var animator = _stepped[i];
-            try
-            {
-                animator.Step();
-                if (animator.PoseDue) animator.Pose(animator.PoseEvery);
-            }
+            try { animator.Step(); }
+            catch (Exception e) { CallbackErrors.Report(animator, nameof(Animator.Update), e); }
+        }
+
+        private void PoseOne(int i)
+        {
+            var animator = _posing[i];
+            try { animator.Pose(animator.PoseEvery); }
             catch (Exception e) { CallbackErrors.Report(animator, nameof(Animator.Update), e); }
         }
 

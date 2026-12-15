@@ -528,6 +528,7 @@ namespace Freefall.Components
                 _previewClip = null;
                 if (!_scattered) Scatter();
                 UpdateLayers();
+                if (!Engine.IsClient) _acting = Acting();
             }
         }
 
@@ -1082,6 +1083,47 @@ namespace Freefall.Components
         /// <summary>The ragdoll on the character (Ragdoll), whose bodies the parts' bones follow while it is down.</summary>
         internal Ragdoll Ragdoll;
 
+        // On a dedicated server: until when (Environment.TickCount64, ms) something wants this character's bones as
+        // fresh as its distance to the players allows (WantPoses)
+        private long _posesWantedUntil = long.MinValue;
+
+        /// <summary>
+        /// On a dedicated server, where nothing draws: ask that this character be posed as often as its distance to the
+        /// players allows (<see cref="AnimatorSystem.ServerEveryTickWithin"/> and the rest) for the next
+        /// <paramref name="seconds"/>. Without it, a character that is not acting is posed only every
+        /// <see cref="AnimatorSystem.ServerIdleEvery"/>th tick: its walk and root motion go on, only its bones are older.
+        /// A hit test against the body (<see cref="TryGetBodyFrames"/>: arrows, bolts, blades) asks by itself. Any thread.
+        /// </summary>
+        public void WantPoses(float seconds = 1f)
+        {
+            long until = Environment.TickCount64 + (long)(seconds * 1000f);
+            if (until > _posesWantedUntil) _posesWantedUntil = until;
+        }
+
+        /// <summary>
+        /// Whether a server poses this character as often as its distance says: something asked for its bones
+        /// (<see cref="WantPoses"/>), it lies as a ragdoll, it acted at its last step (<see cref="_acting"/>), or code
+        /// shapes its pose (<see cref="OnPostHierarchy"/>: the Giant Kraken's arms, whose blows the server judges against
+        /// poses kept a tenth of a second apart; a horse). Main thread.
+        /// </summary>
+        internal bool PosesWanted => _acting || OnPostHierarchy != null || Environment.TickCount64 <= _posesWantedUntil
+            || Ragdoll is { Posing: true };
+
+        // A layer above the base one played a state with motion at the last step (a blow, a draw, a cast): found on the
+        // step's worker, read by the next tick's tiers
+        private bool _acting;
+
+        private bool Acting()
+        {
+            var layers = Animation.Layers;
+            for (int i = 1; i < layers.Count; i++)
+            {
+                var layer = layers[i];
+                if (layer.GetWeight(this) > 0f && layer.GetCurrent(Playback) is { } state && state.Plays(Playback)) return true;
+            }
+            return false;
+        }
+
         // The shape fitted from the meshes it wears, the key of that set, and its parts in the world as last asked
         private BodyShape _body;
         private ulong _bodyKey;
@@ -1137,6 +1179,8 @@ namespace Freefall.Components
         public bool TryGetBodyFrames(out BodyShape body, out Matrix4x4[] frames)
         {
             frames = null;
+            // Whoever tests against the body tests again in the ticks to come: on a server, fresh bones from now on
+            WantPoses();
             body = Body;
             var poses = _bonePoses;
             if (body == null || poses == null || !ReferenceEquals(_bonePoseSkeleton, body.Skeleton)) return false;
