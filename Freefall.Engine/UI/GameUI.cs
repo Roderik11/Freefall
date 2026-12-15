@@ -353,7 +353,9 @@ namespace Freefall.UI
 
             if (MenuAlwaysOpen)
                 MenuOpen = true;
-            else if (Input.IsKeyPressed(Keys.Escape))
+            // A text box with the keys (the chat's line) takes its own Escape: it lets the text go without
+            // the menu opening or closing under it
+            else if (Input.IsKeyPressed(Keys.Escape) && Desktop?.FocusedControl is not Squid.TextBox)
                 MenuOpen = !MenuOpen;
 
             Input.IsMouseLocked = !_menuOpen;

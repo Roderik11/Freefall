@@ -31,6 +31,16 @@ namespace Freefall.Net
         /// so the caller may go on changing its objects.
         /// </summary>
         void Save(long account, StoredCharacter character);
+
+        /// <summary>
+        /// Several characters that must be written together (a trade between two players): queued as one, so the writer's
+        /// next snapshot holds all of them or none, and a crash can never keep one side of an exchange without the other.
+        /// The default queues them one by one; a store with a background writer overrides it.
+        /// </summary>
+        void SaveMany(IReadOnlyList<(long Account, StoredCharacter Character)> characters)
+        {
+            foreach (var (account, character) in characters) Save(account, character);
+        }
     }
 
     /// <summary>A character as stored: the document (game code's format) and its items, one row each.</summary>

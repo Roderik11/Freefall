@@ -951,6 +951,8 @@ namespace Freefall.Graphics
             // The plants pushed aside by bodies round the camera, once a tick while something presses them (read by the
             // grass and plant draws, their shadows too)
             GrassBending.Step(list, camera.Position);
+            // The plants shaken for a moment (a bush walked into or struck), once a tick while any shakes
+            FoliageShake.Step(camera.Position);
 
             // 1. G-Buffer Pass (includes shadow rendering internally)
             using (_gbufferMarker.Auto())
@@ -1131,6 +1133,9 @@ namespace Freefall.Graphics
                  pair.Value.SetParameter("GrassBendIdx", GrassBending.Srv);
                  pair.Value.SetParameter("GrassBendPrevIdx", GrassBending.PrevSrv);
                  pair.Value.SetParameter("GrassBendCenter", GrassBending.Center);
+                 // The plants shaken for a moment (common.fx FoliageShakeIn)
+                 pair.Value.SetParameter("FoliageShakeIdx", FoliageShake.Srv);
+                 pair.Value.SetParameter("FoliageShakeCount", FoliageShake.Count);
              }
 
              // The atmosphere's LUTs for this view (sky-view, aerial perspective, ambient): the sky dome, the

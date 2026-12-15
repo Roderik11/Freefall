@@ -101,6 +101,10 @@ cbuffer SceneConstants : register(b0)
     uint SceneClimateMap;              // ClimateMap.Srv: winter and summer freezing levels, spell range, standing snow; 0 = no map
     float4 SceneClimateRect;           // ClimateMap.Rect: the map's corner in world xz and 1 / its size
     float3 SceneClimateNow;            // ClimateMap.Now: season, spell, shift; without a map the freezing level in z
+
+    // ── Plants shaken for a moment (Graphics.FoliageShake, set per view by DeferredRenderer) — FoliageShakeIn below ──
+    uint FoliageShakeIdx;              // StructuredBuffer<FoliageShakeData>: the live shakes; 0 = nothing shakes
+    uint FoliageShakeCount;            // how many it holds
 }
 
 // ── Motion vectors: an effect with MotionVectors=true writes its surface's own motion into the G-buffer's SV_Target6 ──
@@ -436,6 +440,64 @@ float3 BentSway(float3 sway, float2 bend)
 {
     float m2 = min(dot(bend, bend), 0.95);
     return sway * (1.0 - 0.75 * sqrt(m2)) + float3(bend.x, -(1.0 - sqrt(1.0 - m2)), bend.y);
+}
+
+// ── Plants shaken for a moment (Graphics/FoliageShake.cs): a bush a body walks into, a blade cuts or a blast throws ──
+// Each shake is a place, a reach (over the ground) and a push: a plant whose root stands within the reach leans the push's
+// way and swings back and forth, dying out by FOLIAGE_SHAKE_DAMP a second, its leaves by clumps a little out of step. A
+// negative reach throws every plant away from the place (a blast), push.x being how far. Ages now and at the last step,
+// so the motion vectors put a vertex where last frame's shake had it.
+struct FoliageShakeData
+{
+    float3 At;
+    float Reach;
+    float2 Push;
+    float AgeNow;
+    float AgeBefore;
+};
+
+#define FOLIAGE_SHAKE_HZ 1.9
+#define FOLIAGE_SHAKE_DAMP 2.6
+
+// The offset of a plant's vertex at worldPos (with its wind) whose root is at origin; before = as at the last step.
+// Laid over by the square of the height over the root up to 2 m and in line with it beyond (a lean of 0.25 throws a 2 m
+// bush's top 0.25 m, a 3 m one's 0.37 m), dropping as it goes over so a part keeps about its length.
+float3 FoliageShakeIn(float3 origin, float3 worldPos, bool before)
+{
+    if (FoliageShakeIdx == 0u || CaptureNeutral > 0.5)
+        return 0;
+    StructuredBuffer<FoliageShakeData> shakes = ResourceDescriptorHeap[FoliageShakeIdx];
+    float h = max(worldPos.y - origin.y, 0.0);
+    float3 cell = floor(worldPos / 0.35);
+    float seed = MacroHash(cell.xz + cell.y * 17.0 + origin.xz);
+    float2 lean = 0;
+    for (uint i = 0; i < FoliageShakeCount; i++)
+    {
+        FoliageShakeData s = shakes[i];
+        float reach = abs(s.Reach);
+        float2 d = origin.xz - s.At.xz;
+        float dd = dot(d, d);
+        if (dd >= reach * reach)
+            continue;
+        float near = 1.0 - sqrt(dd) / reach;
+        near = near * near * (3.0 - 2.0 * near);
+        float2 push = s.Push;
+        if (s.Reach < 0.0)
+            push = (dd > 1e-6 ? d * rsqrt(dd) : float2(1.0, 0.0)) * s.Push.x;
+        float age = before ? s.AgeBefore : s.AgeNow;
+        float fade = exp(-age * FOLIAGE_SHAKE_DAMP);
+        float phase = age * (6.2831853 * FOLIAGE_SHAKE_HZ);
+        float swing = sin(phase) * fade;
+        float flutter = sin(phase * 2.7 + seed * 6.2831853) * fade * saturate(age * 6.0);
+        float2 side = float2(-push.y, push.x);
+        lean += (push * (swing + 0.3 * flutter) + side * (0.25 * flutter)) * near;
+    }
+    float len = length(lean);
+    if (len > 0.9)
+        lean *= 0.9 / len;
+    float2 off = lean * (0.25 * h * min(h, 2.0));
+    float o = length(off);
+    return float3(off.x, -(o * o) / max(2.0 * h, 0.3), off.y);
 }
 
 // Per-vertex screen motion (last frame's UV minus this frame's) for parts too small for the motion to change across a

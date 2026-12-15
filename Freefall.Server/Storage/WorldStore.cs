@@ -294,6 +294,30 @@ namespace Freefall.Server.Storage
             lock (_queueLock) _pending[account] = copy;
         }
 
+        // All under one hold of the queue: the writer takes its batch under the same lock and writes it in one
+        // transaction, so the characters of a trade land together or not at all
+        public void SaveMany(IReadOnlyList<(long Account, StoredCharacter Character)> characters)
+        {
+            ArgumentNullException.ThrowIfNull(characters);
+            if (_closed)
+            {
+                Freefall.Debug.LogWarning("[Store]", $"SaveMany of {characters.Count} after the store closed: not stored");
+                return;
+            }
+            var copies = new List<(long, StoredCharacter)>(characters.Count);
+            foreach (var (account, character) in characters)
+            {
+                if (account <= 0 || character == null)
+                {
+                    Freefall.Debug.LogWarning("[Store]", $"SaveMany: account {account} has no such account or no character, not stored");
+                    continue;
+                }
+                copies.Add((account, character.Clone()));
+            }
+            lock (_queueLock)
+                foreach (var (account, copy) in copies) _pending[account] = copy;
+        }
+
         // ── The writer ──
 
         private sealed class ItemRow

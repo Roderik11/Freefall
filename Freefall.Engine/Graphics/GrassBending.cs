@@ -83,11 +83,29 @@ namespace Freefall.Graphics
         /// Every frame it is there; places farther than the field reaches from the camera are left out. Any thread.
         /// </summary>
         public static void Press(Vector3 a, Vector3 b, float radius, Vector3 velocity, float press = 1f)
+            => Press(a, b, radius, velocity, press, body: true);
+
+        /// <summary>
+        /// The grass bent as <see cref="Press"/> bends it, by something that is no body (a spell's wind, a blast's ring):
+        /// not one of the bodies <see cref="Pressed"/> tells of. Any thread.
+        /// </summary>
+        public static void Blow(Vector3 a, Vector3 b, float radius, Vector3 velocity, float press = 1f)
+            => Press(a, b, radius, velocity, press, body: false);
+
+        private static void Press(Vector3 a, Vector3 b, float radius, Vector3 velocity, float press, bool body)
         {
-            if (!Engine.Settings.GrassBending || radius <= 0f || press <= 0f) return;
+            if (radius <= 0f || press <= 0f) return;
             float reach = Span * 0.5f + radius * 2f;
             var mid = new Vector2((a.X + b.X) * 0.5f, (a.Z + b.Z) * 0.5f);
             if (MathF.Abs(mid.X - _eye.X) > reach || MathF.Abs(mid.Y - _eye.Y) > reach) return;
+
+            // Kept for game code whose plants are not the grass (Pressed: a bush a body walks into), whether or not the
+            // grass bends
+            if (body)
+                lock (_lock)
+                    if (_pendingPresses.Count < MaxBenders)
+                        _pendingPresses.Add(new PlantPress { A = a, B = b, Radius = radius, Velocity = velocity, Press = MathF.Min(press, 1f) });
+            if (!Engine.Settings.GrassBending) return;
             var bender = new Bender
             {
                 A = new Vector2(a.X, a.Z),
@@ -100,6 +118,38 @@ namespace Freefall.Graphics
             {
                 if (_pending.Count < MaxBenders) _pending.Add(bender);
                 _alive = LivesFor;
+            }
+        }
+
+        /// <summary>One body in the plants, as <see cref="Press"/> was given it (<see cref="Pressed"/>).</summary>
+        public struct PlantPress
+        {
+            /// <summary>Its line over the ground, as pressed (heights included).</summary>
+            public Vector3 A, B;
+            public float Radius;
+            public Vector3 Velocity;
+            /// <summary>0..1, how hard it bore down.</summary>
+            public float Press;
+        }
+
+        private static readonly List<PlantPress> _pendingPresses = new();
+        private static PlantPress[] _pressed = new PlantPress[MaxBenders];
+        private static int _pressedCount;
+
+        /// <summary>
+        /// The bodies that pressed the plants in the frame before the last step (characters, mounts, animals, spells: every
+        /// <see cref="Press"/> within the field's reach of the camera, whether or not <see cref="EngineSettings.GrassBending"/>
+        /// is on), copied into <paramref name="into"/> (at most its length); how many. For game code whose plants are not the
+        /// grass: a bush that shakes and rustles when a body walks into it. A frame late. Any thread.
+        /// </summary>
+        public static int Pressed(PlantPress[] into)
+        {
+            if (into == null) return 0;
+            lock (_lock)
+            {
+                int n = Math.Min(_pressedCount, into.Length);
+                Array.Copy(_pressed, into, n);
+                return n;
             }
         }
 
@@ -126,6 +176,11 @@ namespace Freefall.Graphics
             bool live = Engine.Settings.GrassBending;
             lock (_lock)
             {
+                // The frame's bodies for Pressed, whether or not the grass bends
+                _pressedCount = Math.Min(_pendingPresses.Count, _pressed.Length);
+                for (int i = 0; i < _pressedCount; i++) _pressed[i] = _pendingPresses[i];
+                _pendingPresses.Clear();
+
                 _alive -= dt;
                 live &= _alive > 0f;
                 count = live ? Math.Min(_pending.Count, MaxBenders) : 0;
