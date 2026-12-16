@@ -1224,7 +1224,10 @@ void CS_BladeColors(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex)
                 float brightest = max(c.r, max(c.g, c.b));
                 if (c.g > max(c.r, c.b) * 1.05)
                 {
-                    sums[4] += float4(c.rgb * c.a, c.a);
+                    // By how green it is: an off-white floret's shaded texels are a shade greener than grey too
+                    // (yarrow's 0.36, 0.38, 0.28), and counted in full they made its stems near white
+                    float wGreen = c.a * (c.g - max(c.r, c.b)) / max(c.g, 1e-4);
+                    sums[4] += float4(c.rgb * wGreen, wGreen);
                     coverage[4] += c.a;
                 }
                 else
