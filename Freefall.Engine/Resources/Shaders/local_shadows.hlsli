@@ -23,7 +23,9 @@ struct LocalShadowView
     uint Page;                      // atlas array slice
     uint Light;                     // index into LocalShadowLight[]
     float TexelPerMetre;            // a texel's width per metre of distance along the face axis
-    uint _pad;
+    float LodPerMetre;              // per metre along the face axis, the distance from which the camera's pixels are as
+                                    // wide as this face's texels there (TexelPerMetre × PointLightFrame.PixelsPerMetre):
+                                    // the culler draws a caster at the LOD the camera would use from there (0 = its own)
 };
 
 // A point light that has a shadow this frame. Must match C# LocalShadows.ShadowLight (48 bytes).

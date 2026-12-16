@@ -1364,72 +1364,83 @@ void CSBitonicSort(uint3 dispatchThreadId : SV_DispatchThreadID)
 
 //-----------------------------------------------------------------------------
 // Pass 5a: CSHistogramPrefixSum - Parallel prefix sum of histogram
-// 3-phase scan: (1) serial chunk prefix, (2) Blelloch scan of partials,
-// (3) propagate block offsets. Any count: each of the 256 threads scans (count + 255) / 256 entries.
+// One group of 1024 threads, its waves each taking a run of whole steps, a step being one entry a lane side by side in
+// memory: (1) each wave's total, (2) the waves' offsets, scanned by the first wave, (3) every entry's offset from its
+// wave's by WavePrefixSum, step by step. The histogram spans the whole mesh registry (UniquePartCount: 20,348 parts in
+// TestWorld) once per batch, so each lane takes 20 entries. Until 2026-12-16 256 threads walked chunks of 80 entries
+// each, one load after another and 80 bytes apart across a wave, with 18 barriers between: Compaction took 0.04 ms for
+// any batch, a skybox's too, six times a frame.
 // Input: histogram[k] = visible count for MeshPartId k
 // Output: counters[k] = exclusive prefix sum = StartInstance offset
 //-----------------------------------------------------------------------------
-[numthreads(256, 1, 1)]
+#define PREFIX_THREADS 1024
+groupshared uint gs_prefixWaves[PREFIX_THREADS];   // a wave's total, then its offset (as many as there are waves)
+
+[numthreads(PREFIX_THREADS, 1, 1)]
 void CSHistogramPrefixSum(uint3 groupThreadId : SV_GroupThreadID)
 {
     uint tid = groupThreadId.x;
-    
+    uint lanes = WaveGetLaneCount();
+    uint lane = WaveGetLaneIndex();
+    uint wave = tid / lanes;
+    uint waves = PREFIX_THREADS / lanes;
+
     RWStructuredBuffer<uint> histogram = ResourceDescriptorHeap[HistogramIdx];
     RWStructuredBuffer<uint> counters = ResourceDescriptorHeap[CounterBufferIdx];
-    
-    // Phase 1: Each thread serially prefix-sums its chunk
-    uint elemsPerThread = (UniquePartCount + 255) / 256;
-    uint myStart = tid * elemsPerThread;
-    uint myEnd = min(myStart + elemsPerThread, UniquePartCount);
-    
-    uint localSum = 0;
-    for (uint i = myStart; i < myEnd; i++)
+
+    uint count = UniquePartCount;
+    uint steps = (count + PREFIX_THREADS - 1) / PREFIX_THREADS;
+    uint first = wave * steps * lanes + lane;
+
+    // Phase 1: the wave's total, four loads at a time
+    uint sum = 0;
+    for (uint s = 0; s < steps; s += 4)
     {
-        uint count = histogram[i];
-        counters[i] = localSum;
-        localSum += count;
+        uint k = first + s * lanes;
+        uint a = (k < count) ? histogram[k] : 0u;
+        uint b = (s + 1 < steps && k + lanes < count) ? histogram[k + lanes] : 0u;
+        uint c = (s + 2 < steps && k + 2 * lanes < count) ? histogram[k + 2 * lanes] : 0u;
+        uint d = (s + 3 < steps && k + 3 * lanes < count) ? histogram[k + 3 * lanes] : 0u;
+        sum += a + b + c + d;
     }
-    
-    // Phase 2: Blelloch exclusive prefix sum of 256 partial sums
-    sharedData[tid] = localSum;
-    sharedData[tid + 256] = 0;
-    
-    uint offset = 1;
-    for (uint d = BLOCK_SIZE >> 1; d > 0; d >>= 1)
-    {
-        GroupMemoryBarrierWithGroupSync();
-        if (tid < d)
-        {
-            uint ai = offset * (2 * tid + 1) - 1;
-            uint bi = offset * (2 * tid + 2) - 1;
-            sharedData[bi] += sharedData[ai];
-        }
-        offset <<= 1;
-    }
-    
-    if (tid == 0) sharedData[BLOCK_SIZE - 1] = 0;
-    
-    for (uint d2 = 1; d2 < BLOCK_SIZE; d2 <<= 1)
-    {
-        offset >>= 1;
-        GroupMemoryBarrierWithGroupSync();
-        if (tid < d2)
-        {
-            uint ai = offset * (2 * tid + 1) - 1;
-            uint bi = offset * (2 * tid + 2) - 1;
-            uint t = sharedData[ai];
-            sharedData[ai] = sharedData[bi];
-            sharedData[bi] += t;
-        }
-    }
-    
+    uint total = WaveActiveSum(sum);
+    if (lane == 0)
+        gs_prefixWaves[wave] = total;
     GroupMemoryBarrierWithGroupSync();
-    
-    // Phase 3: Add block prefix to each element
-    uint blockPrefix = sharedData[tid];
-    for (uint j = myStart; j < myEnd; j++)
+
+    // Phase 2: the waves' offsets
+    if (wave == 0)
     {
-        counters[j] += blockPrefix;
+        uint carry = 0;
+        for (uint w = 0; w < waves; w += lanes)
+        {
+            bool held = w + lane < waves;
+            uint v = held ? gs_prefixWaves[w + lane] : 0u;
+            uint before = WavePrefixSum(v);
+            uint all = WaveActiveSum(v);
+            if (held)
+                gs_prefixWaves[w + lane] = carry + before;
+            carry += all;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Phase 3: every entry's offset, four steps' loads at a time
+    uint run = gs_prefixWaves[wave];
+    for (uint s2 = 0; s2 < steps; s2 += 4)
+    {
+        uint k = first + s2 * lanes;
+        uint v[4];
+        [unroll] for (uint u = 0; u < 4; u++)
+            v[u] = (s2 + u < steps && k + u * lanes < count) ? histogram[k + u * lanes] : 0u;
+        [unroll] for (uint u2 = 0; u2 < 4; u2++)
+        {
+            uint at = k + u2 * lanes;
+            uint before = WavePrefixSum(v[u2]);
+            if (s2 + u2 < steps && at < count)
+                counters[at] = run + before;
+            run += WaveActiveSum(v[u2]);
+        }
     }
 }
 
@@ -1968,9 +1979,31 @@ void CSCompactCommands(uint3 dispatchThreadId : SV_DispatchThreadID)
 #define LocalShadowMaskIdx           CascadeMaskUAVIdx     // 28: UAV uint4 view mask per instance
 #define LocalShadowExpansionCapacity IndirectionUAVIdx     // 19: entries the expansion buffer holds
 
+#define NEAR_LOCAL_LOD 0.1   // metres: a caster at or round the light keeps the camera's part (LocalShadowPart)
+
 uint ViewCount(uint4 mask)
 {
     return countbits(mask.x) + countbits(mask.y) + countbits(mask.z) + countbits(mask.w);
+}
+
+// The part a point light's faces draw a caster at (2026-12-16): the LOD the camera would use from 'distanceSq', where
+// one of its pixels is as wide as the finest texel of the faces it is drawn into, at the caster's nearest point
+// (LocalShadowView.LodPerMetre). As CascadeLodSteps: never finer than the camera's 'part', never culled (the chain's
+// last part at most). Until then every face drew the camera's part: a bush beside the camera at LOD 0 into a lamp's
+// 128² faces 20 m off; in Bridgeford's street at night 0.84 of the point light shadows' 1.50 ms were the bushes.
+uint LocalShadowPart(StructuredBuffer<MeshPartLod> lodRegistry, uint part, float distanceSq, float maxScaleSq)
+{
+    if (distanceSq <= 0.0 || LodFactor <= 0.0)
+        return part;
+    float k = distanceSq / max(LodFactor * maxScaleSq, 1e-12);   // LodK at that distance
+    for (uint steps = 0; steps < 7; steps++)
+    {
+        MeshPartLod lod = lodRegistry[part];
+        if (lod.FarK == 0.0 || k < lod.FarK || lod.NextPartId == 0)
+            break;
+        part = lod.NextPartId - 1;
+    }
+    return part;
 }
 
 bool InLocalShadowView(LocalShadowView v, float3 center, float radius)
@@ -2021,6 +2054,7 @@ void CSVisibilityLocalShadows(uint3 dispatchThreadId : SV_DispatchThreadID)
     uint lightCount = shadowCounts[0];
 
     uint4 mask = 0;
+    float lodDistance = 3.0e38;     // the nearest of its faces' LOD distances (LocalShadowPart)
     for (uint l = 0; l < lightCount; l++)
     {
         LocalShadowLight light = lights[l];
@@ -2036,12 +2070,29 @@ void CSVisibilityLocalShadows(uint3 dispatchThreadId : SV_DispatchThreadID)
             uint v = light.FaceView[f];
             if (v >= LOCAL_SHADOW_MAX_VIEWS || !InLocalShadowView(views[v], worldCenter, worldRadius))
                 continue;
+            // The face's texels at the caster's nearest point along its axis (f: +X -X +Y -Y +Z -Z)
+            float along = (f & 1u) ? -d[f >> 1] : d[f >> 1];
+            lodDistance = min(lodDistance, views[v].LodPerMetre * max(along - worldRadius, NEAR_LOCAL_LOD));
             uint bit = 1u << (v & 31u);
             uint word = v >> 5;
             if (word == 0)      mask.x |= bit;
             else if (word == 1) mask.y |= bit;
             else if (word == 2) mask.z |= bit;
             else                mask.w |= bit;
+        }
+    }
+
+    // Coarser where every face's texels are coarser than the camera's pixels on it. The scale from the sphere, as the
+    // cascades take it: the part's radius times it (skinned: 1.5 times more, which only takes fewer steps).
+    if (any(mask != 0) && MeshLodRegistryIdx != 0 && lodDistance < 1.0e38)
+    {
+        StructuredBuffer<MeshPartLod> lodRegistry = ResourceDescriptorHeap[MeshLodRegistryIdx];
+        if (lodRegistry[meshPartId].FarK > 0.0)
+        {
+            StructuredBuffer<MeshPartEntry> meshRegistry = ResourceDescriptorHeap[MeshRegistryIdx];
+            float localRadius = meshRegistry[meshPartId].LocalBounds.w;
+            float scale = localRadius > 0.0 ? worldRadius / localRadius : 1.0;
+            meshPartId = LocalShadowPart(lodRegistry, meshPartId, lodDistance * lodDistance, scale * scale);
         }
     }
 

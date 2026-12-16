@@ -70,6 +70,14 @@ struct PlantVertexData
     float3 Color;           // flat colour, or the tint the atlas texel is multiplied by
     float2 UV;
     uint   Textured;        // 1 = sample the parts atlas
+    // The wind's part: the sway (BentSway of GrassSwayIn) of the stem, frond or culm the vertex is on, its phase, and
+    // the metres the vertex moves for a sway of 1. The sway is only added to the place (StemPoint), so last frame's
+    // place is this one moved by last frame's sway less this one's times SwayReach (the motion vectors, MS). An ear
+    // turns with its culm's sway as well: moved as the culm's top. Until 2026-12-16 the mesh shader made every vertex
+    // again in last frame's wind: 0.06 of the flowers' 0.32 ms over TestWorld's meadow.
+    float3 SwayNow;
+    float  SwayPhase;
+    float  SwayReach;
 };
 
 #define PLANT_MAX_GROWTH 4.0    // a thinned plant stands in for at most this many (its blooms grow by the square root: twice, not four times)
@@ -196,9 +204,13 @@ PlantVertexData FernVertex(DecoInstance di, DecoratorSlot slot, uint vi, float p
     float halfWidth = len * FROND_HALF_U / 0.98 * FROND_WIDTH;
     float sideSign = float(column) - 1.0;              // -1, 0, 1
     p += across * sideSign * halfWidth + normal * abs(sideSign) * halfWidth * FROND_CUP;
-    p += BentSway(GrassSwayIn(push, phase, wind), pressed) * (t * t * len * 0.6);
+    float3 sway = BentSway(GrassSwayIn(push, phase, wind), pressed);
+    p += sway * (t * t * len * 0.6);
 
     PlantVertexData o;
+    o.SwayNow = sway;
+    o.SwayPhase = phase;
+    o.SwayReach = t * t * len * 0.6;
     o.WorldPos = p;
     o.Normal = normalize(normal - across * sideSign * FROND_CUP * 2.0);
     // Darker in the crown; old (long, low) fronds a little yellower and duller than the young ones in the middle
@@ -264,12 +276,16 @@ PlantVertexData GrainVertex(DecoInstance di, DecoratorSlot slot, uint vi, float 
     PlantVertexData o;
     o.UV = 0;
     o.Textured = 0;
+    o.SwayNow = sway;
+    o.SwayPhase = phase;
+    o.SwayReach = height;           // the ear: as the culm's top
     if (v < CULM_VERTS)
     {
         bool tip = v == 2 * CULM_SEGMENTS;
         float t = tip ? 1.0 : float(v / 2) / CULM_SEGMENTS;
         float sideSign = tip ? 0.0 : ((v & 1) ? 1.0 : -1.0);
         float width = max(0.004, dist * 0.0009);
+        o.SwayReach = t * t * height;
         o.WorldPos = root + up * culmLen * t + dir * culmLen * lean * t * t + sway * (t * t * height)
                    + side * sideSign * 0.5 * width * (1.0 - 0.3 * t);
         o.Normal = normalize(cross(side, normalize(up + dir * 2.0 * lean * t)) + side * sideSign * 0.6);
@@ -287,6 +303,7 @@ PlantVertexData GrainVertex(DecoInstance di, DecoratorSlot slot, uint vi, float 
         float3 outDir = normalize(float3(cos(azimuth), 0, sin(azimuth)) * cos(0.6) + up * sin(0.6));
         float3 base = root + up * culmLen * t + dir * culmLen * lean * t * t + sway * (t * t * height);
         LeafVertex(o, v, base, outDir, up, height * 0.3, tint);
+        o.SwayReach = t * t * height;
         if (!atlas)
         {
             o.Color = foliage.rgb * tint;
@@ -368,10 +385,14 @@ PlantVertexData PlantVertex(DecoInstance di, DecoratorSlot slot, uint vi, float 
     PlantVertexData o;
     o.UV = 0;
     o.Textured = 0;
+    o.SwayNow = s.Sway;
+    o.SwayPhase = s.Phase;
+    o.SwayReach = s.Height;         // the cap, at the stem's top
     if (v < STEM_VERTS)
     {
         bool tip = v == 2 * STEM_SEGMENTS;
         float t = tip ? 1.0 : float(v / 2) / STEM_SEGMENTS;
+        o.SwayReach = t * t * s.Height;
         float sideSign = tip ? 0.0 : ((v & 1) ? 1.0 : -1.0);
         float3 side = float3(-s.Dir.z, 0, s.Dir.x);
         o.WorldPos = StemPoint(s, t) + side * sideSign * 0.5 * s.Width * (1.0 - 0.4 * t);
@@ -391,6 +412,7 @@ PlantVertexData PlantVertex(DecoInstance di, DecoratorSlot slot, uint vi, float 
         float elevation = spikes ? 0.9 : 0.6;                                   // radians above horizontal
         float3 outDir = normalize(float3(cos(azimuth), 0, sin(azimuth)) * cos(elevation) + s.Up * sin(elevation));
         LeafVertex(o, v % LEAF_VERTS, StemPoint(s, t), outDir, s.Up, s.Height * (spikes ? 0.32 : 0.22), tint);
+        o.SwayReach = t * t * s.Height;
         if (!atlas)
         {
             o.Color = foliage.rgb * tint;
@@ -409,6 +431,7 @@ PlantVertexData PlantVertex(DecoInstance di, DecoratorSlot slot, uint vi, float 
         float k = float(sv / 2) / SPIKE_SEGMENTS;
         float sideSign = (sv & 1) ? 1.0 : -1.0;
         float t = lerp(SPIKE_FROM, 1.0, k);
+        o.SwayReach = t * t * s.Height;
         float halfWidth = s.Height * (1.0 - SPIKE_FROM) * SPIKE_HALF_U / 0.98 * s.Grow;
         float3 across = strip == 0 ? float3(-s.Dir.z, 0, s.Dir.x) : s.Dir;
         o.WorldPos = StemPoint(s, t) + across * sideSign * halfWidth;
@@ -609,9 +632,10 @@ void MS(
         o.Depth = o.Position.w;
         o.UV = pv.UV;
         o.TextureIdx = (pv.Textured ? p.PartsIdx : 0) | (p.Instance.GroundTint & PLANT_WINTER_BITS);
-        // Last frame's place: the same vertex of the same plant in last frame's wind (this frame's push)
-        PlantVertexData before = PlantVertex(p.Instance, slots[p.Instance.SlotIdx], plantVertex, p.Dist, p.Push, p.BendBefore, WindBefore());
-        o.Motion = MotionOfVertex(pv.WorldPos, before.WorldPos);
+        // Last frame's place: the same vertex of the same plant in last frame's wind (this frame's push), moved by the
+        // change of its sway (PlantVertexData.SwayReach)
+        float3 swayBefore = BentSway(GrassSwayIn(p.Push, pv.SwayPhase, WindBefore()), p.BendBefore);
+        o.Motion = MotionOfVertex(pv.WorldPos, pv.WorldPos + (swayBefore - pv.SwayNow) * pv.SwayReach);
         verts[gtid] = o;
     }
 

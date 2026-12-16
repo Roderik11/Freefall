@@ -1,14 +1,15 @@
 using System.Globalization;
 
-namespace Freefall.Hosting
+namespace Freefall
 {
     /// <summary>
     /// The <see cref="Profiler"/> call tree as the editor's GET /api/debug/profiler returns it: average and max ms over the
     /// last 'frames' recorded frames, or one frame ('slowest' = the slowest of them, 'frame' = one by index from
     /// 'longFrames'). Children sorted by time; sections under 'minMs' are left out. A section a ParallelWork.For ran in has
     /// 'threads' (that took part, the caller included) and 'workMs' (their time in its bodies together); 'ms' stays its wall
-    /// time. Main thread only. Shared so the server reports its ticks the way the editor reports its frames; the editor's
-    /// own command still has its copy of this code.
+    /// time. Main thread only. Shared so the server reports its ticks the way the editor reports its frames, and a game
+    /// started with <c>--profiler</c> its own (Freefall.Player's ProfilerPort); in the engine so the player needs nothing of
+    /// Freefall.Hosting. The editor's own command still has its copy of this code.
     /// </summary>
     public static class ProfilerReport
     {

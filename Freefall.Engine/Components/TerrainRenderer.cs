@@ -216,9 +216,14 @@ namespace Freefall.Components
 
         // ───── Compute Prepass (grass_compute.hlsl) ──────────────────────
         private ComputeShader? _grassCS;
-        private int _kSpawnInstances, _kBuildDecoDrawArgs, _kBinMeshInstances;
+        private int _kSpawnInstances, _kBuildDecoDrawArgs, _kBinMeshInstances, _kCullCells, _kCellArgs;
         private GraphicsBuffer? _decoInstanceBuffer;    // StructuredBuffer<DecoInstance> = 64 bytes
-        private GraphicsBuffer? _instanceCounterBuffer; // RWByteAddressBuffer (3 uints: card, mesh, blade clump counts)
+        private GraphicsBuffer? _instanceCounterBuffer; // RWByteAddressBuffer (4 uints: card, mesh, blade clump counts, cells kept)
+        // The cells of the spawn's square that CS_CullCells keeps (by their place in the spiral) and the spawn's indirect
+        // dispatch over them (CS_CellArgs): a group a cell of the whole square was 0.18 ms of culled groups (2026-12-16)
+        private GraphicsBuffer? _decoCellList;
+        private GraphicsBuffer? _decoCellArgs;
+        private int _decoCellCapacity;
         private GraphicsBuffer? _decoDispatchArgsBuffer; // RWByteAddressBuffer (7 uints: card DispatchMesh, mesh count, blade DispatchMesh at 16)
         private bool _decoBuffersCreated;
         private bool _decoDispatchLogged;
@@ -560,6 +565,8 @@ namespace Freefall.Components
             device?.DeferDispose(_decoInstanceBuffer);
             device?.DeferDispose(_instanceCounterBuffer);
             device?.DeferDispose(_decoDispatchArgsBuffer);
+            device?.DeferDispose(_decoCellList);
+            device?.DeferDispose(_decoCellArgs);
 
             // ── Mesh-mode decorator buffers ──
             device?.DeferDispose(_meshDecoInstanceBuffer);
@@ -3117,8 +3124,9 @@ namespace Freefall.Components
             _maxDecoInstances = (int)Math.Min(maxTiles * 8, DecoInstancesAtFirst);
 
             _decoInstanceBuffer = GraphicsBuffer.CreateStructured(_maxDecoInstances, 64, srv: true, uav: true); // 64 bytes per DecoInstance
-            _instanceCounterBuffer = GraphicsBuffer.CreateRaw(3, uav: true, clearable: true); // card, mesh, blade clump counts
+            _instanceCounterBuffer = GraphicsBuffer.CreateRaw(4, uav: true, clearable: true); // card, mesh, blade clump counts, cells kept
             _decoDispatchArgsBuffer = GraphicsBuffer.CreateRaw(7, uav: true); // card DispatchMesh (3), mesh count, blade DispatchMesh (3)
+            _decoCellArgs = GraphicsBuffer.CreateRaw(3, uav: true);           // the spawn's Dispatch (CS_CellArgs)
             _bladeInstanceBuffer = GraphicsBuffer.CreateStructured(MaxBladeInstances, 64, srv: true, uav: true);
 
             // Mesh-mode decorator buffers
@@ -3129,6 +3137,8 @@ namespace Freefall.Components
 
             // Initialize compute shader and find kernels
             _grassCS ??= new ComputeShader("grass_compute.hlsl");
+            _kCullCells         = _grassCS.FindKernel("CS_CullCells");
+            _kCellArgs          = _grassCS.FindKernel("CS_CellArgs");
             _kSpawnInstances    = _grassCS.FindKernel("CS_SpawnInstances");
             _kBuildDecoDrawArgs = _grassCS.FindKernel("CS_BuildDrawArgs");
             _kBinMeshInstances  = _grassCS.FindKernel("CS_BinMeshInstances");
@@ -3226,6 +3236,7 @@ namespace Freefall.Components
                 _meshDrawArgsBuffer!.Transition(commandList, ResourceStates.UnorderedAccess);
                 _instanceCounterBuffer!.Transition(commandList, ResourceStates.UnorderedAccess);
                 _decoDispatchArgsBuffer!.Transition(commandList, ResourceStates.UnorderedAccess);
+                _decoCellArgs!.Transition(commandList, ResourceStates.UnorderedAccess);
 
                 // Clear instance counter
                 commandList.SetDescriptorHeaps(1, _srvHeaps ??= new[] { Engine.Device.SrvHeap });
@@ -3292,6 +3303,15 @@ namespace Freefall.Components
                 cs.SetParam("BaseTileZ", baseTileZ);
                 cs.SetParam("GridSize", (uint)N);
                 cs.SetParam("MaxInstances", (uint)_maxDecoInstances);
+
+                // Room in the cell list for every cell of the square
+                if (_decoCellList == null || _decoCellCapacity < N * N)
+                {
+                    device.DeferDispose(_decoCellList);
+                    _decoCellCapacity = N * N;
+                    _decoCellList = GraphicsBuffer.CreateStructured<uint>(_decoCellCapacity, uav: true);
+                }
+                _decoCellList.Transition(commandList, ResourceStates.UnorderedAccess);
                 cs.SetParam("MaxBladeInstances", (uint)MaxBladeInstances);
 
                 // The snow buries the grass and flowers (grass_compute.hlsl SnowBurial), less where the cover map keeps it off
@@ -3321,6 +3341,11 @@ namespace Freefall.Components
                 cs.SetBuffer(_kSpawnInstances, "InstanceCounterUAV", _instanceCounterBuffer);
                 cs.SetBuffer(_kSpawnInstances, "MeshDecoInstanceUAV", _meshDecoInstanceBuffer);
                 cs.SetBuffer(_kSpawnInstances, "BladeInstanceUAV", _bladeInstanceBuffer);
+                cs.SetBuffer(_kSpawnInstances, "CellListUAV", _decoCellList);
+                cs.SetBuffer(_kCullCells, "InstanceCounterUAV", _instanceCounterBuffer);
+                cs.SetBuffer(_kCullCells, "CellListUAV", _decoCellList);
+                cs.SetBuffer(_kCellArgs, "InstanceCounterUAV", _instanceCounterBuffer);
+                cs.SetBuffer(_kCellArgs, "CellArgsUAV", _decoCellArgs);
 
                 cs.SetBuffer(_kBuildDecoDrawArgs, "InstanceCounterUAV", _instanceCounterBuffer);
                 cs.SetBuffer(_kBuildDecoDrawArgs, "DispatchArgsUAV", _decoDispatchArgsBuffer);
@@ -3356,7 +3381,16 @@ namespace Freefall.Components
                 LastDispatchN = N;
                 LastMaxInstances = _maxDecoInstances;
                 PixMarker.Begin(commandList, "Spawn");
-                cs.Dispatch(_kSpawnInstances, commandList, (uint)N, (uint)N);
+                // The cells in view first, a thread each (CS_CullCells), and the spawn's dispatch from their count
+                PixMarker.Begin(commandList, "Cells");
+                cs.Dispatch(_kCullCells, commandList, (uint)((N * N + 63) / 64));
+                commandList.ResourceBarrier(new ResourceBarrier(new ResourceUnorderedAccessViewBarrier(null)));
+                cs.Dispatch(_kCellArgs, commandList, 1);
+                commandList.ResourceBarrier(new ResourceBarrier(new ResourceUnorderedAccessViewBarrier(null)));
+                _decoCellArgs!.Transition(commandList, ResourceStates.IndirectArgument);
+                PixMarker.End(commandList);
+                cs.BindKernel(_kSpawnInstances, commandList);
+                commandList.ExecuteIndirect(device.DispatchSignature, 1, _decoCellArgs.Native, 0, null, 0);
                 commandList.ResourceBarrier(new ResourceBarrier(new ResourceUnorderedAccessViewBarrier(null)));
                 PixMarker.End(commandList);
 

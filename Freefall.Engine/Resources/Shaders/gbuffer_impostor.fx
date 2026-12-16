@@ -129,6 +129,15 @@ float3 QuadCorner(FarKind kind, float2 corner, float3 toViewer, float widen)
     return kind.ImpostorCentre + (right * (corner.x * kind.ImpostorHalfSize.x) + up * (corner.y * kind.ImpostorHalfSize.y)) * widen;
 }
 
+// How far before the plane through the centre the camera's quad stands: the window's depth, as near as nothing of the
+// surface comes (ImpostorDepth is how far before or behind the views' planes it is), so the quad's pixel shader can
+// promise a depth no nearer than the quad's and the depth test drops what the terrain or a nearer tree already hides
+// before it is shaded. Never nearer than a quarter of the distance (as the widening was held before 2026-12-16).
+float ImpostorFrontOf(FarKind kind, float distance)
+{
+    return min(kind.ImpostorDepth, 0.75 * distance);
+}
+
 // A corner of the box round a kind that is turned freely (FarKind.ImpostorBox, about ImpostorCentre), on the side
 // across the axis corner.z (0, 1, 2: Impostors.Box) that faces the viewer; corner.xy = ±1 along the two other axes.
 // towards: where the viewer is from the box's middle, or the way to the light; beyond: how far past that side's plane
@@ -317,16 +326,24 @@ VSOutput FarForestVertex(uint primitiveVertexID, uint instanceID, bool box)
     float3 eye = PointToModel(place, CamPos);
     float3 toEye = eye - kind.ImpostorCentre;
     bool seen = true;
-    float3 model;
+    float3 model;           // the corner drawn
+    float3 middle;          // where the quad's corner was in the plane through the centre: the sway and the motion
+    float shrink = 1.0;     // what drawing it nearer did to sizes on it (the quad at the front: its distance / the middle's)
     if (box)
-        model = BoxCorner(kind, corner, toEye, abs(toEye) - kind.ImpostorBox, seen);
+        model = middle = BoxCorner(kind, corner, toEye, abs(toEye) - kind.ImpostorBox, seen);
     else
     {
+        // The quad stands at the front of the window (ImpostorFrontOf), as large as the window: the same rays as the
+        // window through the centre widened by what perspective adds to what stands before it, so the same pixels
         float distance = max(length(toEye), 1e-3);
-        float widen = distance / max(distance - kind.ImpostorDepth, 0.25 * distance);
-        model = QuadCorner(kind, corner.xy, toEye / distance, widen);
+        float3 toViewer = toEye / distance;
+        float front = ImpostorFrontOf(kind, distance);
+        shrink = (distance - front) / distance;
+        model = QuadCorner(kind, corner.xy, toViewer, 1.0) + toViewer * front;
+        middle = QuadCorner(kind, corner.xy, toViewer, 1.0 / shrink);
     }
     float3 world = PointToWorld(place, model);
+    float3 rest = PointToWorld(place, middle);
 
     VSOutput output;
     output.ModelPos = model;
@@ -335,17 +352,20 @@ VSOutput FarForestVertex(uint primitiveVertexID, uint instanceID, bool box)
     output.LodFade = 0;
     output.Tint = 1.0;
 
-    // A plant bends about its foot in the scene wind as its cards did (common.fx TreeSway); the picture rides the quad
-    float3 before = world;
+    // A plant bends about its foot in the scene wind as its cards did (common.fx TreeSway); the picture rides the quad.
+    // The sway is the middle's, carried onto the front along the same rays (times shrink), so the quad shows as it did.
+    float3 now = rest, before = rest;
     if ((kind.Impostor & FAR_IMPOSTOR_VEGETATION) != 0u)
     {
         float push = WindPush(tree.Position.xz);
-        before = TreeSwayedBefore(world, tree.Position, push);
-        world += TreeSwayIn(world, tree.Position, push, WindNow());
+        before = TreeSwayedBefore(rest, tree.Position, push);
+        float3 sway = TreeSwayIn(rest, tree.Position, push, WindNow());
+        now += sway;
+        world += sway * shrink;
         output.Tint = TreeTint(tree.Position);
     }
     output.Position = mul(mul(float4(world, 1.0), View), Projection);
-    output.MotionNow = MotionClip(world);
+    output.MotionNow = MotionClip(now);
     output.MotionBefore = PrevMotionClip(before);
 
     uint fade = 0u;
@@ -402,11 +422,19 @@ PSOutput Surface(VSOutput input, bool box)
     ImpostorPlace place = PlaceOf(tree, kind, FarEntryGrow(kind.HandTerm, input.Entry >> 24, 255u));
 
     // What a pixel spans in the model's space. The quad faces the viewer, so its own points' spacing is that; a box's
-    // side is seen at a slant, so there it is the angle between neighbouring rays at the side's distance
+    // side is seen at a slant, so there it is the angle between neighbouring rays at the side's distance. The quad stands
+    // at the front of the window: its spacing there, grown to the plane through the centre (ImpostorFrontOf).
     float3 ray = normalize(input.ModelRay);
-    float span = box ? length(input.ModelRay) * max(length(ddx(ray)), length(ddy(ray)))
-                     : max(length(ddx(input.ModelPos)), length(ddy(input.ModelPos)));
     float3 eye = input.ModelPos - input.ModelRay;
+    float span;
+    if (box)
+        span = length(input.ModelRay) * max(length(ddx(ray)), length(ddy(ray)));
+    else
+    {
+        float distance = max(length(eye - kind.ImpostorCentre), 1e-3);
+        span = max(length(ddx(input.ModelPos)), length(ddy(input.ModelPos)))
+             * distance / (distance - ImpostorFrontOf(kind, distance));
+    }
     ImpostorSurface s = ReadImpostor(kind, mat, input.ModelPos, ray,
                                      normalize(eye - kind.ImpostorCentre), ImpostorLod(kind, span), false);
     clip(s.Coverage - IMPOSTOR_CUT);
@@ -437,15 +465,11 @@ PSOutput Surface(VSOutput input, bool box)
     return output;
 }
 
-PSOutput PS(VSOutput input)
-{
-    return Surface(input, false);
-}
-
-// A box's side is the nearest its surface can be: the depth it writes is never nearer than the triangle's (reversed:
-// never greater), and with that promised the depth test runs before the shader for what the terrain or a nearer
-// rock already hides
-struct PSOutputBox
+// The depth a pixel writes is promised never nearer than the triangle's (reversed: never greater), and with that the
+// depth test runs before the shader for what the terrain, a nearer tree or a nearer rock already hides. A box's side is
+// the nearest its surface can be; the quad stands at the front of its window (ImpostorFrontOf). Until 2026-12-16 the
+// quad stood through the centre and wrote a plain SV_Depth: every layer of a far wood on the horizon was shaded.
+struct PSOutputPromised
 {
     float4 Albedo : SV_Target0;
     float4 Normal : SV_Target1;
@@ -457,10 +481,10 @@ struct PSOutputBox
     float  SurfaceDepth : SV_DepthLessEqual;
 };
 
-PSOutputBox PS_Box(VSOutput input)
+PSOutputPromised Promised(VSOutput input, bool box)
 {
-    PSOutput s = Surface(input, true);
-    PSOutputBox output;
+    PSOutput s = Surface(input, box);
+    PSOutputPromised output;
     output.Albedo = s.Albedo;
     output.Normal = s.Normal;
     output.Data = s.Data;
@@ -470,6 +494,20 @@ PSOutputBox PS_Box(VSOutput input)
     output.Motion = s.Motion;
     output.SurfaceDepth = s.SurfaceDepth;
     return output;
+}
+
+PSOutputPromised PS(VSOutput input)
+{
+    PSOutputPromised output = Promised(input, false);
+    // The views' surfaces lie within the window's depth of their own planes, so a view at a slant to the ray can put a
+    // point a little before the quad: held to the quad's depth, which keeps the promise
+    output.SurfaceDepth = min(output.SurfaceDepth, input.Position.z);
+    return output;
+}
+
+PSOutputPromised PS_Box(VSOutput input)
+{
+    return Promised(input, true);
 }
 
 // ── The sun's cascades ──

@@ -238,6 +238,23 @@ float ShownFactor(PointLightData light, PointLightFrame frame)
     return smoothstep(0.04, 0.08, shown);
 }
 
+// What a hidden light leaks through what hides it lands on the surfaces in view, and they are lit as the camera
+// meters them, not by the daylight where the light hangs (SunFactor: a lamp in a cave or under the ground has none
+// round it, so it always outshone that). Their light is taken from the metered luminance L = 1 / (9.6 · Exposure) as
+// E = π · L / 0.18, a scene of mean albedo 0.18 (low for grass, so it errs towards keeping shadows); the leak is lost
+// in it below 5 % of E and the shadow whole from 15 %. ShownFactor's 4-8 % of L compares the leak on white with mid
+// grey; this is the leak against the light already on the same surfaces, so it reads 0.18 · ShownFactor's ratio. On
+// 2026-12-16 the well fires, 1.2 km off under a cumulus sky at 16:36 (EV 9.9), came to 8 % on ShownFactor and kept
+// 4 shadows (0.34 ms: 24 faces culled and drawn); seen from the meadow over the Undercourt, 5 (30 faces at 512²). Their
+// 31 lux is 1.5 % of E there. At dusk, or from inside the Undercourt where the exposure opens, they have them again.
+float LeakFactor(PointLightData light, PointLightFrame frame)
+{
+    float metered = 1.0 / max(9.6 * frame.Exposure, 1e-12);
+    float lit = 3.14159265 * metered / 0.18;
+    float own = OwnLux(light);
+    return smoothstep(0.05, 0.15, own / max(own + lit, 1e-6));
+}
+
 // ── CSScore ──────────────────────────────────────────────────────────────────
 [numthreads(64, 1, 1)]
 void CSScore(uint3 dtid : SV_DispatchThreadID)
@@ -270,7 +287,7 @@ void CSScore(uint3 dtid : SV_DispatchThreadID)
             state.SunFactor = SunFactor(light);
             bool hidden = state.SunFactor > 0.0 && CentreHidden(light.Position, light.Range, frame);
             if (hidden)
-                state.SunFactor = min(state.SunFactor, ShownFactor(light, frame));
+                state.SunFactor = min(state.SunFactor, min(ShownFactor(light, frame), LeakFactor(light, frame)));
             float near = max(length(light.Position), 0.25 * light.Range);
             score = light.Score * light.Range * light.Range / (near * near) * state.SunFactor;
             if (state.Fade > 0.0)
@@ -619,7 +636,7 @@ void CSBuildViews(uint3 dtid : SV_DispatchThreadID)
     view.Page = slot / 16u;
     view.Light = pickIndex;
     view.TexelPerMetre = 2.0 * tanHalf / size;
-    view._pad = 0;
+    view.LodPerMetre = view.TexelPerMetre * frame.PixelsPerMetre;
 
     // Frustum planes, normals out (Frustum.cs's convention), from the absolute VP's columns
     float4 c0 = float4(vp[0][0], vp[1][0], vp[2][0], vp[3][0]);

@@ -405,6 +405,21 @@ namespace Freefall.Graphics
             return false;
         }
 
+        /// <summary>
+        /// Whether the effect's pass for <paramref name="pass"/> tests depth: what draws over everything (a gizmo's Forward
+        /// pass) does not, and the Hi-Z culling a pass's frustum may carry must not hide it (CommandBuffer.Execute).
+        /// </summary>
+        public bool TestsDepth(RenderPass pass)
+        {
+            foreach (var p in GetPasses())
+            {
+                if (p.RenderPass != pass) continue;
+                var state = p.EffectPass.RenderState ?? _effect?.RenderState;
+                return state == null || (state.DepthTest && state.DepthFunc != "Always");
+            }
+            return true;
+        }
+
         /// <summary>Whether the effect has a pass of this name (named passes, e.g. "DepthPrepass").</summary>
         public bool HasPass(string name)
         {

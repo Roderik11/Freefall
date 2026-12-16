@@ -55,7 +55,7 @@ namespace Freefall.Graphics
             public uint Page;
             public uint Light;
             public float TexelPerMetre;
-            private uint _pad;
+            public float LodPerMetre;       // written on the GPU (CSBuildViews): where the camera's LOD is read for the casters
         }
 
         /// <summary>A light with a shadow this frame. Must match LocalShadowLight in local_shadows.hlsli (48 bytes).</summary>

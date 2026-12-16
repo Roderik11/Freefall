@@ -62,6 +62,9 @@ namespace Freefall.Graphics
         }
 
         internal int _activeFrame = -1;
+        // This frame's pass draws it over everything (no depth test: Material.TestsDepth): culled by the frustum alone, never
+        // by the Hi-Z a pass's frustum may carry (CommandBuffer.Execute, Cull)
+        internal bool _cullUnoccluded;
         private RawDraw[] _draws = Array.Empty<RawDraw>();
         private HashSet<int> _uniqueMeshPartIds = new HashSet<int>();
 
@@ -1274,8 +1277,10 @@ namespace Freefall.Graphics
         /// batch before one barrier, so the batches' small dispatches overlap instead of each draining the GPU on its
         /// own (2026-10-16: all culling 0.97 → 0.72 ms on Eldermoor, measured against a chain per batch).
         /// </summary>
+        /// <param name="plainFrustumAddress">The same frustum without Hi-Z, for the batches marked _cullUnoccluded (0 = none
+        /// of them, or the frustum carries no Hi-Z)</param>
         public static void Cull(ID3D12GraphicsCommandList list, IReadOnlyList<InstanceBatch> batches,
-            ulong frustumBufferGPUAddress, GPUCuller? culler)
+            ulong frustumBufferGPUAddress, GPUCuller? culler, ulong plainFrustumAddress = 0)
         {
             if (culler?.VisibilityPSO == null || culler.MainPSO == null || culler.HistogramPSO == null) return;
 
@@ -1295,7 +1300,21 @@ namespace Freefall.Graphics
             StageBarrier(list);
 
             PixMarker.Begin(list, "Visibility");
-            DispatchStage(list, culler.VisibilityPSO, StageItems.Instances, 256);
+            if (plainFrustumAddress == 0)
+                DispatchStage(list, culler.VisibilityPSO, StageItems.Instances, 256);
+            else
+            {
+                // What draws over everything is culled by the frustum alone; the later stages read only the camera's
+                // position and the sort direction, the same in both
+                list.SetPipelineState(culler.VisibilityPSO);
+                foreach (var batch in _stageBatches)
+                {
+                    list.SetComputeRootConstantBufferView(1, batch._cullUnoccluded ? plainFrustumAddress : frustumBufferGPUAddress);
+                    batch.ApplyCullConstants(list);
+                    list.Dispatch(((uint)batch._drawCount + 255) / 256, 1, 1);
+                }
+                list.SetComputeRootConstantBufferView(1, frustumBufferGPUAddress);
+            }
             StageBarrier(list);
             PixMarker.End(list);
             foreach (var batch in _stageBatches)

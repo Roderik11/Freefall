@@ -556,6 +556,22 @@ namespace Freefall.Graphics
                     frustumBufferGPUAddress = UploadSimpleFrustumPlanes(device, frustumPlanes, Camera.Main.Position, sortDir);
                 }
 
+                // A caller's frustum may carry Hi-Z (the forward pass's: DeferredRenderer.UploadForwardFrustum); what draws over
+                // everything (a gizmo) is culled by the plain frustum instead
+                ulong plainFrustumAddress = 0;
+                foreach (var batch in activeBatches)
+                {
+                    batch._cullUnoccluded = frustumGpuAddr != 0 && !batch.Material.TestsDepth(pass);
+                    if (batch._cullUnoccluded && plainFrustumAddress == 0)
+                    {
+                        var vp = Engine.Settings.FreezeFrustum ? Engine.Settings.FrozenViewProjection : Camera.Main.ViewProjection;
+                        Span<Vector4> planes = stackalloc Vector4[6];
+                        new Frustum(vp).GetPlanes(planes);
+                        plainFrustumAddress = UploadSimpleFrustumPlanes(device, planes, Camera.Main.Position,
+                            pass == RenderPass.Forward ? 1u : 0u);
+                    }
+                }
+
                 foreach (var batch in activeBatches)
                     batch.Material.SetPass(pass);
                 
@@ -572,7 +588,7 @@ namespace Freefall.Graphics
                     
                 // All batches stage by stage (Visibility / Compaction / Commands rows, not one per batch)
                 PixMarker.Begin(commandList, "Culling");
-                InstanceBatch.Cull(commandList, activeBatches, frustumBufferGPUAddress, Culler);
+                InstanceBatch.Cull(commandList, activeBatches, frustumBufferGPUAddress, Culler, plainFrustumAddress);
                 PixMarker.End(commandList);
                 
                 if (usingGPUPath)

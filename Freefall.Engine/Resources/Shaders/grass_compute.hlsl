@@ -2,7 +2,8 @@
 // Grass/Decorator Compute Prepass
 //
 // Pipeline:
-//   0. CS_BakeTerrainNormals: heightmap → R16G16_SNORM normal map (one-time)
+//   0. CS_CullCells:          the grid's cells in range, in view and not behind last frame's Hi-Z, near ones first;
+//      CS_CellArgs:           the spawn's indirect dispatch from their count
 //   1. CS_SpawnInstances:     single-pass: camera-centered grid → instance placement + cull → append.
 //                             The control texture names decorators (coverage only); each decorator is a
 //                             group of variants, and density + clumping are evaluated per variant here.
@@ -13,6 +14,8 @@
 // Output: StructuredBuffer<DecoInstance> consumed by the lean AS/MS in grass.fx and grass_blades.fx
 // ═══════════════════════════════════════════════════════════════════════════
 
+#pragma kernel CS_CullCells
+#pragma kernel CS_CellArgs
 #pragma kernel CS_SpawnInstances
 #pragma kernel CS_BuildDrawArgs
 #pragma kernel CS_BinMeshInstances
@@ -37,7 +40,7 @@ cbuffer PushConstants : register(b3)
     uint TerrainPagesIdx;           // slot 3  — this terrain's TerrainPagesParams (terrain_pages.hlsli): its heights
     uint DecoControlIdx;            // slot 4  — the decoration pages' TerrainDecoParams (terrain_deco.hlsli)
     uint _unusedSlot5;              // slot 5  — was the baked normals (gone in 5c: from the heights, below)
-    uint _unusedSlot6;              // slot 6  — was their bake's UAV
+    uint CellListUAVIdx;            // slot 6  — UAV: the cells CS_CullCells kept, by their place in the spiral
     uint DecoMapsIdx;               // slot 7  — SRV
     uint DecoInstanceUAVIdx;        // slot 8  — UAV (spawn kernel)
     uint InstanceCounterUAVIdx;     // slot 9  — UAV
@@ -55,7 +58,7 @@ cbuffer PushConstants : register(b3)
     uint BladeInstanceUAVIdx;       // slot 21 — UAV: card instances near the camera, drawn as blade clumps
     uint BladeColorsUAVIdx;         // slot 22 — UAV: per card variant, blade colour root → tip (CS_BladeColors)
     uint DecoratorTintsUAVIdx;      // slot 23 — UAV: per decorator, the colour the ground under it takes (CS_DecoratorTints)
-    uint SplatControlIdx;           // slot 24 — unused since 5b: the layer weights come from the paint pages (terrain_paint.hlsli)
+    uint CellArgsUAVIdx;            // slot 24 — UAV: the spawn's indirect dispatch (CS_CellArgs)
     uint LayerPlantTintIdx;         // slot 25 — SRV: StructuredBuffer<float4>, TerrainLayer.PlantTint per channel
     uint SplatLayerCount;           // slot 26 — layers in the palette (0 = no plant tint)
     uint HoleTexIdx;                // slot 27 — the hole pages' TerrainHoleParams (HoleStamp, terrain_holes.hlsli), 0 = no holes
@@ -469,21 +472,27 @@ float2 hash22(float2 p)
 // than once per thread is what keeps it cheap.
 // ═══════════════════════════════════════════════════════════════════════════
 
-#define MAX_CELL_ENTRIES 64     // 8 decorators per texel x 8 variants per decorator
+#define MAX_CELL_ENTRIES 64     // the (decorator, variant) pairs a cell weighs, one thread each: 8 decorators x 8 variants
 #define MAX_VARIANTS 8
 
 #define MAX_DECORATORS 32       // TerrainBaker.MaxDecorators: decorator indices in the control texture
 
+// An entry is one variant of a decorator present round the cell. Entries with no candidates stay in the list with none
+// (gs_entryStart repeats), so every variant's entry is written by its own thread and nothing is compacted.
 groupshared uint  gs_entrySlot[MAX_CELL_ENTRIES];    // variant index (DecoratorSlot)
 groupshared uint  gs_entryStart[MAX_CELL_ENTRIES + 1]; // first candidate of each entry in the cell's list; [entries] = total
+groupshared uint  gs_entryTried[MAX_CELL_ENTRIES];   // candidates the cell tries of it (0: none)
 groupshared uint  gs_entryGroup[MAX_CELL_ENTRIES];   // its decorator (row of gs_cov)
+groupshared uint  gs_groupVariants[MAX_DECORATORS];  // per decorator present: its variants (at most MAX_VARIANTS), 0 = absent
+groupshared uint  gs_groupOffset[MAX_DECORATORS];    // ... its first variant's index
+groupshared float gs_groupCoverMax[MAX_DECORATORS];  // ... its highest coverage round the cell (a decorated surface's included)
+groupshared float gs_groupCoverMin[MAX_DECORATORS];  // ... its lowest
 groupshared float gs_entryKeep[MAX_CELL_ENTRIES];    // share of the candidates kept at the highest weight (expected / count)
 groupshared float gs_entryInvMax[MAX_CELL_ENTRIES];  // 1 / that weight: a survivor is kept with probability weight / it
 groupshared float gs_entryEven[MAX_CELL_ENTRIES];    // >= 0: coverage, even around the cell; -1 bilinear; -2 + edge offset
 groupshared uint  gs_entryCount[MAX_CELL_ENTRIES];   // candidates the cell has (the thinning ranks them); it tries the first of them
 groupshared uint  gs_entryThins[MAX_CELL_ENTRIES];   // 1: every kind the variant draws thins with distance (AlwaysThins)
 groupshared uint  gs_entries;
-groupshared uint  gs_cellValid;
 groupshared uint  gs_groupMask;                      // bit N: decorator N covers one of the 3x3 texels
 groupshared float gs_cov[MAX_DECORATORS][9];         // coverage 0..1 per decorator at the 3x3 texel centres, row = z offset
 groupshared uint  gs_row[9];                         // per texel: 1 + the DecoRow it holds, 0 = no rows (the spawn reads [4])
@@ -538,15 +547,82 @@ float3 LayerPlantTint(float2 terrainUV)
     return tint + remaining.xxx;
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// Stage 0: CS_CullCells, CS_CellArgs
+//
+// A thread a cell of the square round the camera, in the spiral's order: the cells in the decoration's range, in the
+// camera's frustum and not behind last frame's Hi-Z, listed for the spawn (a wave's in its lanes' order, so the list
+// stays near to far). Until 2026-12-16 the spawn ran a group a cell of the whole square and its thread 0 culled it
+// while 63 waited: 0.18 of the spawn's 0.38 ms over TestWorld's meadow at 3440x1440, most of the cells out of view.
+// ═══════════════════════════════════════════════════════════════════════════
+
+#define CELL_ROW 256        // the spawn's groups a row of its dispatch: a cell list longer than 65,535 fits
+
+// A cell's place in the list: one atomic add a wave for the lanes that reach it together, each lane its slot after
+// the ones before it, so a wave's cells keep their lanes' order
+uint WaveAppend(RWByteAddressBuffer counter, uint offset)
+{
+    uint count = WaveActiveCountBits(true);
+    uint base = 0;
+    if (WaveIsFirstLane())
+        counter.InterlockedAdd(offset, count, base);
+    return WaveReadLaneFirst(base) + WavePrefixCountBits(true);
+}
+
+[numthreads(64, 1, 1)]
+void CS_CullCells(uint3 dtid : SV_DispatchThreadID)
+{
+    uint k = dtid.x;
+    if (k >= GridSize * GridSize) return;
+    int2 spiral = SpiralCell(k);
+    int cellX = BaseTileX + int(GridSize / 2) + spiral.x;
+    int cellZ = BaseTileZ + int(GridSize / 2) + spiral.y;
+    float ts = TileSize;
+    float dx2 = TerrainOrigin.x + (float(cellX) + 0.5) * ts - CamPos.x;
+    float dz2 = TerrainOrigin.y + (float(cellZ) + 0.5) * ts - CamPos.z;
+    float maxR = DecoRadius + ts;
+    if (cellX < 0 || cellX >= int(ControlWidth) || cellZ < 0 || cellZ >= int(ControlHeight) || dx2 * dx2 + dz2 * dz2 > maxR * maxR)
+        return;
+
+    // Against the camera frustum, then against last frame's Hi-Z, both in terrain-local positions. The frustum sphere
+    // sits on the ground at the cell centre and holds the largest decorator; two cells of slack cover the slope across
+    // the cell.
+    TerrainPagesParams cellPages = LoadTerrain(TerrainPagesIdx);
+    float2 cellLocal = (float2(cellX, cellZ) + 0.5) * ts;
+    float h = TerrainHeight01AtSample(cellPages, cellLocal / cellPages.Spacing) * MaxHeight;
+    if (!CellInFrustum(float3(cellLocal.x, h + 0.5 * DecoReach, cellLocal.y), 2.0 * ts + DecoReach))
+        return;
+    if (HiZSrvIdx != 0 && IsCellOccluded(float3(cellLocal.x, h, cellLocal.y), ts * 0.707 + MaxHeight * 0.05))
+        return;
+
+    RWByteAddressBuffer counters = ResourceDescriptorHeap[InstanceCounterUAVIdx];
+    RWStructuredBuffer<uint> cells = ResourceDescriptorHeap[CellListUAVIdx];
+    cells[WaveAppend(counters, 12)] = k;
+}
+
+[numthreads(1, 1, 1)]
+void CS_CellArgs(uint3 dtid : SV_DispatchThreadID)
+{
+    RWByteAddressBuffer counters = ResourceDescriptorHeap[InstanceCounterUAVIdx];
+    RWByteAddressBuffer args = ResourceDescriptorHeap[CellArgsUAVIdx];
+    uint count = counters.Load(12);
+    args.Store3(0, uint3(min(count, (uint)CELL_ROW), (count + CELL_ROW - 1) / CELL_ROW, 1));
+}
+
 [numthreads(8, 8, 1)]
 void CS_SpawnInstances(uint3 gid : SV_GroupID, uint3 gtid3 : SV_GroupThreadID)
 {
     uint flatThread = gtid3.y * 8 + gtid3.x;  // 0..63
 
-    // Near cells first: groups launch in order, so the n-th group takes the n-th cell of a spiral around the
-    // camera's cell and the instances come out roughly near-to-far. Alpha-tested grass gets little early-Z, but
-    // far-to-near still cost ~7% more on Eldermoor (2026-10-15); the plain grid was far-to-near looking south.
-    int2 spiral = SpiralCell(gid.y * GridSize + gid.x);
+    // A cell CS_CullCells kept. Near cells first: groups launch in order, so the n-th group takes the n-th cell of the
+    // list, which follows a spiral around the camera's cell, and the instances come out roughly near-to-far.
+    // Alpha-tested grass gets little early-Z, but far-to-near still cost ~7% more on Eldermoor (2026-10-15); the plain
+    // grid was far-to-near looking south.
+    RWByteAddressBuffer cellCounters = ResourceDescriptorHeap[InstanceCounterUAVIdx];
+    uint listed = gid.y * CELL_ROW + gid.x;
+    if (listed >= cellCounters.Load(12)) return;         // the same for the whole group
+    RWStructuredBuffer<uint> cellList = ResourceDescriptorHeap[CellListUAVIdx];
+    int2 spiral = SpiralCell(cellList[listed]);
     int cellX = BaseTileX + int(GridSize / 2) + spiral.x;
     int cellZ = BaseTileZ + int(GridSize / 2) + spiral.y;
 
@@ -554,17 +630,12 @@ void CS_SpawnInstances(uint3 gid : SV_GroupID, uint3 gtid3 : SV_GroupThreadID)
     // before 5c was Y-flipped)
     TerrainDecoParams deco = LoadDeco(DecoControlIdx);
 
-    // Check tile validity — no early return before the barrier
     float ts = TileSize;
     float tileWorldX = TerrainOrigin.x + (float(cellX) + 0.5) * ts;
     float tileWorldZ = TerrainOrigin.y + (float(cellZ) + 0.5) * ts;
     float3 camPos = CamPos;
     float dx2 = tileWorldX - camPos.x;
     float dz2 = tileWorldZ - camPos.z;
-    float maxR = DecoRadius + ts;
-
-    bool tileValid = (cellX >= 0 && cellX < int(ControlWidth) && cellZ >= 0 && cellZ < int(ControlHeight))
-                  && (dx2 * dx2 + dz2 * dz2 <= maxR * maxR);
 
     // ── Thread 0 reads BAKED control texture and populates groupshared ──
     // The baked control texture (RGBA16_UINT, 2 slices) was built by decoration_prepass.hlsl.
@@ -573,26 +644,10 @@ void CS_SpawnInstances(uint3 gid : SV_GroupID, uint3 gtid3 : SV_GroupThreadID)
     if (flatThread == 0)
     {
         gs_entries = 0;
-
-        // Cull the cell (thread 0 only) against the camera frustum, then against last frame's Hi-Z. Both take
-        // terrain-local positions. The frustum sphere sits on the ground at the cell centre and holds the largest
-        // decorator; two cells of slack cover the slope across the cell.
-        if (tileValid)
-        {
-            TerrainPagesParams cellPages = LoadTerrain(TerrainPagesIdx);
-            float2 cellLocal = (float2(cellX, cellZ) + 0.5) * ts;
-            float h = TerrainHeight01AtSample(cellPages, cellLocal / cellPages.Spacing) * MaxHeight;
-            if (!CellInFrustum(float3(cellLocal.x, h + 0.5 * DecoReach, cellLocal.y), 2.0 * ts + DecoReach))
-                tileValid = false;
-            else if (HiZSrvIdx != 0 && IsCellOccluded(float3(cellLocal.x, h, cellLocal.y), ts * 0.707 + MaxHeight * 0.05))
-                tileValid = false;
-        }
-        gs_cellValid = tileValid ? 1u : 0u;
         gs_groupMask = 0;
         gs_surfMask = 0;
     }
     GroupMemoryBarrierWithGroupSync();
-    if (gs_cellValid == 0) return;      // the same for the whole group: culled cells skip the two barriers below
 
     // The cell's 3x3 control texels, one thread each. An instance looks its coverage up bilinearly between the
     // texel centres around it, so a patch of decorators ends in a ramp instead of a staircase of 1 m squares that
@@ -635,27 +690,20 @@ void CS_SpawnInstances(uint3 gid : SV_GroupID, uint3 gtid3 : SV_GroupThreadID)
     }
     GroupMemoryBarrierWithGroupSync();
 
-    // Thread 0: per decorator present and per variant, how many candidates the cell tries. The count is made for the
-    // highest weight any point of the cell can look up; each candidate is then kept with probability (its own weight /
-    // that), see below.
-    if (flatThread == 0)
+    if (gs_groupMask == 0) return;      // nothing grows round the cell (the same for the whole group)
+
+    // Per decorator present (threads 0..31, one decorator each): its variants and its extremes of coverage round the cell
+    StructuredBuffer<DecoratorGroup> groups = ResourceDescriptorHeap[DecoratorGroupsIdx];
+    if (flatThread < MAX_DECORATORS)
     {
-        StructuredBuffer<DecoratorGroup> groups = ResourceDescriptorHeap[DecoratorGroupsIdx];
-
-        // Cell centre in the frame the clump noise is defined in (terrain-local metres, Z measured from the far edge
-        // like the control texture rows)
-        float2 clumpPos = float2((float(cellX) + 0.5) * ts, TerrainSize.y - (float(cellZ) + 0.5) * ts);
-
-        uint entries = 0;
-        uint candidates = 0;
-        uint present = gs_groupMask;
-        while (present != 0)
+        uint gk = flatThread;
+        uint variants = 0;
+        if ((gs_groupMask >> gk) & 1u)
         {
-            uint gk = firstbitlow(present);
-            present &= present - 1;
-
+            DecoratorGroup group = groups[gk];
+            variants = min(group.VariantCount, (uint)MAX_VARIANTS);
             float coverMax = 0, coverMin = 1;
-            for (uint gt = 0; gt < 9; gt++)
+            [unroll] for (uint gt = 0; gt < 9; gt++)
             {
                 coverMax = max(coverMax, gs_cov[gk][gt]);
                 coverMin = min(coverMin, gs_cov[gk][gt]);
@@ -666,64 +714,124 @@ void CS_SpawnInstances(uint3 gid : SV_GroupID, uint3 gtid3 : SV_GroupThreadID)
                 coverMax = max(coverMax, float(gs_surfCover[gk]) / 255.0);
             if (gs_surfMask != 0)
                 coverMin = min(coverMin, coverMax - 0.1);
+            gs_groupOffset[gk] = group.VariantOffset;
+            gs_groupCoverMax[gk] = coverMax;
+            gs_groupCoverMin[gk] = coverMin;
+        }
+        gs_groupVariants[gk] = variants;
+    }
+    GroupMemoryBarrierWithGroupSync();
 
-            DecoratorGroup group = groups[gk];
-            uint variantCount = min(group.VariantCount, (uint)MAX_VARIANTS);
-            for (uint v = 0; v < variantCount && entries < MAX_CELL_ENTRIES; v++)
+    // Per variant of every decorator present, one thread each (entry e = the e-th in the order of decorator, then variant):
+    // how many candidates the cell tries. The count is made for the highest weight any point of the cell can look up; each
+    // candidate is then kept with probability (its own weight / that), see below. Until 2026-12-16 thread 0 went through
+    // every variant alone while the other 63 waited: each one's clump noise is three octaves of gradient noise, and with
+    // the flowers per biome a cell holds many variants (0.34 of the spawn's 0.54 ms in a meadow at 3440x1440).
+    {
+        uint e = flatThread;
+        uint gk = 0, v = 0, entry = 0;
+        bool found = false;
+        uint present = gs_groupMask;
+        while (present != 0)
+        {
+            uint g = firstbitlow(present);
+            present &= present - 1;
+            uint variants = gs_groupVariants[g];
+            if (e < entry + variants)
             {
-                uint variantIdx = group.VariantOffset + v;
-                DecoratorSlot variant = slots[variantIdx];
+                gk = g;
+                v = e - entry;
+                found = true;
+                break;
+            }
+            entry += variants;
+        }
+        if (flatThread == 0)
+        {
+            // The number of entries: every present decorator's variants (thread 0 walks them all: its own e is 0,
+            // so it stopped at the first; walk on for the total)
+            uint total = 0;
+            uint all = gs_groupMask;
+            while (all != 0)
+            {
+                total += gs_groupVariants[firstbitlow(all)];
+                all &= all - 1;
+            }
+            gs_entries = min(total, (uint)MAX_CELL_ENTRIES);
+        }
 
-                // A cell past the variant's range (the end of its last band) spawns nothing of it
-                float variantReach = VariantRange(variant) + ts;
-                if (dx2 * dx2 + dz2 * dz2 > variantReach * variantReach) continue;
+        uint tried = 0;
+        if (found && e < MAX_CELL_ENTRIES)
+        {
+            uint variantIdx = gs_groupOffset[gk] + v;
+            DecoratorSlot variant = slots[variantIdx];
+            float coverMax = gs_groupCoverMax[gk], coverMin = gs_groupCoverMin[gk];
 
+            // A cell past the variant's range (the end of its last band) spawns nothing of it
+            float variantReach = VariantRange(variant) + ts;
+            if (dx2 * dx2 + dz2 * dz2 <= variantReach * variantReach)
+            {
                 // Clumps are evaluated per instance; for the count, the cell centre's plus a margin for how far the
-                // field moves within a cell (an underestimate only thins a steep clump edge slightly)
+                // field moves within a cell (an underestimate only thins a steep clump edge slightly). The cell centre
+                // in the frame the clump noise is defined in (terrain-local metres, Z measured from the far edge like
+                // the control texture rows).
                 float clumpMax = 1.0;
                 if (variant.ClusterScale > 0 && variant.ClusterAmount > 0)
+                {
+                    float2 clumpPos = float2((float(cellX) + 0.5) * ts, TerrainSize.y - (float(cellZ) + 0.5) * ts);
                     clumpMax = lerp(1.0, saturate(DecoClusterMask(clumpPos, variant.ClusterScale, variant.Seed) + 0.35), saturate(variant.ClusterAmount));
+                }
 
                 float wMax = coverMax * clumpMax;
                 wMax = wMax * wMax * wMax;          // density = weight cubed: thin coverage thins out fast
                 float expected = wMax * 64.0 * variant.Density * DecorationDensity;
                 uint count = min(64u, (uint)ceil(expected - 0.001));
-                if (count == 0) continue;
-
-                // The distance thinning keeps the lowest ranks, and a candidate's rank grows with its index: the cell
-                // tries only as many as its nearest point (horizontally: never farther than in 3D) can keep
-                uint tried = count;
-                bool thins = AlwaysThins(variant);
-                gs_entryThins[entries] = thins ? 1u : 0u;
-                if (thins)
+                if (count > 0)
                 {
-                    float nearest = max(0.0, sqrt(dx2 * dx2 + dz2 * dz2) - 0.71 * ts);
-                    float keepMax = saturate(ThinFacing(wMax, variant, nearest * nearest)) * EndKeep(variant, nearest);
-                    tried = min(count, (uint)ceil(keepMax * count));
-                    if (tried == 0) continue;
+                    // The distance thinning keeps the lowest ranks, and a candidate's rank grows with its index: the
+                    // cell tries only as many as its nearest point (horizontally: never farther than in 3D) can keep
+                    tried = count;
+                    bool thins = AlwaysThins(variant);
+                    if (thins)
+                    {
+                        float nearest = max(0.0, sqrt(dx2 * dx2 + dz2 * dz2) - 0.71 * ts);
+                        float keepMax = saturate(ThinFacing(wMax, variant, nearest * nearest)) * EndKeep(variant, nearest);
+                        tried = min(count, (uint)ceil(keepMax * count));
+                    }
+                    gs_entrySlot[e] = variantIdx;
+                    gs_entryCount[e] = count;
+                    gs_entryGroup[e] = gk;
+                    gs_entryThins[e] = thins ? 1u : 0u;
+                    // How much lookup the instances need: none inside a patch (coverage within 0.03 everywhere around,
+                    // the mean of the extremes), plain bilinear where it changes gently, and the edge offset (4 noises
+                    // per instance) only across a real edge. Offset everywhere doubled the spawn's cost on Eldermoor.
+                    float spread = coverMax - coverMin;
+                    gs_entryEven[e] = spread < 0.03 ? 0.5 * (coverMax + coverMin) : (spread < 0.2 ? -1.0 : -2.0);
+                    gs_entryKeep[e] = min(expected, 64.0) / float(count);
+                    gs_entryInvMax[e] = 1.0 / wMax;
                 }
-
-                gs_entrySlot[entries] = variantIdx;
-                gs_entryStart[entries] = candidates;
-                gs_entryCount[entries] = count;
-                candidates += tried;
-                gs_entryGroup[entries] = gk;
-                // How much lookup the instances need: none inside a patch (coverage within 0.03 everywhere around, the
-                // mean of the extremes), plain bilinear where it changes gently, and the edge offset (4 noises per
-                // instance) only across a real edge. Offset everywhere doubled the spawn's cost on Eldermoor.
-                float spread = coverMax - coverMin;
-                gs_entryEven[entries] = spread < 0.03 ? 0.5 * (coverMax + coverMin) : (spread < 0.2 ? -1.0 : -2.0);
-                gs_entryKeep[entries] = min(expected, 64.0) / float(count);
-                gs_entryInvMax[entries] = 1.0 / wMax;
-                entries++;
             }
         }
-        gs_entries = entries;
+        if (e < MAX_CELL_ENTRIES)
+            gs_entryTried[e] = tried;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Where each entry's candidates start in the cell's list (thread 0: a running sum over group memory)
+    if (flatThread == 0)
+    {
+        uint candidates = 0;
+        uint entries = gs_entries;
+        for (uint e = 0; e < entries; e++)
+        {
+            gs_entryStart[e] = candidates;
+            candidates += gs_entryTried[e];
+        }
         gs_entryStart[entries] = candidates;
     }
     GroupMemoryBarrierWithGroupSync();
 
-    if (gs_entries == 0) return;
+    if (gs_entryStart[gs_entries] == 0) return;
 
     StructuredBuffer<LODEntry>      lodTbl = ResourceDescriptorHeap[LODTableIdx];
 
@@ -757,7 +865,13 @@ void CS_SpawnInstances(uint3 gid : SV_GroupID, uint3 gtid3 : SV_GroupThreadID)
     for (uint cand = flatThread; cand < totalCandidates; cand += 64)
     {
         uint ci = 0;
-        while (ci + 1 < entryCount && gs_entryStart[ci + 1] <= cand) ci++;
+        // The last entry starting at or before it (entries with no candidates start where the next does)
+        uint hi = entryCount;
+        while (hi - ci > 1)
+        {
+            uint mid = (ci + hi) >> 1;
+            if (gs_entryStart[mid] <= cand) ci = mid; else hi = mid;
+        }
         uint instanceIdx = cand - gs_entryStart[ci];
         uint slotIdx = gs_entrySlot[ci];
         uint coverGroup = gs_entryGroup[ci];

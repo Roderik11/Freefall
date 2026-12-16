@@ -308,13 +308,15 @@ float4 DecoratorGroundTint(float2 terrainUV, float2 terrainLocal, float dist, ou
     uint maskGroup0 = 0xFFFFFFFFu, maskGroup1 = 0xFFFFFFFFu;
     float mask0 = 0, mask1 = 0;
     bool maskNewest1 = false;
-    [unroll] for (uint k = 0; k < 4; k++)
+    // Loops, not unrolled: unrolled, the clump fBm (DecoClusterMask) was inlined at all 32 entries, and that shader ran
+    // 0.10 ms slower over TestWorld's meadow view (0.76 against 0.66 ms for the terrain) with the same arithmetic
+    [loop] for (uint k = 0; k < 4; k++)
     {
         int2 offset = int2(k & 1, k >> 1);
         float bilinear = (offset.x ? f.x : 1 - f.x) * (offset.y ? f.y : 1 - f.y);
         uint4 s0, s1;
         DecoLoad(deco, page, clamp(i0 + offset, 0, levelLast), s0, s1);
-        [unroll] for (uint c = 0; c < 8; c++)
+        [loop] for (uint c = 0; c < 8; c++)
         {
             uint packed = c < 4 ? s0[c] : s1[c - 4];
             uint group = packed >> 8;

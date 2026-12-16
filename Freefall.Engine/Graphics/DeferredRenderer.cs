@@ -541,6 +541,8 @@ namespace Freefall.Graphics
         // Frustum constant buffers (per-frame, uploaded once before batch loop)
         private GraphicsBuffer[]? _frustumConstantsBuffers;
         private bool _frustumBuffersInitialized;
+        // The forward pass's (UploadForwardFrustum), apart: the opaque pass's are read by the GPU after both are written
+        private GraphicsBuffer[]? _forwardFrustumBuffers;
         
         // Previous frame's ViewProjection — Hi-Z depth is 1 frame behind,
         // so occlusion must project using the VP that matches the depth data
@@ -1980,6 +1982,57 @@ namespace Freefall.Graphics
              _compositeSnapshotFirstFrame = false;
         }
 
+        /// <summary>
+        /// The forward pass's culling: the camera's frustum and this frame's Hi-Z pyramid of the opaque depth, built before
+        /// the lighting, so a lake's or river's chunks (32 m each, WaterBody) behind the hills are not drawn. Until
+        /// 2026-12-16 the pass was culled by the frustum alone: TestWorld's 12,334 water chunks were drawn wherever the view
+        /// took them in, 0.35 ms of vertex work for the water in a meadow by a river, most of it hidden. What draws over
+        /// everything (gizmos) is culled by the frustum alone (Material.TestsDepth). Sorted back to front only while
+        /// blended effects draw in this pass (transparency not order-independent, or its sorted side of a split compare);
+        /// else front to back, as the water writes depth: what CommandBuffer's shared frustum gave it before, the
+        /// transparency passes' written last.
+        /// </summary>
+        private ulong UploadForwardFrustum(Camera camera)
+        {
+            int frameIndex = Engine.FrameIndex % FrameCount;
+            if (_forwardFrustumBuffers == null)
+            {
+                _forwardFrustumBuffers = new GraphicsBuffer[FrameCount];
+                for (int i = 0; i < FrameCount; i++)
+                    _forwardFrustumBuffers[i] = GraphicsBuffer.CreateConstantBuffer<GPUCuller.FrustumConstants>();
+            }
+
+            var vpMatrix = Engine.Settings.FreezeFrustum ? Engine.Settings.FrozenViewProjection : camera.ViewProjection;
+            Span<Vector4> planes = stackalloc Vector4[6];
+            new Frustum(vpMatrix).GetPlanes(planes);
+            var constants = new GPUCuller.FrustumConstants
+            {
+                Plane0 = planes[0], Plane1 = planes[1], Plane2 = planes[2],
+                Plane3 = planes[3], Plane4 = planes[4], Plane5 = planes[5],
+                CameraPosition = camera.Position,
+                SortDirection = OrderIndependentTransparency.Active && !OrderIndependentTransparency.Sorted ? 0u : 1u,
+            };
+
+            // The pyramid is this frame's (built after the G-buffer, unless the frustum is frozen): the current projection
+            if (HiZPyramid != null && HiZPyramid.FullSRV != 0 && HiZPyramid.Ready
+                && !Engine.Settings.DisableHiZ && !Engine.Settings.FreezeFrustum)
+            {
+                constants.OcclusionProjection = camera.ViewProjection;
+                constants.HiZSrvIdx = HiZPyramid.FullSRV;
+                constants.HiZWidth = HiZPyramid.Width;
+                constants.HiZHeight = HiZPyramid.Height;
+                constants.HiZMipCount = (uint)HiZPyramid.MipCount;
+                constants.NearPlane = camera.NearPlane;
+                constants.ProjScale = camera.Projection.M22;
+            }
+
+            unsafe
+            {
+                *_forwardFrustumBuffers[frameIndex].WritePtr<GPUCuller.FrustumConstants>() = constants;
+            }
+            return _forwardFrustumBuffers[frameIndex].Native.GPUVirtualAddress;
+        }
+
         private void RenderForward(Camera camera, ID3D12GraphicsCommandList list)
         {
              PixMarker.Begin(list, "Forward");
@@ -2006,7 +2059,7 @@ namespace Freefall.Graphics
 
              // Execute forward pass draws (ocean, gizmos, transparent, etc.)
              PixMarker.Begin(list, "Forward Draws");
-             CommandBuffer.Execute(RenderPass.Forward, list, Engine.Device);
+             CommandBuffer.Execute(RenderPass.Forward, list, Engine.Device, UploadForwardFrustum(camera));
              PixMarker.End(list); // Forward Draws
 
              // The camera in the water: over the scene and the water just drawn (from below too), before the glass and

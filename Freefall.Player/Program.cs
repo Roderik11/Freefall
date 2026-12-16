@@ -30,7 +30,9 @@ namespace Freefall.Player
     /// may still load), <c>--quit &lt;seconds&gt;</c> (after the first scene is ready), <c>--scene &lt;name&gt;</c> (start in that
     /// scene of the build's instead of its first), <c>--remove-device &lt;seconds&gt;</c> (remove the GPU device that long after
     /// the first scene is ready, to test how a GPU hang is reported), <c>--dred</c> (D3D12's device-removed breadcrumbs and
-    /// page-fault report, as <c>FREEFALL_DRED=1</c>: a GPU hang then names the pass and the resource in player.log).
+    /// page-fault report, as <c>FREEFALL_DRED=1</c>: a GPU hang then names the pass and the resource in player.log),
+    /// <c>--profiler [port]</c> (the game's profiler on 127.0.0.1, 21735 by default, as the editor's and the server's
+    /// GET /api/debug/profiler: <see cref="ProfilerPort"/>).
     /// Network (SERVER_PLAN.md step 4): <c>--connect host[:port]</c> (a client of a dedicated server, port 21740 by default:
     /// Startup and the menu are skipped, the server's scene is loaded), <c>--name &lt;name&gt;</c> (the player's, the Windows
     /// user's by default), <c>--user &lt;folder&gt;</c> (a user folder of its own for the save, the options and player.log:
@@ -54,6 +56,7 @@ namespace Freefall.Player
         static string gameFolder = AppContext.BaseDirectory;
         static bool windowed;
         static bool noPcgCache;         // --no-pcg-cache: every generator runs at a load
+        static int profilerPort;        // --profiler [port]: the profiler on localhost (0 = off)
         static System.Drawing.Size windowSize = new(1600, 900);
         static double screenshotAfter = double.NaN, quitAfter = -1, removeDeviceAfter = -1;
         static string? screenshotFile;
@@ -197,6 +200,10 @@ namespace Freefall.Player
                 view.Resize(form.ClientSize.Width, form.ClientSize.Height);
             };
             Time.Initialize();
+            if (profilerPort > 0)
+                Log(ProfilerPort.Start(profilerPort, () => (view.Width, view.Height), out var portError)
+                    ? $"[Player] --profiler: the profiler on 127.0.0.1:{profilerPort}"
+                    : $"[Player] --profiler: port {profilerPort} not opened ({portError})");
 
             ui = new SquidRenderer(Engine.Device);
             Squid.Gui.Renderer = ui;
@@ -499,6 +506,14 @@ namespace Freefall.Player
                         break;
                     case "--no-pcg-cache":
                         noPcgCache = true;
+                        break;
+                    case "--profiler":
+                        profilerPort = ProfilerPort.DefaultPort;
+                        if (i + 1 < args.Length && int.TryParse(args[i + 1], out int port) && port > 0)
+                        {
+                            profilerPort = port;
+                            i++;
+                        }
                         break;
                     case "--remove-device" when i + 1 < args.Length:
                         removeDeviceAfter = double.Parse(args[++i], CultureInfo.InvariantCulture);
