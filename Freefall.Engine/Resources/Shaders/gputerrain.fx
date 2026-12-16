@@ -58,6 +58,7 @@ cbuffer terrain : register(b1)
     float DecoRadius;       // decorators are drawn this far
     float DecoGroundTint;   // Terrain.DecorationGroundTint: 0 = off
     float3 LightDirection;  // the way the sun's light travels (DirectionalLight.BroadcastLightParams)
+    float2 SceneSnowLaid;   // x: what the weather laid (Weather.SnowLaid), y: 1 = it is the cover everywhere, set by hand (Camera)
 }
 
 cbuffer tiling : register(b2)
@@ -847,13 +848,13 @@ FragmentOutput PS(VertexOutput input)
         // mean of its plant-by-plant turn), the sward and the scanned ground between the blades alike, as far as
         // something grows here: cold ground the snow has not covered is not green under straw, nor past where the
         // plants end
+        // The snow here as the weather pass will lay it (decals_cs.hlsl): what stands by the place's cold and what the
+        // weather has laid on top, or a cover set by hand. For the grain below, which must be gone under any of it
+        float winter;
+        swardSnow = SnowCoverAt(SceneClimateMap, SceneClimateRect, SceneClimateNow, sampHeightFilter,
+                                input.WorldPos.xyz, SceneSnowLaid.x, SceneSnowLaid.y > 0.5, winter);
         if (plantCover > 0.01)
-        {
-            float winter;
-            swardSnow = SnowCoverAt(SceneClimateMap, SceneClimateRect, SceneClimateNow, sampHeightFilter,
-                                    input.WorldPos.xyz, 0.0, false, winter);
             color.rgb = WinterColour(color.rgb, float2(PlantWither(winter, 0.5) * plantCover, 0.0), 0.0);
-        }
         swardLighting = amount;
     }
 
@@ -917,9 +918,12 @@ FragmentOutput PS(VertexOutput input)
         float3 toSun = -normalize(LightDirection);
         float climb = footprint * saturate(dot(faceNormal, toSun)) / max(length(cross(toSun, toEye)), 0.05);
         float grain = clamp(climb * SWARD_GRAIN, SWARD_GRAIN_MIN, SWARD_GRAIN_MAX);
-        // Snow lies smooth over the grass: the grain goes as the place's standing snow comes (a fresh fall on a warm
-        // land is not known here, only to the weather pass)
-        float bare = 1.0 - smoothstep(0.05, 0.5, swardSnow);
+        // No grain under any snow, standing or freshly laid. The weather pass lays thin snow on the ground's high spots
+        // first, which it reads from this depth (decals_cs.hlsl ApplyWeather, `relief` over 5 cm): the grain's heights
+        // are metres of depth at a grazing view, so with it thin snow lay on pixels at random, the far meadow white
+        // dots all over (the user, in the first build that had the grain: "the snow... its very noisy"). Fading it
+        // over a cover of 0.05 to 0.5 left it under every thin cover, and a fresh fall was not known here at all
+        float bare = 1.0 - smoothstep(0.0, 0.1, swardSnow);
         grain *= bare;
         depthHeight += swardLighting * farBlend * (pixelNoise - 0.5) * min(grain / facing, viewDist * 0.02);
         // The same grain in the colour: the low pixels are the gaps between tufts and darker, the rest lighter by as

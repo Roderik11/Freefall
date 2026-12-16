@@ -233,6 +233,9 @@ namespace Freefall.Components
                 pair.Value.SetParameter("SceneClimateMap", Graphics.ClimateMap.Srv);
                 pair.Value.SetParameter("SceneClimateRect", Graphics.ClimateMap.Rect);
                 pair.Value.SetParameter("SceneClimateNow", Graphics.ClimateMap.Now);
+                // What the weather has laid on top of the climate's standing snow (or a cover set by hand), for a
+                // material that must know the snow as the weather pass lays it: the terrain's far grain (gputerrain.fx)
+                pair.Value.SetParameter("SceneSnowLaid", new System.Numerics.Vector2(Graphics.Weather.SnowLaid, Graphics.Weather.SnowUniform ? 1f : 0f));
                 pair.Value.SetParameter("FarTierFrom", Graphics.FarTier.From);
                 pair.Value.SetParameter("FarTierBand", Graphics.FarTier.Band);
                 pair.Value.SetParameter("FarTierCell", Graphics.FarTier.CellSize);
