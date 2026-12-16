@@ -234,8 +234,12 @@ namespace Freefall.Editor.Publishing
                     var scan = await Task.Run(() => DependencyScanner.Scan(profile, target));
 
                     bool saved = false;
+                    Dictionary<string, string>? engineSettings = null;
                     await Engine.RunOnMainThreadAsync(() =>
                     {
+                        // The project's engine settings as the editor shows them now, written to its file first
+                        ProjectSettings.Save();
+                        if (ProjectSettings.Saved != null) engineSettings = new Dictionary<string, string>(ProjectSettings.Saved);
                         var reached = new HashSet<string>(scan.Artifacts.Select(a => a.Guid), StringComparer.OrdinalIgnoreCase);
                         var changed = AssetCreator.ChangedAssets.Where(a => !string.IsNullOrEmpty(a.Guid) && reached.Contains(a.Guid)).ToList();
                         if (changed.Count > 0)
@@ -266,10 +270,12 @@ namespace Freefall.Editor.Publishing
                             throw new InvalidOperationException("None of the profile's scenes is a saved scene asset");
 
                         scan.Textures = profile.MeasureTextures(scan);
+                        scan.EngineSettings = engineSettings;
                         scan.WriteReport(result.Report, published: true);
                         BuildScanJob.Store(profile, scan);   // kept only when it is for the profile's own target
                         result.Warnings.AddRange(scan.Warnings);
                         job = PackBuilder.Prepare(profile, scan);
+                        job.Manifest.EngineSettings = engineSettings;
 
                         long bytes = job.Items.Sum(i => i.Size);
                         SetWeight(Packs, bytes / WriteBytesPerSecond);

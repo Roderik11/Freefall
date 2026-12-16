@@ -81,8 +81,13 @@ namespace Freefall.Editor.Commands
                 }
             }
 
-            // Persist immediately (also saved on exit) so the change survives a crash or forced restart
-            if (changed.Count > 0) EditorPreferences.Save();
+            // Persist immediately (also saved on exit) so the change survives a crash or forced restart: the project's
+            // settings into its file, the machine's into the editor's preferences
+            if (changed.Count > 0)
+            {
+                ProjectSettings.Save();
+                EditorPreferences.Save();
+            }
 
             return CommandResult.Json(new { status = "updated", changed });
         }

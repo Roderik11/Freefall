@@ -919,8 +919,21 @@ FragmentOutput PS(VertexOutput input)
         float grain = clamp(climb * SWARD_GRAIN, SWARD_GRAIN_MIN, SWARD_GRAIN_MAX);
         // Snow lies smooth over the grass: the grain goes as the place's standing snow comes (a fresh fall on a warm
         // land is not known here, only to the weather pass)
-        grain *= 1.0 - smoothstep(0.05, 0.5, swardSnow);
+        float bare = 1.0 - smoothstep(0.05, 0.5, swardSnow);
+        grain *= bare;
         depthHeight += swardLighting * farBlend * (pixelNoise - 0.5) * min(grain / facing, viewDist * 0.02);
+        // The same grain in the colour: the low pixels are the gaps between tufts and darker, the rest lighter by as
+        // much as keeps the sward's brightness. The depth alone carries the grain only where a ray to the sun meets
+        // it on the screen: from a rider's eye, flat ground past 55 m is so edge-on that the shadow pass takes every
+        // pixel for a depth edge and lets it cast nothing, and a midday sun clears the grain within a pixel. A
+        // published game showed far meadows as smooth as before (scattering_and_culling.md 17, "In the colour too").
+        #define SWARD_GAPS 0.40             // noise below this is a gap, soft over SWARD_GAP_EDGE: about a third of the pixels
+        #define SWARD_GAP_EDGE 0.15
+        #define SWARD_GAP_DARK 0.7          // how much darker a gap is
+        #define SWARD_GAP_MEAN 0.3          // the gaps' mean over the noise: divides the darkening back out
+        float gap = saturate((SWARD_GAPS - pixelNoise) / SWARD_GAP_EDGE);
+        float tufts = (1.0 - SWARD_GAP_DARK * gap) / (1.0 - SWARD_GAP_DARK * SWARD_GAP_MEAN);
+        output.Albedo.rgb *= lerp(1.0, tufts, swardLighting * farBlend * bare);
     }
     output.Depth = input.Depth - depthHeight;
 

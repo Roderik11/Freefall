@@ -25,6 +25,11 @@ namespace Freefall.Assets.Packs
         public List<string> Packs { get; set; } = new();
         /// <summary>The engine's own files (shaders, default textures: EngineFiles), mounted before the engine starts; null = from the disk.</summary>
         public string EnginePack { get; set; }
+        /// <summary>
+        /// The project's engine settings as they were when the build was published (ProjectSettings: name, invariant
+        /// text), applied at Engine.OpenGame; null in builds before 2026-12-16, which ran on the code's defaults.
+        /// </summary>
+        public Dictionary<string, string> EngineSettings { get; set; }
         public List<MetaFile> Metas { get; set; } = new();
 
         public void Save(string path) =>

@@ -70,6 +70,8 @@ namespace Freefall.Editor.Publishing
         public List<(string Guid, string Name, string Type, string SourcePath)>? LoadedNotReached;
         /// <summary>The textures against the profile's size budget (TextureBudgetScan), when measured: a section of the report.</summary>
         public TextureBudgetResult? Textures;
+        /// <summary>The project's engine settings the build takes along (ProjectSettings.Saved; a publish writes the file first), for the report.</summary>
+        public IReadOnlyDictionary<string, string>? EngineSettings;
         public TimeSpan Elapsed;
         public DateTime Time = DateTime.Now;
 
@@ -148,6 +150,15 @@ namespace Freefall.Editor.Publishing
                     ? $"  {n++}. {scene.Name}  ({scene.SourcePath}, {scene.Guid})"
                     : $"  +  {scene.Name}  ({scene.SourcePath}): not in the list, reached by {scene.Chain}");
             sb.AppendLine();
+
+            if (EngineSettings != null)
+            {
+                // What the build runs with that the engine's code does not say: a switch left off in the editor shows here
+                var differ = ProjectSettings.DifferFromDefaults(EngineSettings);
+                sb.AppendLine($"Engine settings: the project's {EngineSettings.Count} ({ProjectSettings.FileName}) go into the build; {differ.Count} are unlike the engine's defaults" + (differ.Count > 0 ? ":" : "."));
+                foreach (var line in differ) sb.AppendLine("  " + line);
+                sb.AppendLine();
+            }
 
             sb.AppendLine($"Total: {Artifacts.Count:N0} assets, {Size(TotalBytes)} (scan {Elapsed.TotalSeconds:0.0} s)");
             if (Client != null)

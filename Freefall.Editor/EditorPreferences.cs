@@ -40,30 +40,38 @@ namespace Freefall.Editor
         public SnapSettings Snapping { get; set; } = new SnapSettings();
 
         /// <summary>
-        /// Engine render/debug settings (Engine.Settings: fog, bloom, shadows, ...) as name → invariant string, so toggles
-        /// made in the Settings panel or via settings_set survive editor restarts. Captured on Save, applied on Load.
+        /// The engine settings that stay with this machine (Engine.Settings' [LocalSetting] ones: debug switches,
+        /// overrides, the window's sync, the upscaler, quality switches) as name → invariant string, so they survive
+        /// editor restarts. Captured on Save, applied on Load. Every other engine setting is the project's
+        /// (ProjectSettings: ProjectSettings.json in the project, which goes into its builds). Until 2026-12-16 all of
+        /// them were kept here, so a file from before still holds them: those are applied at Load and kept until a
+        /// project has been opened, whose file is written from them if it has none.
         /// </summary>
         public Dictionary<string, string> EngineSettings { get; set; } = new();
-
-        private static IEnumerable<System.Reflection.PropertyInfo> PersistedEngineSettings =>
-            typeof(Freefall.EngineSettings).GetProperties(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance)
-                .Where(p => p.CanRead && p.CanWrite &&
-                            (p.PropertyType == typeof(bool) || p.PropertyType == typeof(int) || p.PropertyType == typeof(float) || p.PropertyType.IsEnum));
 
         private static void CaptureEngineSettings()
         {
             var settings = Engine.Settings;
-            if (settings == null) return;
-            Instance.EngineSettings = PersistedEngineSettings.ToDictionary(
-                p => p.Name,
-                p => Convert.ToString(p.GetValue(settings), System.Globalization.CultureInfo.InvariantCulture));
+            // Held: a game playing in the editor or a map bake has them changed for itself; what is stored stays
+            if (settings == null || ProjectSettings.Held) return;
+            var kept = Instance.EngineSettings ??= new();
+            var local = new HashSet<string>();
+            foreach (var p in ProjectSettings.Properties(local: true))
+            {
+                kept[p.Name] = Convert.ToString(p.GetValue(settings), System.Globalization.CultureInfo.InvariantCulture);
+                local.Add(p.Name);
+            }
+            // What is left from before the split goes once a project holds its own
+            if (ProjectSettings.Opened)
+                foreach (var name in kept.Keys.Where(k => !local.Contains(k)).ToList()) kept.Remove(name);
         }
 
         private static void ApplyEngineSettings()
         {
             var settings = Engine.Settings;
             if (settings == null || Instance.EngineSettings == null) return;
-            foreach (var p in PersistedEngineSettings)
+            // The local ones and, from a file of before the split, the project's too (a project's own file overrides them)
+            foreach (var p in ProjectSettings.Properties(local: true).Concat(ProjectSettings.Properties(local: false)))
             {
                 if (!Instance.EngineSettings.TryGetValue(p.Name, out var s)) continue;
                 try

@@ -169,6 +169,7 @@ namespace Freefall.Editor
             // more (2026-11-08, stability/testworld_play_hang.md)
             RenderView.Primary?.WaitForGpu();
             squidRenderer.Dispose();
+            ProjectSettings.Save();   // not while a game plays: its options hold the settings then
             EditorPreferences.Save();
             Engine.Shutdown();
         }

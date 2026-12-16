@@ -83,6 +83,8 @@ namespace Freefall.Editor.Publishing
                 if (compareLoaded) scan.LoadedNotReached = DependencyScanner.LoadedNotReached(scan);
             }));
             await job.Step(Measuring, () => Task.Run(() => scan.Textures = profile.MeasureTextures(scan, job.Report)));
+            // The project's engine settings as its file holds them: what a publish now would take along
+            scan.EngineSettings = ProjectSettings.Saved;
             await job.Step(Writing, () => Task.Run(() => scan.WriteReport(ReportPath(profile, forTarget))));
             Store(profile, scan);
             return scan;

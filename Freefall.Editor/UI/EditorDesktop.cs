@@ -179,7 +179,7 @@ namespace Freefall.Editor
                 _playSnapshot = Encoding.UTF8.GetBytes(new Freefall.Serialization.EntitySerializer().SaveToString(EntityManager.Entities.ToArray()));
 
             // The game's options change the engine's settings, which are the editor's too: Stop puts them back
-            _settingsBeforePlay = Engine.Settings.Copy();
+            _settingsBeforePlay = Engine.Settings.Borrow();
             _volumeBeforePlay = Engine.MasterVolume;
             _fpsBeforePlay = Freefall.UI.GameUI.ShowFps;
 
@@ -228,7 +228,7 @@ namespace Freefall.Editor
                 Input.StopSimulation();   // keys a tool held down are let go
                 EditorCamera.CreateCamera();
 
-                if (_settingsBeforePlay != null) Engine.Settings.Set(_settingsBeforePlay);
+                if (_settingsBeforePlay != null) Engine.Settings.Restore(_settingsBeforePlay);
                 _settingsBeforePlay = null;
                 Engine.MasterVolume = _volumeBeforePlay;
                 Freefall.UI.GameUI.ShowFps = _fpsBeforePlay;

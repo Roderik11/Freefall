@@ -438,6 +438,8 @@ namespace Freefall
             AssetDatabase.InitializeFromManifest(Project, manifest);
             Assets.BaseDirectory = Project.AssetsDirectory;
             BuildVersion = string.IsNullOrWhiteSpace(manifest.BuildVersion) ? null : manifest.BuildVersion.Trim();
+            // The project's settings as published, before game code and the player's options: the look the editor showed
+            ProjectSettings.OpenGame(manifest.EngineSettings);
             Debug.LogAlways($"[Engine] Game opened: {manifest.Product}{(BuildVersion != null ? " " + BuildVersion : "")}, {manifest.Packs.Count} packs, " +
                             $"{Artifacts.Packs?.Count ?? 0} artifacts, {manifest.Scenes.Count} scenes");
             return manifest;
@@ -887,6 +889,38 @@ namespace Freefall
                 if (property.CanRead && property.CanWrite) property.SetValue(this, property.GetValue(from));
         }
 
+        /// <summary>
+        /// The settings as they are, for code that changes them for its own work and puts them back with
+        /// <see cref="Restore"/> (a game played in the editor, whose options set them; a map bake that draws without
+        /// shadows and fog). Until then they are held (<see cref="ProjectSettings.Held"/>), and nothing writes them
+        /// into the project's file or the editor's preferences as if they were the user's.
+        /// </summary>
+        public EngineSettings Borrow()
+        {
+            _borrowed++;
+            return Copy();
+        }
+
+        /// <summary>Every setting back as <see cref="Borrow"/> gave it.</summary>
+        public void Restore(EngineSettings before)
+        {
+            if (before != null) Set(before);
+            if (_borrowed > 0) _borrowed--;
+        }
+
+        // Whether code holds the settings changed for its own work (Borrow): ProjectSettings.Held for everyone else
+        internal bool Borrowed => _borrowed > 0;
+        private int _borrowed;
+
+        // The engine's own settings (Engine.Settings), not a copy: only its changes remake render targets and far forms
+        private bool Live => ReferenceEquals(this, Engine.Settings);
+
+        // Whose a setting is: the project's unless it is marked [LocalSetting]. The project's are kept in its
+        // ProjectSettings.json and go into every build (ProjectSettings), so a new setting that shapes the picture or
+        // the world needs no mark. [LocalSetting] is for debug switches and overrides, and for what a game's options
+        // set per player (sync, upscaler, the quality level's switches): the editor keeps those in its preferences
+        // and a build starts them at the defaults written here.
+        //
         // The Settings panel lists these in the order they are declared here, and [Category] works as a header: it opens a
         // group that runs on until the next [Category]. So a new setting goes inside its group, never after the last one
         // (2026-12-01: water, rain and snow settings added at the end of a group had landed under Ambient Occlusion), and
@@ -894,6 +928,7 @@ namespace Freefall
 
         [Category("Display")]
         [System.ComponentModel.Description("Waits for the screen's refresh before showing each frame: no tearing, and the frame rate is held to the refresh rate. Debug key F9.")]
+        [LocalSetting]
         public bool VSync { get; set; } = true;
 
         /// <summary>
@@ -904,6 +939,7 @@ namespace Freefall
         /// </summary>
         [ValueRange(0.25f, 1.0f)]
         [System.ComponentModel.Description("Share of the view's width and height the scene is drawn at before it is scaled up to the view (1 = full size; 0.5 = a quarter of the pixels). Used while Upscaler is Off.")]
+        [LocalSetting]
         public float RenderScale
         {
             get => _renderScale;
@@ -912,13 +948,14 @@ namespace Freefall
                 float scale = float.IsFinite(value) ? Math.Clamp(value, 0.25f, 1f) : 1f;
                 if (scale == _renderScale) return;
                 _renderScale = scale;
-                Graphics.RenderView.ResizePipelines();
+                if (Live) Graphics.RenderView.ResizePipelines();
             }
         }
         private float _renderScale = 1f;
 
         [Category("Anti-Aliasing & Upscaling")]
         [System.ComponentModel.Description("Smooths jagged edges in the finished picture (SMAA 1x). Not used while a temporal upscaler runs: FSR and DLSS anti-alias by themselves.")]
+        [LocalSetting]
         public bool EnableSMAA { get; set; } = false;
 
         /// <summary>
@@ -928,6 +965,7 @@ namespace Freefall
         /// anti-aliasing in SMAA's place. One whose DLLs or GPU are missing falls back to the other (DLSS to FSR), or Off.
         /// </summary>
         [System.ComponentModel.Description("Temporal upscaler: Off uses Render Scale and a plain upscale; FSR (AMD, any GPU) and DLSS (NVIDIA RTX) draw at the Upscale Mode's size and rebuild the picture over frames, anti-aliasing included; Auto takes DLSS where it runs, else FSR.")]
+        [LocalSetting]
         public UpscalerKind Upscaler
         {
             get => _upscaler;
@@ -935,7 +973,7 @@ namespace Freefall
             {
                 if (value == _upscaler) return;
                 _upscaler = value;
-                Graphics.RenderView.ResizePipelines();
+                if (Live) Graphics.RenderView.ResizePipelines();
             }
         }
         private UpscalerKind _upscaler = UpscalerKind.Off;
@@ -945,6 +983,7 @@ namespace Freefall
         /// 1/1.5 of it each way, Balanced 1/1.7, Performance 1/2, Ultra Performance 1/3.
         /// </summary>
         [System.ComponentModel.Description("Size the temporal upscaler draws at: Native AA = the view's size (anti-aliasing only), Quality 67 %, Balanced 59 %, Performance 50 %, Ultra Performance 33 % each way.")]
+        [LocalSetting]
         public UpscaleQuality UpscaleMode
         {
             get => _upscaleMode;
@@ -952,7 +991,7 @@ namespace Freefall
             {
                 if (value == _upscaleMode) return;
                 _upscaleMode = value;
-                Graphics.RenderView.ResizePipelines();
+                if (Live) Graphics.RenderView.ResizePipelines();
             }
         }
         private UpscaleQuality _upscaleMode = UpscaleQuality.Quality;
@@ -960,6 +999,7 @@ namespace Freefall
         /// <summary>FSR's own sharpening of its picture, 0 none to 1 the most. DLSS has none (NVIDIA took it out in 2.5.1).</summary>
         [ValueRange(0f, 1f)]
         [System.ComponentModel.Description("Sharpening FSR adds to its picture: 0 = none, 1 = the most. DLSS has no sharpening.")]
+        [LocalSetting]
         public float UpscaleSharpness { get; set; } = 0f;
 
         /// <summary>
@@ -975,6 +1015,7 @@ namespace Freefall
         /// own the picture shakes. The temporal upscaler (<see cref="Upscaler"/>) jitters whatever this says.
         /// </summary>
         [System.ComponentModel.Description("Moves the camera by under a pixel each frame without an upscaler, for testing the motion vectors (the picture shakes). The temporal upscaler (Upscaler) jitters by itself.")]
+        [LocalSetting]
         public bool CameraJitter { get; set; } = false;
 
         /// <summary>
@@ -985,6 +1026,7 @@ namespace Freefall
         [Category("LOD & Impostors")]
         [ValueRange(0.1f, 20.0f)]
         [System.ComponentModel.Description("Scales every mesh's LOD and cull distances: 2 keeps each LOD out to twice the distance (more detail, more triangles), 0.5 switches at half of it. Multiplied with each mesh's own LOD Bias.")]
+        [LocalSetting]
         public float LODScale { get; set; } = 1.0f;
 
         /// <summary>
@@ -1011,7 +1053,7 @@ namespace Freefall
                 float pixels = float.IsFinite(value) ? Math.Clamp(value, 0.25f, 6f) : 1.5f;
                 if (pixels == _impostorTexelPixels) return;
                 _impostorTexelPixels = pixels;
-                Graphics.Impostors.TermsChanged(rings: true);
+                if (Live) Graphics.Impostors.TermsChanged(rings: true);
             }
         }
         private float _impostorTexelPixels = 1.5f;
@@ -1031,7 +1073,7 @@ namespace Freefall
             {
                 if (value == _impostorBoxes) return;
                 _impostorBoxes = value;
-                World.WorldCells.Forest.DescribeAgain();
+                if (Live) World.WorldCells.Forest.DescribeAgain();
             }
         }
         private bool _impostorBoxes = true;
@@ -1060,6 +1102,7 @@ namespace Freefall
         public bool DisableDepthSort { get; set; } = true;
 
         [System.ComponentModel.Description("Turns off occlusion culling against the depth pyramid (Hi-Z): everything in the view is drawn, even what is hidden behind something nearer. For comparing. Debug key F7.")]
+        [LocalSetting]
         public bool DisableHiZ { get; set; } = false;
 
         /// <summary>
@@ -1067,12 +1110,13 @@ namespace Freefall
         /// what was culled. Turned on from the Settings panel it takes the view then, as debug key F10 does.
         /// </summary>
         [System.ComponentModel.Description("Freezes culling at the camera's current view: fly round to see what was culled and what was drawn. Debug key F10.")]
+        [LocalSetting]
         public bool FreezeFrustum
         {
             get => _freezeFrustum;
             set
             {
-                if (value && !_freezeFrustum && Camera.Main != null) FrozenViewProjection = Camera.Main.ViewProjection;
+                if (Live && value && !_freezeFrustum && Camera.Main != null) FrozenViewProjection = Camera.Main.ViewProjection;
                 _freezeFrustum = value;
             }
         }
@@ -1089,6 +1133,7 @@ namespace Freefall
         /// </summary>
         [ValueRange(1, 6)]
         [System.ComponentModel.Description("Cascades the sun's shadow is split into (1-6): more keep distant shadows sharper, each one drawing its casters again.")]
+        [LocalSetting]
         public int ShadowCascadeCount { get; set; } = 6;
 
         /// <summary>
@@ -1134,6 +1179,7 @@ namespace Freefall
         /// sunShadowReceivers.casters). Needs ShadowReceiverCulling Count or On; counting costs a little, so off by default.
         /// </summary>
         [System.ComponentModel.Description("Counts per batch how many cascades each caster is drawn into and the triangles per cascade, for engine_stats (sunShadowReceivers.casters). Needs Shadow Receiver Culling Count or On; costs a little.")]
+        [LocalSetting]
         public bool ShadowCasterStats { get; set; } = false;
 
         /// <summary>
@@ -1144,6 +1190,7 @@ namespace Freefall
         [Category("Point Light Shadows")]
         [ValueRange(0, 32)]
         [System.ComponentModel.Description("Point lights that cast a shadow at once. Each frame the brightest and largest on screen are picked on the GPU (lights under 32 px in radius never compete); fewer when the shadow atlas is full. 0 = none.")]
+        [LocalSetting]
         public int MaxShadowedPointLights { get; set; } = 12;
 
         /// <summary>Contact shadows traced through the depth buffer toward the light (Bend Studio's technique).</summary>
@@ -1175,6 +1222,7 @@ namespace Freefall
         /// <summary>Ground-truth ambient occlusion (GTAO), spatial only (no TAA).</summary>
         [Category("Ambient Occlusion")]
         [System.ComponentModel.Description("Ambient occlusion (GTAO): darkens creases, corners and the ground under things in the ambient light.")]
+        [LocalSetting]
         public bool EnableGTAO { get; set; } = true;
 
         [ValueRange(0.1f, 4f)]
@@ -1294,9 +1342,11 @@ namespace Freefall
 
         /// <summary>A/B: the left half of the screen drawn with TransparencySplitLeft, the right half with Transparency.</summary>
         [System.ComponentModel.Description("Splits the screen to compare: the left half drawn with Transparency Split Left, the right half with Transparency.")]
+        [LocalSetting]
         public bool TransparencySplit { get; set; } = false;
 
         [System.ComponentModel.Description("The transparency mode of the left half of the screen while Transparency Split is on.")]
+        [LocalSetting]
         public TransparencyMode TransparencySplitLeft { get; set; } = TransparencyMode.Sorted;
 
         /// <summary>Aerial perspective: the atmosphere and its ground fog between camera and scene (Graphics.Atmosphere).</summary>
@@ -1308,6 +1358,7 @@ namespace Freefall
         // clouds, terrain) and the sky's light only where the sky is seen: shafts of light through trees and windows,
         // dark air in rooms and caves (Graphics.VolumetricFog). Off: the aerial perspective volume all the way, unshadowed.
         [System.ComponentModel.Description("With Fog: the air near the camera lit through the sun's and moon's shadows, so light falls in shafts through trees and windows and rooms and caves have dark air. Off: the plain aerial perspective all the way, unshadowed.")]
+        [LocalSetting]
         public bool VolumetricFog { get; set; } = true;
 
         // Metres of view depth the volume covers; the aerial perspective volume goes on past it. Longer reaches further
@@ -1320,10 +1371,12 @@ namespace Freefall
         // marched per view; the sky, the probe, the cloud shadows and the air take them. Off: the 2D cloud layer.
         [Category("Clouds")]
         [System.ComponentModel.Description("Volumetric clouds marched per view, which the sky, the sky probe, the cloud shadows and the air all take in. Off: the flat 2D cloud layer.")]
+        [LocalSetting]
         public bool VolumetricClouds { get; set; } = true;
 
         // March every texel of the clouds every frame (captures, A/B) instead of one of each 2×2 block and the history
         [System.ComponentModel.Description("Marches every pixel of the clouds every frame instead of one of each 2x2 block plus last frame's: for captures and comparing, at several times the cost.")]
+        [LocalSetting]
         public bool VolumetricCloudsFullRate { get; set; } = false;
 
         // Camera exposure as EV100: light in physical units (lux, cd/m²) times 1 / (1.2 · 2^EV) is what the
@@ -1410,6 +1463,7 @@ namespace Freefall
 
         [Category("Bloom")]
         [System.ComponentModel.Description("A glow spreading round bright light.")]
+        [LocalSetting]
         public bool EnableBloom { get; set; } = true;
 
         [ValueRange(0f, 5f)]
@@ -1586,6 +1640,7 @@ namespace Freefall
         /// </summary>
         [Category("PCG")]
         [System.ComponentModel.Description("Scene loads take each PCG generator's placements from the project's cache when nothing its graph reads has changed since (its settings, spline, graph and assets, its nodes' code, the terrain heights and saved entities round it, the generators it reads), and run only the rest. Off runs every generator and leaves the cache alone.")]
+        [LocalSetting]
         public bool PcgCache { get; set; } = true;
 
         /// <summary>
@@ -1657,28 +1712,35 @@ namespace Freefall
         public float OceanFineDistance { get; set; } = 100f;
 
         [System.ComponentModel.Description("Draws the sea as its old fixed grid, 128 cells a side over the whole ocean (512 m cells in a 65 km sea), instead of the quadtree round the camera: to compare the detail near the eye and the cost.")]
+        [LocalSetting]
         public bool OceanUniformGrid { get; set; } = false;
 
         /// <summary>The ocean draws over all ground below sea level again (A/B of the sea mask).</summary>
         [System.ComponentModel.Description("The sea draws over all ground below sea level, lake beds and caves included, instead of only where the open sea can flow in: for comparing.")]
+        [LocalSetting]
         public bool DisableSeaMask { get; set; } = false;
 
         [System.ComponentModel.Description("The sea ignores the rivers that meet it: it is not cut at their mouths, keeps its waves and its own look there, and (from the next flood of the sea mask) runs up their beds again. For comparing.")]
+        [LocalSetting]
         public bool DisableRiverMouths { get; set; } = false;
 
         /// <summary>The ocean's bands are sampled unwarped at the coast again (A/B of ShoreWarp).</summary>
         [System.ComponentModel.Description("The sea's waves are no longer bent to follow the coast: they run on unwarped into the shore. For comparing.")]
+        [LocalSetting]
         public bool DisableShoreWarp { get; set; } = false;
 
         [System.ComponentModel.Description("The surf reads only the whole terrain's coarse warp (16 m cells on a 16 km terrain), not the pages round the camera at the terrain's own detail: for comparing the two.")]
+        [LocalSetting]
         public bool DisableSurfPages { get; set; } = false;
 
         /// <summary>No breaking lips (ocean_lip.fx, OceanRenderer): A/B and cost.</summary>
         [System.ComponentModel.Description("No breaking lips on the surf: for comparing the look and the cost.")]
+        [LocalSetting]
         public bool DisableSurfLip { get; set; } = false;
 
         [Category("Ships")]
         [System.ComponentModel.Description("Ships raise no waves in the sea round the camera (the wake simulation): to compare with and without, or to save its cost.")]
+        [LocalSetting]
         public bool DisableShipWaves { get; set; } = false;
 
         [System.ComponentModel.Description("How hard a hull presses the sea in the ships' wave simulation: the dent it would sink under itself at rest, per metre of its depth. The wake's height goes with it.")]
@@ -1688,9 +1750,11 @@ namespace Freefall
         public float ShipWaveViscosity { get; set; } = 0.02f;
 
         [System.ComponentModel.Description("Paints the ships' simulated waves over the sea, crests red and troughs blue (full at ±0.3 m), to see the simulation through the sea's own chop.")]
+        [LocalSetting]
         public bool ShowShipWaves { get; set; } = false;
 
         [System.ComponentModel.Description("The sea keeps its full chop in a ship's track: no calm is left behind a moving hull's stern (the sea's short waves turned down there, the ships' white water fading within a second). To compare with and without.")]
+        [LocalSetting]
         public bool DisableWakeCalm { get; set; } = false;
 
         /// <summary>
@@ -1699,16 +1763,19 @@ namespace Freefall
         /// </summary>
         [Category("Wind")]
         [System.ComponentModel.Description("Ignores the weather's wind and blows at Override Wind Strength and Direction instead, for tuning the wind's look without changing the weather.")]
+        [LocalSetting]
         public bool OverrideWind { get; set; } = false;
 
         /// <summary>Wind speed (m/s) while OverrideWind is on.</summary>
         [ValueRange(0f, 25f)]
         [System.ComponentModel.Description("Wind speed in m/s while Override Wind is on.")]
+        [LocalSetting]
         public float OverrideWindStrength { get; set; } = 6f;
 
         /// <summary>Direction the wind blows towards (degrees, as EnvironmentPreset) while OverrideWind is on.</summary>
         [ValueRange(0f, 360f)]
         [System.ComponentModel.Description("Direction the wind blows towards, in degrees, while Override Wind is on.")]
+        [LocalSetting]
         public float OverrideWindDirection { get; set; } = 45f;
 
         /// <summary>
@@ -1789,45 +1856,55 @@ namespace Freefall
         /// </summary>
         [Category("Weather Surfaces")]
         [System.ComponentModel.Description("Sets the wetness, the puddles, the snow cover and the ice below by hand instead of the weather building them up and drying or melting them over minutes: for tuning the wet and snowy look without waiting.")]
+        [LocalSetting]
         public bool OverrideWeatherSurfaces { get; set; } = false;
 
         /// <summary>How wet the open surfaces are (0..1) while OverrideWeatherSurfaces is on.</summary>
         [ValueRange(0f, 1f)]
         [System.ComponentModel.Description("How wet the open surfaces are (0-1) while Override Weather Surfaces is on.")]
+        [LocalSetting]
         public float OverrideWetness { get; set; } = 1f;
 
         /// <summary>How full the rain-filled puddles are (0..1) while OverrideWeatherSurfaces is on.</summary>
         [ValueRange(0f, 1f)]
         [System.ComponentModel.Description("How full the rain-filled puddles are (0-1) while Override Weather Surfaces is on.")]
+        [LocalSetting]
         public float OverridePuddleFill { get; set; } = 1f;
 
         /// <summary>How much snow lies on the open ground (0..1) while OverrideWeatherSurfaces is on.</summary>
         [ValueRange(0f, 1f)]
         [System.ComponentModel.Description("How much snow lies on the open ground (0-1) while Override Weather Surfaces is on.")]
+        [LocalSetting]
         public float OverrideSnowCover { get; set; } = 0f;
 
         /// <summary>How frozen the lakes and rivers are (0..1, every WaterBody.Ice) while OverrideWeatherSurfaces is on.</summary>
         [ValueRange(0f, 1f)]
         [System.ComponentModel.Description("How frozen the lakes and rivers are (0-1) while Override Weather Surfaces is on.")]
+        [LocalSetting]
         public float OverrideIce { get; set; } = 0f;
 
         [Category("Editor")]
         [System.ComponentModel.Description("Shows the editor's grid in the scene view.")]
+        [LocalSetting]
         public bool ShowGrid { get; set; } = true;
 
         /// <summary>Markers systems draw in the scene view whatever is selected (Systems.Gizmos).</summary>
         [System.ComponentModel.Description("Shows the markers systems draw in the scene view whatever is selected (NPC places, ways and the like).")]
+        [LocalSetting]
         public bool ShowSystemGizmos { get; set; } = true;
 
         [Category("Debug")]
         [System.ComponentModel.Description("Replaces the picture with a debug view: shadow cascades, shadow factor, contact shadows, depth, decoration control, heights, radiance cascades, sky visibility, motion vectors, the upscaler's reactive mask or mesh blending's weight. Debug key F6 steps through them.")]
+        [LocalSetting]
         public DebugVizMode DebugVisualizationMode { get; set; } = DebugVizMode.Off;
 
         [ValueRange(0, 4)]
         [System.ComponentModel.Description("With Debug Visualization Mode RCDebug: 0 = off, 1 = tile lookup, 2 = radiance per level, 3 = constant bypass, 4 = raw pool readback.")]
+        [LocalSetting]
         public int RCDebugSubMode { get; set; } = 1;
 
         [System.ComponentModel.Description("Draws every mesh as wireframe. Debug key F8.")]
+        [LocalSetting]
         public bool Wireframe { get; set; } = false;
 
         /// <summary>The view-projection culling keeps while FreezeFrustum is on: state, not a setting, so not in the panel.</summary>

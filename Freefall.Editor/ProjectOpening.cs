@@ -105,6 +105,8 @@ namespace Freefall.Editor
                 await Step(0, Runs.Worker, () => Engine.OpenProject(path, Report));
                 Rename(Engine.Project.Name);
                 await OnMain("Recent projects", () => RecentProjects.Add(Engine.Project.Name, Engine.Project.RootDirectory));
+                // The project's engine settings over the editor's own, before anything of the project is made with them
+                await OnMain("Project settings", () => ProjectSettings.OpenInEditor());
 
                 await StepAsync(1, () => AssetDatabase.ImportAllAsync((detail, fraction) =>
                 {
