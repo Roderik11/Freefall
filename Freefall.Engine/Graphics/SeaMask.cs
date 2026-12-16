@@ -59,6 +59,45 @@ namespace Freefall.Graphics
             public double Milliseconds;     // the flood
             public uint[]? Reach;           // where the sea's quadtree finds sea, coarse (OceanQuadtree.BuildReach); built with it
             public float[]? Open;           // how much open sea lies round each place, OpenTexels² (MeasureOpen); built with it
+            public float[]? Shallowest;     // the shallowest sea a wave could break in, SurfTexels² (MeasureSurf); built with it
+        }
+
+        /// <summary>Texels a side of <see cref="Result.Shallowest"/>: 62.5 m at 16 km.</summary>
+        public const int SurfTexels = 256;
+
+        /// <summary>The least depth the surf stands in (m): ShoreAt's first test in the surf's spawn, ocean_surf.hlsli
+        /// SURF_FOAM_END.x. Shallower water is the swash, up the beach.</summary>
+        public const float SurfFoamStart = 0.3f;
+
+        /// <summary>
+        /// Where the surf could stand (<see cref="Result.Shallowest"/>): per texel the shallowest of its sea cells that are at
+        /// least <see cref="SurfFoamStart"/> deep, in metres; +∞ where it has none (land, deep sea, a lake bed or a hall below
+        /// sea level that the sea does not reach). What tells the surf's lips and its spray whether any of it can be near the
+        /// camera (OceanRenderer.SurfNear): a texel whose shallowest sea is too deep for any wave to break has none. The
+        /// worker that built the mask, before it is handed out; the heights it was built from.
+        /// </summary>
+        public static void MeasureSurf(Result mask, Assets.TerrainPages heights, float seaLevel01, float maxHeight)
+        {
+            int size = mask.Size, n = SurfTexels;
+            if (size < 2 || mask.Cells.Length < size * size || heights.Resolution < 2) return;
+            int step = Math.Max(1, (heights.Resolution - 1) / (size - 1));     // as Build took the heights
+            var shallowest = new float[n * n];
+            Array.Fill(shallowest, float.PositiveInfinity);
+            var column = new int[size];
+            for (int i = 0; i < size; i++) column[i] = Math.Min(n - 1, i * n / (size - 1));
+            for (int j = 0; j < size; j++)
+            {
+                int row = j * size, texelRow = column[j] * n;
+                for (int i = 0; i < size; i++)
+                {
+                    if (mask.Cells[row + i] < 128) continue;
+                    float depth = (seaLevel01 - heights.Sample01(i * step, j * step)) * maxHeight;
+                    if (depth < SurfFoamStart) continue;
+                    ref float least = ref shallowest[texelRow + column[i]];
+                    if (depth < least) least = depth;
+                }
+            }
+            mask.Shallowest = shallowest;
         }
 
         /// <summary>Texels a side of the open sea round a place (<see cref="Result.Open"/>): 125 m at 16 km.</summary>

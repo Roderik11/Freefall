@@ -125,7 +125,8 @@ float WakeFoamAt(OceanData ocean, float2 xz)
 // (C# SeaMask: flooded from the terrain's border, reaching a little up the beaches). Enclosed low ground, a lake bed
 // deeper than the sea or a hall under a hill, gets no sea. Past the terrain it is all sea. Every pass that draws the
 // sea asks it: the ocean's surface, the lip map and the lip pass (until 2026-11-17 only the surface did, so breaking
-// lips and their barrels stood in lakes, rivers and a moat whose beds lie below sea level)
+// lips and their barrels stood in lakes, rivers and a moat whose beds lie below sea level), and the surf's spray and
+// mist where they are born (particle_compute.hlsl spawn_surf, since 2026-12-16)
 bool OutsideSea(OceanData ocean, float2 xz)
 {
     // Up a river from where it meets the sea the water is the river's own surface (river_mouths.hlsli): cut at its

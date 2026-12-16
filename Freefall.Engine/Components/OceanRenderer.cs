@@ -356,6 +356,7 @@ namespace Freefall.Components
             private readonly byte[] _cells;
             private readonly int _size;
             private readonly float[]? _open;
+            private readonly float[]? _shallowest;
             private readonly float _originX, _originZ, _sizeX, _sizeZ;
             private readonly bool _onTerrain;
 
@@ -364,6 +365,7 @@ namespace Freefall.Components
                 _cells = mask.Cells;
                 _size = mask.Size;
                 _open = mask.Open;
+                _shallowest = mask.Shallowest;
                 _onTerrain = terrain?.Terrain != null && _size > 1 && _cells.Length >= _size * _size;
                 if (!_onTerrain) return;
                 var origin = terrain!.Transform.WorldPosition;
@@ -402,7 +404,52 @@ namespace Freefall.Components
                 float open = a + (b - a) * tz;
                 return outside > 0f ? open + (1f - open) * MathF.Min(outside / SeaMask.OpenRadius, 1f) : open;
             }
+
+            // Whether any texel of the surf's (SeaMask.MeasureSurf) within reach of a place (a box, m each way) has sea
+            // shallower than deepest. Past the terrain the border's depths carry on for SurfPastBorder m (ShoreAt clamps
+            // there and fades to the open sea, where nothing breaks)
+            public bool SurfWithin(float x, float z, float reach, float deepest)
+            {
+                if (!_onTerrain || _shallowest == null) return true;
+                float past = SurfPastBorder;
+                if (x + reach < _originX - past || x - reach > _originX + _sizeX + past ||
+                    z + reach < _originZ - past || z - reach > _originZ + _sizeZ + past) return false;
+                int n = SeaMask.SurfTexels;
+                int x0 = Math.Clamp((int)MathF.Floor((x - reach - _originX) / _sizeX * n), 0, n - 1);
+                int x1 = Math.Clamp((int)MathF.Floor((x + reach - _originX) / _sizeX * n), 0, n - 1);
+                int z0 = Math.Clamp((int)MathF.Floor((z - reach - _originZ) / _sizeZ * n), 0, n - 1);
+                int z1 = Math.Clamp((int)MathF.Floor((z + reach - _originZ) / _sizeZ * n), 0, n - 1);
+                for (int j = z0; j <= z1; j++)
+                for (int i = x0; i <= x1; i++)
+                    if (_shallowest[j * n + i] < deepest) return true;
+                return false;
+            }
         }
+
+        // How far past the terrain's border the surf can stand: ShoreAt (ocean_surf.hlsli) carries the border's depths
+        // outward and fades to the open sea over 150 m
+        private const float SurfPastBorder = 150f;
+
+        // The deepest water a wave can break in, for SurfNear: a breaker stands where its height is above 0.55 of the depth
+        // (ocean_surf.hlsli SurfBreaking), so 30 m takes a wave over 16 m high; and no shallower than where the shore
+        // starts to hold the waves back (ShoreDepth), beyond which they are the open sea's
+        private float SurfDeepest => MathF.Max(ShoreDepth, 30f);
+
+        /// <summary>
+        /// Whether the surf could break anywhere within <paramref name="reach"/> m of a place (a box, each way in x and z):
+        /// sea there that the open sea reaches (its sea mask: never a lake bed or a hall below sea level) and shallow
+        /// enough for a wave to break. Inland and out at sea it cannot, and the lips (their map and pass) and the Surf
+        /// emitters' spawn rest. Before the first mask: everywhere. Any thread.
+        /// </summary>
+        public bool SurfNear(Vector3 at, float reach)
+            => Engine.Settings.DisableSeaMask || SeaCells is not { } places || places.SurfWithin(at.X, at.Z, reach, SurfDeepest);
+
+        /// <summary>
+        /// <see cref="SurfNear"/> of the ocean drawn this tick or the last (read before this tick's Draw, as the particles'
+        /// emission is); false while none is, as no surf is spawned then.
+        /// </summary>
+        internal static bool SurfNearDrawn(Vector3 at, float reach)
+            => _drawn != null && _drawn._drawnTick >= Engine.TickCount - 1 && _drawn.SurfNear(at, reach);
 
         /// <summary>
         /// Whether the open sea reaches a place (its sea mask, as the ocean draws it; up a beach the mask reaches past the
@@ -728,6 +775,7 @@ namespace Freefall.Components
                     if (Volatile.Read(ref _seaMaskRequest) != request) return;
                     mask.Reach = OceanQuadtree.BuildReach(mask);
                     SeaMask.MeasureOpen(mask, terrainMetres);
+                    SeaMask.MeasureSurf(mask, heights, seaLevel01, terrain.MaxHeight);
                     Volatile.Write(ref _builtSeaMask, mask);
                     BakeShoreWarp(warp, heights, mask);
                 }
@@ -1371,8 +1419,10 @@ namespace Freefall.Components
                 if (s == 0) { warpDirs.X = warpBands[s].Direction.X; warpDirs.Y = warpBands[s].Direction.Y; warpOmega.X = warpBands[s].Omega; }
                 else { warpDirs.Z = warpBands[s].Direction.X; warpDirs.W = warpBands[s].Direction.Y; warpOmega.Y = warpBands[s].Omega; }
             }
+            // The lips (their map and pass) only with surf that could break within the map's reach of the camera: inland
+            // and out at sea they cost 0.03 ms of GPU and 0.015 of CPU for nothing (their pass culls its patches, the map does not)
             bool lips = drawn && warpSlots != 0 && !Engine.Settings.DisableSurfLip && !Engine.Settings.DisableShoreWarp
-                        && Camera.Main != null;
+                        && Camera.Main != null && SurfNear(Camera.Main.Position, LipMap.Size * LipMap.Texel * 0.5f);
             LipsDrawn = lips;
             if (lips)
                 _lipMap.EnsureCreated(Engine.Device);

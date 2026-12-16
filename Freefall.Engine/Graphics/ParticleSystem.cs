@@ -597,6 +597,11 @@ namespace Freefall.Graphics
             uint capacity = (uint)(entry.ChunkCount * ChunkSize);
 
             float rate = e.Enabled ? MathF.Max(0f, e.EmitRate) * MathF.Max(0f, e.EmitRateScale) : 0f;
+            // Surf: its points are tried round the camera, ShapeExtents each way (particle_compute.hlsl spawn_surf), and
+            // nothing is born where no wave breaks; with no surf anywhere in that box (inland, out at sea) none are tried
+            if (rate > 0f && e.Shape == EmissionShape.Surf && Camera.Main is { } eye
+                && !Freefall.Components.OceanRenderer.SurfNearDrawn(eye.Position, MathF.Max(e.ShapeExtents.X, e.ShapeExtents.Z)))
+                rate = 0f;
             entry.Accumulator += rate * dt;
             uint emit = (uint)entry.Accumulator;
             entry.Accumulator -= emit;

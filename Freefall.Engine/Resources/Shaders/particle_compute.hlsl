@@ -393,7 +393,8 @@ void sample_shape(ParticleEmitter e, uint seed, out float3 localPos, out float3 
 // no wave breaks: no clock, no emitters along the shore. False = no candidate was used (the slot stays dead).
 // A slot tries SURF_TRIES points: the surf is a thin band of the square (a breaker's roller a few metres wide), and with
 // one try a slot was used so rarely that a 40 m breaker threw some 25 drops a second. Land and open sea fail the first,
-// cheap test; only points in the coastal water sample the waves.
+// cheap test, enclosed ground below sea level the next (OutsideSea); only points in the coastal water sample the waves.
+// With no surf anywhere in the box no slot tries at all (ParticleSystem.BuildRow, OceanRenderer.SurfNear).
 #define SURF_TRIES 16
 bool spawn_surf(ParticleEmitter e, uint seed, inout ParticleCore p)
 {
@@ -417,6 +418,10 @@ bool spawn_surf(ParticleEmitter e, uint seed, inout ParticleCore p)
         xz = CameraPosition.xz + (float2(rand01(s), rand01(s + 1u)) * 2.0 - 1.0) * e.ShapeExtents.xz;
         shore = ShoreAt(ocean, xz);
         if (shore.shoreDepth > 1e3 || shore.waterDepth < SURF_FOAM_END.x) continue;
+        // Ground below sea level is sea only where the open sea flows in (the sea mask, as the ocean draws it): until
+        // 2026-12-16 the spray and mist were born over lake beds, halls under hills and rivers' courses below sea level,
+        // at sea level in the air or under the lake's own water
+        if (OutsideSea(ocean, xz)) continue;
 
         d = SampleDisplacement(ocean, xz, ocean.DisplacementAtten, distance(CameraPosition.xz, xz), shore.waveAtten,
                                shore.shoreDepth, shore.surfUV, true, 0.0, wave);
