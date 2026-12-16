@@ -67,6 +67,7 @@ struct PlantVertexData
 {
     float3 WorldPos;
     float3 Normal;
+    uint   Part;            // PART_GREEN, PART_BLOOM or PART_SPIKE: how the pixel shader lights it (below)
     float3 Color;           // flat colour, or the tint the atlas texel is multiplied by
     float2 UV;
     uint   Textured;        // 1 = sample the parts atlas
@@ -79,6 +80,21 @@ struct PlantVertexData
     float  SwayPhase;
     float  SwayReach;
 };
+
+// How a part is lit (PS). The green (stems, leaves, fronds, grain) as the blades: the ground's normal with
+// GREEN_OWN_NORMAL of its own facing, in the plants' soft light, so a meadow's green is lit as one. A bloom on its own
+// normal, and BLOOM_SURFACE_LIGHT of its light as a plain surface's: with the ground's normal every bloom was as bright
+// as the next from any side, and in the plants' light alone (0.2 to 0.8 of the sun over a full turn away from it) its
+// own normal changed nothing one could see. A cap's normal flips on its underside; a spike's is the half of a round
+// spike that faces the eye, the same from both faces of its strips. The kind rides above the atlas index in
+// MSOutput.TextureIdx (PLANT_PART_SHIFT), so the vertex grows by nothing.
+#define PART_GREEN 0u
+#define PART_BLOOM 1u
+#define PART_SPIKE 2u
+#define PLANT_PART_SHIFT 25
+#define PLANT_PART_BITS 0x06000000u     // under PLANT_WINTER_BITS, over any bindless index
+#define GREEN_OWN_NORMAL 0.35
+#define BLOOM_SURFACE_LIGHT 0.5         // 0 = lit as the plants, 1 = as a plain surface (undersides went black)
 
 #define PLANT_MAX_GROWTH 4.0    // a thinned plant stands in for at most this many (its blooms grow by the square root: twice, not four times)
 
@@ -208,6 +224,7 @@ PlantVertexData FernVertex(DecoInstance di, DecoratorSlot slot, uint vi, float p
     p += sway * (t * t * len * 0.6);
 
     PlantVertexData o;
+    o.Part = PART_GREEN;
     o.SwayNow = sway;
     o.SwayPhase = phase;
     o.SwayReach = t * t * len * 0.6;
@@ -274,6 +291,7 @@ PlantVertexData GrainVertex(DecoInstance di, DecoratorSlot slot, uint vi, float 
     bool atlas = slot.PlantPartsIdx != 0;
 
     PlantVertexData o;
+    o.Part = PART_GREEN;
     o.UV = 0;
     o.Textured = 0;
     o.SwayNow = sway;
@@ -383,6 +401,7 @@ PlantVertexData PlantVertex(DecoInstance di, DecoratorSlot slot, uint vi, float 
     bool atlas = slot.PlantPartsIdx != 0;
 
     PlantVertexData o;
+    o.Part = PART_GREEN;
     o.UV = 0;
     o.Textured = 0;
     o.SwayNow = s.Sway;
@@ -435,7 +454,14 @@ PlantVertexData PlantVertex(DecoInstance di, DecoratorSlot slot, uint vi, float 
         float halfWidth = s.Height * (1.0 - SPIKE_FROM) * SPIKE_HALF_U / 0.98 * s.Grow;
         float3 across = strip == 0 ? float3(-s.Dir.z, 0, s.Dir.x) : s.Dir;
         o.WorldPos = StemPoint(s, t) + across * sideSign * halfWidth;
-        o.Normal = normalize(cross(across, StemTangent(s, t)));
+        // The half of a round spike that faces the eye: outward from the stem at the strip's edges, towards the eye
+        // down its middle, whichever face of the strip is seen. By each strip's own face one strip stood bright and
+        // the crossed one dim, and the cross showed
+        float3 axis = StemTangent(s, t);
+        float3 toEye = CamPos - o.WorldPos;
+        toEye -= axis * dot(toEye, axis);
+        o.Normal = normalize(across * sideSign + (dot(toEye, toEye) > 1e-6 ? normalize(toEye) : across) * 0.6);
+        o.Part = PART_SPIKE;
         o.Color = atlas ? tint : bloom.rgb * tint;
         o.UV = float2(SPIKE_U + sideSign * SPIKE_HALF_U, 0.99 - 0.98 * k);
         o.Textured = atlas ? 1 : 0;
@@ -455,7 +481,9 @@ PlantVertexData PlantVertex(DecoInstance di, DecoratorSlot slot, uint vi, float 
     float a = spin + (v == 0 ? 0.0 : float((v - 1) % CAP_SPOKES)) * (6.2831853 / CAP_SPOKES);
     float2 dir2 = float2(cos(a), sin(a));
     o.WorldPos = top + (u * dir2.x + w * dir2.y) * radius * ring + facing * radius * (0.05 * ring + 0.12 * ring * ring);
-    o.Normal = facing;
+    // The cap's own facing, its petals turned a little outward towards the rim: the head shades as a shallow dome
+    o.Normal = normalize(facing + (u * dir2.x + w * dir2.y) * 0.5 * ring);
+    o.Part = PART_BLOOM;
     o.Color = atlas ? tint : bloom.rgb * tint;
     o.UV = BLOOM_UV + float2(dir2.x, -dir2.y) * BLOOM_UV_RADIUS * ring;
     o.Textured = atlas ? 1 : 0;
@@ -631,7 +659,7 @@ void MS(
         o.TerrainNormal = p.Instance.TerrainNormal;
         o.Depth = o.Position.w;
         o.UV = pv.UV;
-        o.TextureIdx = (pv.Textured ? p.PartsIdx : 0) | (p.Instance.GroundTint & PLANT_WINTER_BITS);
+        o.TextureIdx = (pv.Textured ? p.PartsIdx : 0) | (pv.Part << PLANT_PART_SHIFT) | (p.Instance.GroundTint & PLANT_WINTER_BITS);
         // Last frame's place: the same vertex of the same plant in last frame's wind (this frame's push), moved by the
         // change of its sway (PlantVertexData.SwayReach)
         float3 swayBefore = BentSway(GrassSwayIn(p.Push, pv.SwayPhase, WindBefore()), p.BendBefore);
@@ -659,7 +687,8 @@ struct PSOutput
 PSOutput PS(MSOutput input, bool isFrontFace : SV_IsFrontFace)
 {
     float3 color = input.Color;
-    uint partsIdx = input.TextureIdx & ~PLANT_WINTER_BITS;
+    uint partsIdx = input.TextureIdx & ~(PLANT_WINTER_BITS | PLANT_PART_BITS);
+    uint part = (input.TextureIdx & PLANT_PART_BITS) >> PLANT_PART_SHIFT;
     if (partsIdx != 0)
     {
         Texture2D parts = ResourceDescriptorHeap[NonUniformResourceIndex(partsIdx)];
@@ -673,14 +702,18 @@ PSOutput PS(MSOutput input, bool isFrontFace : SV_IsFrontFace)
     // parts are small and stand up in the fall)
     color = WinterColour(color, UnpackPlantWinter(input.TextureIdx), 0.6);
 
-    // As the blades: mostly the ground's normal, some of the part's own facing; back faces flip it
-    float3 partN = normalize(input.PartNormal) * (isFrontFace ? 1.0 : -1.0);
-    float3 N = normalize(lerp(input.TerrainNormal, partN, 0.35));
+    // The green as the blades, a bloom on its own normal with a share of a plain surface's light (PART_GREEN above)
+    float3 partN = normalize(input.PartNormal);
+    if (part != PART_SPIKE && !isFrontFace) partN = -partN;
+    bool bloom = part != PART_GREEN;
+    float3 N = bloom ? partN : normalize(lerp(input.TerrainNormal, partN, GREEN_OWN_NORMAL));
 
     PSOutput output;
     output.Albedo = float4(color, 0);
     output.Normal = float4(N, 1.0);
-    output.Data = float4(0.9, 0.0, 1.0, 0.5);    // matte, no metal, ao 1, vegetation lighting
+    // matte, no metal, ao 1; lit as vegetation (0.5), a bloom part of the way to a plain surface (1). Under 0.75 the
+    // weather pass still takes it for a plant (decals_cs.hlsl)
+    output.Data = float4(0.9, 0.0, 1.0, bloom ? lerp(0.5, 0.98, BLOOM_SURFACE_LIGHT) : 0.5);
     output.Depth = input.Depth;
     output.EntityId = 2u << 30;   // class 2: vegetation (decals_cs.hlsl receivers)
     output.Displacement = float2(0, 0);
