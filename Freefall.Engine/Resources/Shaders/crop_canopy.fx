@@ -51,9 +51,10 @@ SamplerState SamplerClamp : register(s2);   // linear, clamp
 
 // The spawn's thinning (grass_compute.hlsl THIN_PLANTS_PER_SR, THIN_MIN_COS) and how far a kept plant grows to cover
 // for the dropped ones (grass_plants.fx PLANT_MAX_GROWTH, grass_blades.fx BLADE_MAX_GROWTH)
-#define THIN_PLANTS_PER_SR 20000.0
+#define THIN_PLANTS_PER_SR 40000.0
 #define THIN_MIN_COS 0.02
-#define THIN_MAX_GROWTH 16.0
+#define THIN_BLADE_COVER 3.0        // grass_blades.fx BLADE_MAX_GROWTH: blades widen by the whole growth
+#define THIN_PLANT_COVER 2.0        // sqrt of grass_plants.fx PLANT_MAX_GROWTH: heads and ears widen by its square root
 
 #define CANOPY_SINK 0.3     // m below the ground a sunken top vertex lies (CropCanopy.Sink)
 #define EDGE_TUCK 0.03      // m the edge's inner ring lies under the top's border (CropCanopy.EdgeTuck tucks it in)
@@ -134,7 +135,8 @@ float LodgedAt(float2 local, Instance inst)
 
 // How far the canopy has risen at a point of the field's ground: 0 where the plants still cover the field, 1 where
 // they show none of it. The share of plants the spawn keeps there on flat ground, times how many a kept plant covers
-// for (KeptCover: the blades' 16, the grain's and flowers' 4), times the share left by the range's end.
+// for, times the share left by the range's end. KeptCover says which kind the crop is (CropCanopy sends 16 for a crop
+// drawn as blades, 4 for grain and flowers: the caps those had until 2026-12-16); the caps themselves are the two above.
 float CanopyRise(float3 ground, Instance inst)
 {
     float3 toCam = CamPos - ground;
@@ -143,7 +145,7 @@ float CanopyRise(float3 ground, Instance inst)
     float facing = max(abs(toCam.y) / dist, THIN_MIN_COS);
     float keep = THIN_PLANTS_PER_SR * facing / max(inst.Density * distSq, 1e-6);
     float endKeep = saturate((inst.Range - dist) / (0.3 * inst.Range));
-    return 1.0 - saturate(keep * min(inst.KeptCover, THIN_MAX_GROWTH)) * endKeep;
+    return 1.0 - saturate(keep * (inst.KeptCover > 8.0 ? THIN_BLADE_COVER : THIN_PLANT_COVER)) * endKeep;
 }
 
 // A canopy vertex where the camera has it: a top vertex from below the ground up to the plants' height there, by how

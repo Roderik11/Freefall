@@ -57,6 +57,7 @@ cbuffer terrain : register(b1)
     float2 TerrainOrigin;
     float DecoRadius;       // decorators are drawn this far
     float DecoGroundTint;   // Terrain.DecorationGroundTint: 0 = off
+    float3 LightDirection;  // the way the sun's light travels (DirectionalLight.BroadcastLightParams)
 }
 
 cbuffer tiling : register(b2)
@@ -813,6 +814,7 @@ FragmentOutput PS(VertexOutput input)
     // ground stays for texture between the blades. (Before 2026-10-15 a stack of distance- and angle-dependent
     // shades made up for vegetation lit at 0.4x by a ported 1.14-for-pi; the edge of the grass was a hard line.)
     float swardLighting = 0;                // 1 = lit as vegetation (Data.a 0.5)
+    float swardSnow = 0;                    // the snow standing on it by its place's climate, 0..1 (the grain below)
     float plantCover = 1;                   // how much grows here (below); without decorator data: as if everywhere
     if (DecoTintIdx != 0 && DecoControlMapIdx != 0)
         plantCover = 0;
@@ -848,8 +850,8 @@ FragmentOutput PS(VertexOutput input)
         if (plantCover > 0.01)
         {
             float winter;
-            SnowCoverAt(SceneClimateMap, SceneClimateRect, SceneClimateNow, sampHeightFilter, input.WorldPos.xyz, 0.0,
-                        false, winter);
+            swardSnow = SnowCoverAt(SceneClimateMap, SceneClimateRect, SceneClimateNow, sampHeightFilter,
+                                    input.WorldPos.xyz, 0.0, false, winter);
             color.rgb = WinterColour(color.rgb, float2(PlantWither(winter, 0.5) * plantCover, 0.0), 0.0);
         }
         swardLighting = amount;
@@ -880,6 +882,46 @@ FragmentOutput PS(VertexOutput input)
     output.Data = float4(0.95, 0.0, 1.0, lerp(1.0, 0.5, swardLighting)); // matte, metal 0, ao 1, lit: PBR .. vegetation
     // Write height-offset depth: view-independent bias for consistent SSS shadows.
     float depthHeight = blendedHeight * 0.05;
+    // The sward's grain: past the plants, ground under grass gets a height of its own per pixel in the depth, and the
+    // screen-space shadows marching over it shade the far meadow as the blades in front shade themselves, so the
+    // plants' end does not show as smooth ground behind rough (2026-12-16; scattering_and_culling.md 17).
+    #define SWARD_GRAIN 8.0             // the grain's height range, in climbs of a sun ray per pixel (below)
+    #define SWARD_GRAIN_MIN 0.04        // metres
+    #define SWARD_GRAIN_MAX 0.8
+    if (swardLighting > 0.01 && farBlend > 0)
+    {
+        // Fixed to the ground, not the screen: cells of the world the size of a pixel's width there (a power of two,
+        // two sizes blended), so the grain stays on the hill when the camera moves
+        float2 wp = input.WorldPos.xz;
+        float footprint = max(min(length(ddx(wp)), length(ddy(wp))), 0.02);     // a pixel's width on the ground, metres
+        float lod = log2(footprint);
+        float cell = exp2(floor(lod));
+        float2 pixelNoises;
+        [unroll] for (int ni = 0; ni < 2; ni++)
+        {
+            uint2 c = uint2(int2(floor(wp / (cell * (ni + 1)))) + 1048576);
+            uint hsh = c.x * 1597334677u ^ c.y * 3812015801u;
+            hsh ^= hsh >> 16; hsh *= 0x7feb352du; hsh ^= hsh >> 15; hsh *= 0x846ca68bu; hsh ^= hsh >> 16;
+            pixelNoises[ni] = float(hsh & 0xFFFFu) / 65535.0;
+        }
+        float pixelNoise = lerp(pixelNoises.x, pixelNoises.y, frac(lod));
+        // A height h above the surface is seen at the same pixel h / cos(view, normal) nearer along the view ray: at a
+        // grazing 4 degrees that is 14 h. Written as plain depth (as the first trials were) 0.3 m of height is a
+        // fraction of what one pixel up the slope already differs by, and no ray to the sun ever meets it.
+        float3 toEye = normalize(CameraPos - input.WorldPos);
+        float facing = max(dot(faceNormal, toEye), 0.03);
+        // How tall the grain is: by how much height a ray to the sun gains while it crosses one pixel of the screen.
+        // A pixel is shadowed when a neighbour along that ray stands higher than the ray has climbed, so grain of one
+        // fixed height is black with the sun to the side (the ray climbs 2 cm a pixel) and faint looking into the sun
+        // (8 cm a pixel and more).
+        float3 toSun = -normalize(LightDirection);
+        float climb = footprint * saturate(dot(faceNormal, toSun)) / max(length(cross(toSun, toEye)), 0.05);
+        float grain = clamp(climb * SWARD_GRAIN, SWARD_GRAIN_MIN, SWARD_GRAIN_MAX);
+        // Snow lies smooth over the grass: the grain goes as the place's standing snow comes (a fresh fall on a warm
+        // land is not known here, only to the weather pass)
+        grain *= 1.0 - smoothstep(0.05, 0.5, swardSnow);
+        depthHeight += swardLighting * farBlend * (pixelNoise - 0.5) * min(grain / facing, viewDist * 0.02);
+    }
     output.Depth = input.Depth - depthHeight;
 
     // Debug mode 5: Decoration control map overlay

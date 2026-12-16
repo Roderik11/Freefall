@@ -18,7 +18,9 @@
 #define MAX_GROUP_BLADES 21     // 64 vertices / 3 (one-segment blades)
 #define MAX_GROUP_CLUMPS 8      // a group's run of blades spans at most this many clumps (PackClass)
 #define MAX_BLADES 28
-#define BLADE_MAX_GROWTH 16.0   // a thinned clump stands in for at most this many
+#define BLADE_MAX_GROWTH 3.0    // a thinned clump stands in for at most this many. At 16 a survivor was a metre-wide fan of single
+                                // triangles 13-26 cm across and no taller than before: flat smears on a far slope, spikes on a lawn
+                                // nearer (user, 2026-12-16); past the cap the plants get sparse and the sward carries the green
 
 // Segments per blade: the clump's distance picks how smooth the bend is; from 25 m a blade is one leaning triangle
 uint SegmentsAt(float dist)

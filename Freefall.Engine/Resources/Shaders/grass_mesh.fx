@@ -237,7 +237,10 @@ PSOutput PS(VSOutput input)
 
     output.Albedo = float4(baseColor, 0);
     output.Normal = float4(N, 1.0);
-    output.Data = float4(0.85, 0.0, 1.0, 0.5); // roughness, metallic, ao, vegetation lighting flag
+    // Lit as what it is: an alpha-tested mesh is a plant (vegetation lighting, wrapped and without specular), an opaque
+    // one is a stone or a stick and is lit as the ground it lies on. Lit as plants, stones stood out brighter than
+    // the ground round them in low light (2026-12-16)
+    output.Data = float4(0.85, 0.0, 1.0, slot.AlphaClip != 0 ? 0.5 : 1.0); // roughness, metallic, ao, lighting
     output.Depth = input.Depth;
     output.EntityId = 2u << 30;   // class 2: vegetation (decals_cs.hlsl receivers)
 

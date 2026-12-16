@@ -301,8 +301,10 @@ struct DecoInstance
 #define MAX_BANDS      4
 
 // Distance thinning of the procedural plants (CS_SpawnInstances): how many of one variant's plants a steradian of view
-// holds before they thin out, and the flattest view of the ground counted (a grazing view would keep next to nothing)
-#define THIN_PLANTS_PER_SR 20000.0
+// holds before they thin out, and the flattest view of the ground counted (a grazing view would keep next to nothing).
+// 20000 until 2026-12-16: a kept clump then covered for up to 16 dropped ones; with the cap at 3 (grass_blades.fx
+// BLADE_MAX_GROWTH) the mid-ground needs the plants themselves. crop_canopy.fx mirrors the number
+#define THIN_PLANTS_PER_SR 40000.0
 #define THIN_MIN_COS 0.02
 
 // ─── Distance bands (DecoratorVariant.Bands) ──────────────────────────────

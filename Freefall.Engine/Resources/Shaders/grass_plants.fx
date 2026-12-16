@@ -72,7 +72,7 @@ struct PlantVertexData
     uint   Textured;        // 1 = sample the parts atlas
 };
 
-#define PLANT_MAX_GROWTH 16.0   // a thinned plant stands in for at most this many
+#define PLANT_MAX_GROWTH 4.0    // a thinned plant stands in for at most this many (its blooms grow by the square root: twice, not four times)
 
 struct Stem
 {
