@@ -55,16 +55,45 @@ float3 GroundShapeTint(float shape, float growing)
     return tint;
 }
 
-// Per-instance ground tint as DecoInstance carries it: three 10-bit channels over 0..2
+// Per-instance ground tint as DecoInstance carries it: three 9-bit channels over 0..2. The five bits above them hold
+// what winter has done to the plant (grass_compute.hlsl PlantWinterAt): how far it has withered in 3 bits and how much
+// frost sits on it in 2. Few levels, so the spawn rounds each plant up or down by `dither` (0..1, the plant's own): a
+// meadow's mix of plants carries the gradient
+uint PackGroundTint(float3 tint, float wither, float frost, float dither)
+{
+    uint3 q = (uint3)round(saturate(tint * 0.5) * 511.0);
+    uint w = (uint)min(floor(saturate(wither) * 7.0 + dither), 7.0);
+    uint f = (uint)min(floor(saturate(frost) * 3.0 + frac(dither * 7.13)), 3.0);
+    return q.x | (q.y << 9) | (q.z << 18) | (w << 27) | (f << 30);
+}
+
 uint PackGroundTint(float3 tint)
 {
-    uint3 q = (uint3)round(saturate(tint * 0.5) * 1023.0);
-    return q.x | (q.y << 10) | (q.z << 20);
+    return PackGroundTint(tint, 0.0, 0.0, 0.0);
 }
 
 float3 UnpackGroundTint(uint packed)
 {
-    return float3(packed & 1023, (packed >> 10) & 1023, (packed >> 20) & 1023) * (2.0 / 1023.0);
+    return float3(packed & 511, (packed >> 9) & 511, (packed >> 18) & 511) * (2.0 / 511.0);
+}
+
+// The plant's winter: x how far it has withered, y how much frost sits on it, both 0..1
+#define PLANT_WINTER_BITS 0xF8000000u
+float2 UnpackPlantWinter(uint packed)
+{
+    return float2(float((packed >> 27) & 7) / 7.0, float(packed >> 30) / 3.0);
+}
+
+// A plant's colour in winter. Withered, it keeps its light and dark and loses its green to a muted straw, a little
+// paler than it was alive (a golden straw read as a wheat field: scattering_and_culling.md 10.6). Frost and snow sit on
+// its upper part first (`up` 0 at the root .. 1 at the tip) and never whiten it whole: a stalk in the snow stays a stalk
+float3 WinterColour(float3 colour, float2 winter, float up)
+{
+    float lum = dot(colour, float3(0.2126, 0.7152, 0.0722));
+    float3 straw = lum * 1.7 * float3(1.16, 0.985, 0.69);
+    colour = lerp(colour, straw, winter.x);
+    float white = winter.y * 0.7 * smoothstep(0.15, 0.9, up);
+    return lerp(colour, float3(0.78, 0.8, 0.84), white);
 }
 
 #endif // GROUND_SHAPE_HLSLI

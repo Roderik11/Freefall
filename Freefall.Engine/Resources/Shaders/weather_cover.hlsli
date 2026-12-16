@@ -85,7 +85,7 @@ void ShelterTexels(WeatherShelter s, ShelterLevel l, SamplerState anySampler, fl
     if (any(uv < 0.0) || any(uv >= 1.0))
         return;
     // The level differs between lanes (ShelterBlend's first and second by the distance from the eye; grass_compute's
-    // SnowBurial picks level 0 or 1 per root): unmarked, AMD reads one lane's map for the whole wave
+    // PlantWinterAt picks level 0 or 1 per root): unmarked, AMD reads one lane's map for the whole wave
     Texture2D<uint> map = ResourceDescriptorHeap[NonUniformResourceIndex(l.Map)];
     uint4 v = map.GatherRed(anySampler, uv);
     shares = float4(v & 0xFFFFu) / 65535.0;

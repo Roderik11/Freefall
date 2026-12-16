@@ -161,11 +161,17 @@ void DecoCoverage(float2 terrainUV, uint decoCount, bool paged, uint sampleRow, 
             if (weight <= 0) continue;
         }
 
+        // A stamp's own weight is the share of the decorator's plants it asks for. The spawn grows coverage cubed
+        // (grass_compute.hlsl: density = coverage^3, so a soft edge thins out fast), so the weight goes into the coverage
+        // as its cube root: a rule at 0.6 grows 60 % of the plants. Taken as coverage it grew 22 %, and every biome's
+        // cover was set as if it were a share (2026-12-16)
+        float share = pow(max(stamp.Strength, 0.0), 1.0 / 3.0);
+
         if (CoverageOp(stamp) == DECO_OP_ADD)
         {
             if (stamp.Target < decoCount)
             {
-                coverage[stamp.Target] = max(coverage[stamp.Target], saturate(weight * stamp.Strength));
+                coverage[stamp.Target] = max(coverage[stamp.Target], saturate(weight * share));
                 if (weight * stamp.Strength >= 0.5 && (stamp.Rows != 0 || stamp.Target == rowSlot))
                 {
                     rowIdx = stamp.Rows;
@@ -175,7 +181,7 @@ void DecoCoverage(float2 terrainUV, uint decoCount, bool paged, uint sampleRow, 
         }
         else
         {
-            float factor = lerp(1.0, stamp.Strength, weight);
+            float factor = lerp(1.0, share, weight);
             if (stamp.Target == COVERAGE_ALL_TARGETS)
             {
                 for (uint d1 = 0; d1 < decoCount; d1++)

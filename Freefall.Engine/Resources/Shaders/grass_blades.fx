@@ -74,6 +74,7 @@ struct ClumpSetup
     float3 Up;              // between straight up and the ground's normal (SlopeBias)
     float3 TerrainNormal;
     float3 Bands[BLADE_COLOR_BANDS];    // the card's colour root → tip x HealthyColor x the variation there
+    float2 Winter;          // how far the clump has withered, how much frost sits on it (ground_shape.hlsli WinterColour)
 };
 
 // Everything about a blade but where along it a vertex sits, worked out once per blade (a thread each)
@@ -153,6 +154,7 @@ void SetupGroup(uint gtid, ProceduralPayload payload, uint segs, uint firstUnit,
                 float4 band = bands[di.SlotIdx * COLORS_PER_VARIANT + k];
                 c.Bands[k] = lerp(cRoot.rgb, band.rgb, saturate(band.a * 20.0)) * tint;
             }
+            c.Winter = UnpackPlantWinter(di.GroundTint);
         }
         gs_Clumps[gtid] = c;
     }
@@ -233,7 +235,7 @@ void MS(
 
         MSOutput o;
         o.Position = mul(float4(worldPos, 1.0), ViewProjection);
-        o.Color = color * b.Brightness * lerp(0.55, 1.0, saturate(t / 0.35));
+        o.Color = WinterColour(color * b.Brightness * lerp(0.55, 1.0, saturate(t / 0.35)), c.Winter, t);
         o.BladeNormal = normalize(faceN + side * sideSign * 0.4);
         o.TerrainNormal = c.TerrainNormal;
         o.Depth = o.Position.w;

@@ -36,6 +36,7 @@ cbuffer PushConstants : register(b3)
 #include "decoration_noise.hlsli"     // DecoEdgeWarp: the ground tint keeps the edge the spawn kernel draws
 #include "terrain_paint.hlsli"         // the layers' weights, from the paint pages
 #include "terrain_deco.hlsli"          // the top 8 decorators per metre, from the decoration pages
+#include "climate.hlsli"               // the sward withered by its place's cold, as the plants on it
 // @RenderState(RenderTargets=6)
 
 // TerrainPatchData: per-instance data written by terrain_quadtree.hlsl compute shader.
@@ -840,6 +841,17 @@ FragmentOutput PS(VertexOutput input)
         float scanDetail = clamp(dot(color.rgb, LUMA_SWARD) / max(dot(layerMean, LUMA_SWARD), 1e-4), 0.35, 2.0);
         float3 grain = SwardGrain(input.WorldPos.xz - TerrainOrigin) * lerp(1.0, scanDetail, 0.85);
         color.rgb = lerp(color.rgb, tint.rgb * plantTint * grain, amount);
+        // Withered by the place's cold as the spawn withers each plant on it (grass_compute.hlsl PlantWinterAt: the
+        // mean of its plant-by-plant turn), the sward and the scanned ground between the blades alike, as far as
+        // something grows here: cold ground the snow has not covered is not green under straw, nor past where the
+        // plants end
+        if (plantCover > 0.01)
+        {
+            float winter;
+            SnowCoverAt(SceneClimateMap, SceneClimateRect, SceneClimateNow, sampHeightFilter, input.WorldPos.xyz, 0.0,
+                        false, winter);
+            color.rgb = WinterColour(color.rgb, float2(PlantWither(winter, 0.5) * plantCover, 0.0), 0.0);
+        }
         swardLighting = amount;
     }
 

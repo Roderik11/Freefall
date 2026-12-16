@@ -72,7 +72,10 @@ namespace Freefall.Assets
 
         public DecoOp Op = DecoOp.Add;
 
-        /// <summary>Add: coverage 0..1. Multiply: the factor 0..2.</summary>
+        /// <summary>
+        /// The share of the decorator's plants. Add: how many of them grow here, 0..1 (0.6 = 60 %). Multiply: how many
+        /// of those already growing stay, 0..2.
+        /// </summary>
         [ValueRange(0f, 2f)]
         public float Weight = 1f;
 

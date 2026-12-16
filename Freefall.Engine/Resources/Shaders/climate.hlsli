@@ -17,6 +17,7 @@
 #define SNOW_STANDS_AT 0.7          // Weather.StandsAt: the cover the standing snow reaches where the map or the rectangle does not say it
 #define SNOW_LINGERS_UNDER 1000.0   // Weather.LingersUnder: metres under it down to which some of it still lies
 #define SNOW_PATCH_LEVEL 500.0      // Weather.PatchLevel: the most the patches move the freezing level (m)
+#define SNOW_DEPTH 0.5              // metres a whole cover lies deep: how far up it buries what stands in it (grass_compute.hlsl)
 
 // The freezing level at a place (world xz), m above sea level (ClimateMap.FreezingLevelAt), and the cover the snow
 // stands at there where it is cold enough (ClimateMap.StandingAt: its climates' StandingSnow)
@@ -74,18 +75,39 @@ float SnowLying(float height, float freezingLevel, float laid, float standsAt)
 }
 
 // The snow cover at a world place. uniformCover: the cover is set by hand (Settings, OverrideWeatherSurfaces) and
-// `laid` is it, everywhere
-float SnowCoverAt(uint map, float4 rect, float3 now, SamplerState linearClamp, float3 world, float laid, bool uniformCover)
+// `laid` is it, everywhere.
+// winter: how far the cold has taken what grows there, 0 (the growing season) .. 1 (frost: the grass is straw). It comes
+// on over the same SNOW_LINGERS_UNDER below the freezing level that the first snow lingers in, so a land yellows as its
+// snow patches appear, and a land frozen all year never greens. Under a cover set by hand it follows the cover
+float SnowCoverAt(uint map, float4 rect, float3 now, SamplerState linearClamp, float3 world, float laid, bool uniformCover,
+                  out float winter)
 {
     if (uniformCover)
+    {
+        winter = saturate(laid * 4.0);
         return laid;
+    }
     float standsAt;
     float level = ClimateFreezingLevel(map, rect, now, linearClamp, world.xz, standsAt);
     // The patches only where they can change anything: between whole and none
     float over = world.y - level;
     if (over > -SNOW_LINGERS_UNDER - SNOW_PATCH_LEVEL && over < SNOW_STANDS_OVER + SNOW_PATCH_LEVEL)
         level += SnowPatches(world.xz);
+    winter = smoothstep(-SNOW_LINGERS_UNDER, 0.0, world.y - level);
     return SnowLying(world.y, level, laid, standsAt);
+}
+
+float SnowCoverAt(uint map, float4 rect, float3 now, SamplerState linearClamp, float3 world, float laid, bool uniformCover)
+{
+    float winter;
+    return SnowCoverAt(map, rect, now, linearClamp, world, laid, uniformCover, winter);
+}
+
+// How far one plant has withered in a place's winter (SnowCoverAt's): they turn one by one as it comes on, each by its
+// own `vary` (0..1). 0.5 is the mean of them, for the ground under the plants (gputerrain.fx)
+float PlantWither(float winter, float vary)
+{
+    return smoothstep(0.0, 1.0, saturate(winter * 1.5 - 0.5 * vary));
 }
 
 #endif

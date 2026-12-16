@@ -569,7 +569,9 @@ struct MSOutput
     nointerpolation float3 TerrainNormal : TEXCOORD0;
     float  Depth       : TEXCOORD1;
     float2 UV          : TEXCOORD2;
-    nointerpolation uint TextureIdx : TEXCOORD3;   // parts atlas, 0 = flat colour
+    // Parts atlas in the low 27 bits, 0 = flat colour; above them the plant's winter as its ground tint packs it
+    // (ground_shape.hlsli UnpackPlantWinter), here so the vertex grows by nothing (the pass costs by mesh group size)
+    nointerpolation uint TextureIdx : TEXCOORD3;
     float2 Motion      : TEXCOORD4;     // last frame's UV minus this frame's (common.fx MotionOfVertex)
 };
 
@@ -606,7 +608,7 @@ void MS(
         o.TerrainNormal = p.Instance.TerrainNormal;
         o.Depth = o.Position.w;
         o.UV = pv.UV;
-        o.TextureIdx = pv.Textured ? p.PartsIdx : 0;
+        o.TextureIdx = (pv.Textured ? p.PartsIdx : 0) | (p.Instance.GroundTint & PLANT_WINTER_BITS);
         // Last frame's place: the same vertex of the same plant in last frame's wind (this frame's push)
         PlantVertexData before = PlantVertex(p.Instance, slots[p.Instance.SlotIdx], plantVertex, p.Dist, p.Push, p.BendBefore, WindBefore());
         o.Motion = MotionOfVertex(pv.WorldPos, before.WorldPos);
@@ -633,15 +635,19 @@ struct PSOutput
 PSOutput PS(MSOutput input, bool isFrontFace : SV_IsFrontFace)
 {
     float3 color = input.Color;
-    if (input.TextureIdx != 0)
+    uint partsIdx = input.TextureIdx & ~PLANT_WINTER_BITS;
+    if (partsIdx != 0)
     {
-        Texture2D parts = ResourceDescriptorHeap[NonUniformResourceIndex(input.TextureIdx)];
+        Texture2D parts = ResourceDescriptorHeap[NonUniformResourceIndex(partsIdx)];
         // Half a mip sharper and a fixed cutoff: a lower cutoff with distance (as the cards) filled the gaps between
         // a fern's pinnae, and the fronds read as broad smooth leaves
         float4 texel = parts.SampleBias(ClampSampler, input.UV, -0.5);
         clip(texel.a - 0.5);
         color *= texel.rgb;
     }
+    // Winter after the atlas: a dead bloom or frond is straw whatever colour it was. Frost on all of it alike (the
+    // parts are small and stand up in the fall)
+    color = WinterColour(color, UnpackPlantWinter(input.TextureIdx), 0.6);
 
     // As the blades: mostly the ground's normal, some of the part's own facing; back faces flip it
     float3 partN = normalize(input.PartNormal) * (isFrontFace ? 1.0 : -1.0);

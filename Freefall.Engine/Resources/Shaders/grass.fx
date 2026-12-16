@@ -129,7 +129,7 @@ struct MSOutput
     nointerpolation uint TextureOverride  : TEXCOORD4;
     float  HeightFrac : TEXCOORD5;
     nointerpolation float InstanceSeed : TEXCOORD7;
-    nointerpolation uint SlotIdx : TEXCOORD8;
+    nointerpolation uint SlotIdx : TEXCOORD8;         // the slot, and above it (PLANT_WINTER_BITS) the plant's winter
     nointerpolation float FadeFactor : TEXCOORD9;
     nointerpolation float3 Variation : TEXCOORD10;    // at the card's root: GroundVariation (common.fx) x the ground tint (spawn)
     float2 Motion : TEXCOORD11;                       // last frame's UV minus this frame's (common.fx MotionOfVertex)
@@ -254,7 +254,7 @@ void MS(
     o.TextureOverride = slot.TextureIdx;
     o.HeightFrac = saturate(lp.y);
     o.InstanceSeed = di.InstanceSeed;
-    o.SlotIdx = di.SlotIdx;
+    o.SlotIdx = di.SlotIdx | (di.GroundTint & PLANT_WINTER_BITS);   // the plant's winter above the slot (ground_shape.hlsli)
     o.FadeFactor = di.FadeFactor;
     o.Variation = GroundVariation(di.Position.xz) * UnpackGroundTint(di.GroundTint);
     verts[gtid] = o;
@@ -308,8 +308,9 @@ PSOutput PS(MSOutput input)
 
         // Apply decorator color tint
         StructuredBuffer<DecoratorSlot> psSlots = ResourceDescriptorHeap[DecoratorSlotsIdx];
-        DecoratorSlot psSlot = psSlots[input.SlotIdx];
+        DecoratorSlot psSlot = psSlots[input.SlotIdx & ~PLANT_WINTER_BITS];
         variedBase *= psSlot.HealthyColor * input.Variation;
+        variedBase = WinterColour(variedBase, UnpackPlantWinter(input.SlotIdx), input.HeightFrac);
 
         output.Albedo = float4(variedBase, 0);
         output.Normal = float4(normalize(input.Normal), 1.0); // terrain normal

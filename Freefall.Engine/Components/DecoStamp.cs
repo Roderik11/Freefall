@@ -6,9 +6,9 @@ namespace Freefall.Components
 {
     public enum DecoOp
     {
-        /// <summary>Give the decorator at least Weight coverage here (0..1).</summary>
+        /// <summary>Grow at least the share Weight of the decorator's plants here (0..1).</summary>
         Add,
-        /// <summary>Scale existing coverage by Weight: 0 = clear, 1 = no change, above 1 = boost.</summary>
+        /// <summary>Scale the plants growing here by Weight: 0 = clear, 0.5 = half of them, 1 = no change, above 1 = boost.</summary>
         Multiply,
     }
 
@@ -30,7 +30,10 @@ namespace Freefall.Components
 
         public DecoOp Op = DecoOp.Multiply;
 
-        /// <summary>Add: coverage 0..1. Multiply: 0 = fully suppress, 1 = no change, above 1 = boost.</summary>
+        /// <summary>
+        /// The share of the decorator's plants. Add: how many of them grow here, 0..1 (0.6 = 60 %). Multiply: how many
+        /// of those already growing stay, 0 = none, 1 = no change, above 1 = boost.
+        /// </summary>
         [FormerlySerializedAs("Density")]
         [ValueRange(0f, 2f)]
         public float Weight = 0f;

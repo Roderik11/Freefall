@@ -367,16 +367,31 @@ SamplerState ClampSampler  : register(s2);
 
 // ─── Snow ──────────────────────────────────────────────────────────────────
 
-// How much of a plant's height the snow lying at its root buries, 0..1 (`vary` 0..1: this plant's own share, so they
-// do not all end at one line): the snow cover as far as the fall reaches the ground there (the cover map's share over
-// the root, as the ground's own snow takes it: a crown lets half through, a roof none). Grass and flowers stood
-// coloured in the snow out to the decoration's radius, and the white ground past it drew a line across the land (user,
-// 2026-10-23)
-float SnowBurial(float3 root, float vary)
+// What winter does to a plant at `root` (`vary` 0..1: this plant's own share, so they do not all end at one line).
+//   Depth  the metres of snow it stands in: the snow cover as far as the fall reaches the ground there (the cover map's
+//          share over the root, as the ground's own snow takes it: a crown lets half through, a roof none), SNOW_DEPTH
+//          deep where it is whole. Whatever is shorter is gone, whatever is taller stands that much out of it. Grass and
+//          flowers stood coloured in the snow out to the decoration's radius, and the white ground past it drew a line
+//          across the land (user, 2026-10-23). Until 2026-12-16 it was a share of each plant's own height: short grass
+//          went under and a 1.6 m rush still stood half a metre tall, in summer green on white ground
+//   Wither how far the cold has taken it, 0 green .. 1 straw (climate.hlsli SnowCoverAt's winter), plants turning one by
+//          one as it comes on
+//   Frost  how much rime and snow sits on what still stands: as much as lies round it
+struct PlantWinter
 {
-    float cover = SnowCoverAt(ClimateMapIdx, ClimateRect, ClimateNow, ClampSampler, root, SnowCover, SnowUniform != 0u);
-    if (cover <= 0.0)
-        return 0.0;
+    float Depth;
+    float Wither;
+    float Frost;
+};
+
+PlantWinter PlantWinterAt(float3 root, float vary)
+{
+    PlantWinter w = (PlantWinter)0;
+    float winter;
+    float cover = SnowCoverAt(ClimateMapIdx, ClimateRect, ClimateNow, ClampSampler, root, SnowCover, SnowUniform != 0u, winter);
+    w.Wither = PlantWither(winter, vary);
+    if (cover <= 0.0 || SnowAnywhere == 0u)
+        return w;
     WeatherShelter s = (WeatherShelter)0;
     s.MinY = ShelterMinY;
     s.RangeY = ShelterRangeY;
@@ -401,7 +416,10 @@ float SnowBurial(float3 root, float vary)
         covered = WeatherBilinear(shares * step(root.y + 0.5, tops), f);
     }
     float lying = cover * (1.0 - covered);
-    return smoothstep(0.15, 0.85, lying * lerp(0.8, 1.2, vary));
+    // A thin cover lies on the ground's high spots only and has no depth yet
+    w.Depth = SNOW_DEPTH * saturate((lying - 0.1) / 0.9) * lerp(0.8, 1.2, vary);
+    w.Frost = saturate(lying * 1.4);
+    return w;
 }
 
 // ─── PCG Hash ──────────────────────────────────────────────────────────────
@@ -959,13 +977,17 @@ void CS_SpawnInstances(uint3 gid : SV_GroupID, uint3 gtid3 : SV_GroupThreadID)
             di.InstanceSeed = instanceSeedVal;
             di.Mode = mode;
 
-            // Under the snow: as much shorter as it buries them, gone once it nearly does. Not the meshes: stones and
-            // bushes stand out of it
-            if (mode != MODE_MESH && SnowAnywhere != 0u)
+            // Winter (PlantWinterAt): what the snow is deeper than is gone, what is taller stands that much out of it,
+            // withered and frosted as its place's cold has it (ground_shape.hlsli WinterColour, by each plant shader).
+            // Flowers die back: most are gone once withered, the rest stand as dead stalks. Not the meshes: stones and
+            // bushes stand out of the snow as they are
+            if (mode != MODE_MESH)
             {
-                float buried = SnowBurial(instancePos, frac(instanceSeedVal * 7.31));
-                if (buried > 0.92) continue;
-                di.Scale.y *= 1.0 - buried;
+                PlantWinter winter = PlantWinterAt(instancePos, frac(instanceSeedVal * 7.31));
+                di.Scale.y -= winter.Depth;
+                if (di.Scale.y < 0.03) continue;
+                if ((mode == MODE_FLOWERS || mode == MODE_SPIKES) && frac(instanceSeedVal * 3.77) < winter.Wither * 0.85) continue;
+                di.GroundTint = PackGroundTint(groundTint, winter.Wither, winter.Frost, frac(instanceSeedVal * 11.9));
             }
 
             if (mode == MODE_MESH)
