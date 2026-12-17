@@ -63,6 +63,18 @@ namespace Freefall.Graphics
         /// <summary>The clouds this frame: on in the settings and given by a sky.</summary>
         public static bool Active => Engine.Settings.VolumetricClouds && Settings.Enabled;
 
+        /// <summary>
+        /// How dense the cloud is the camera is in, 0 (clear air) to 1, as the GPU found it a few frames ago with the
+        /// weather at the camera (CSPrecipitationProbe); 0 without volumetric clouds. Flying through one can be felt.
+        /// </summary>
+        public static float AtCamera { get; internal set; }
+
+        /// <summary>The same over the 60 m round the camera: rises before it is inside, and where wisps hang about a cloud's edge.</summary>
+        public static float RoundCamera { get; internal set; }
+
+        /// <summary>How much of the sun's (or moon's) light the clouds keep from the camera, 0 (full sun) to 1. The same readback.</summary>
+        public static float ShadeAtCamera { get; internal set; }
+
         [StructLayout(LayoutKind.Sequential, Pack = 4)]
         private struct GpuLevel
         {

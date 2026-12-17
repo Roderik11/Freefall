@@ -511,13 +511,20 @@ namespace Freefall.Graphics
             {
                 int slot = Engine.FrameIndex % FrameCount;
                 if (_written[slot] && _readback[slot] != null)
-                    _column = *_readback[slot]!.ReadPtr<Vector4>();
+                {
+                    var found = _readback[slot]!.ReadPtr<Vector4>();
+                    _column = found[0];
+                    Clouds.AtCamera = Math.Clamp(found[1].X, 0f, 1f);
+                    Clouds.RoundCamera = Math.Clamp(found[1].Y, 0f, 1f);
+                    Clouds.ShadeAtCamera = Math.Clamp(found[1].Z, 0f, 1f);
+                }
                 target = _column.X;
                 _targetHail = _column.Y;
             }
             else
             {
                 _mapValid = false;
+                Clouds.AtCamera = Clouds.RoundCamera = Clouds.ShadeAtCamera = 0f;
                 // The preset's deck as a whole: as deep as its coverage fills it, its top the layer's
                 float depth = s.Enabled ? s.Thickness * SmoothStep(0.6f, 0.95f, s.Coverage) : 0f;
                 target = DeckRate(depth, s.Base + s.Thickness, s.FreezingLevel);
@@ -693,7 +700,7 @@ namespace Freefall.Graphics
             cs.Dispatch(_kProbe, list, 1, 1, 1);
             _probe.Transition(list, ResourceStates.CopySource);
             int slot = Engine.FrameIndex % FrameCount;
-            list.CopyBufferRegion(_readback[slot]!.Native, 0, _probe.Native, 0, 16);
+            list.CopyBufferRegion(_readback[slot]!.Native, 0, _probe.Native, 0, 32);
             _written[slot] = true;
             PixMarker.End(list);
         }
@@ -714,9 +721,9 @@ namespace Freefall.Graphics
             _kMap = cs.FindKernel("CSPrecipitation");
             _kProbe = cs.FindKernel("CSPrecipitationProbe");
             _map = new RenderTexture2D(Engine.Device, MapTexels, MapTexels, Format.R16G16_Float, randomWrite: true);
-            _probe = GraphicsBuffer.CreateStructured<Vector4>(1, srv: false, uav: true);
+            _probe = GraphicsBuffer.CreateStructured<Vector4>(2, srv: false, uav: true);
             for (int i = 0; i < FrameCount; i++)
-                _readback[i] = GraphicsBuffer.CreateReadback<Vector4>(1);
+                _readback[i] = GraphicsBuffer.CreateReadback<Vector4>(2);
         }
 
         // Smooth value noise, -0.5..0.5
@@ -760,6 +767,7 @@ namespace Freefall.Graphics
                              snowCover = SnowCover, snowLaid = SnowLaid, snowAnywhere = SnowAnywhere, snowFallen = SnowFallen },
             // What the probe measured at the camera (not eased): the rate, hail, the cloud column's depth and top (m)
             column = new { rate = _column.X, hail = _column.Y, depth = _column.Z, top = _column.W },
+            cloudAtCamera = new { here = Clouds.AtCamera, around = Clouds.RoundCamera, shade = Clouds.ShadeAtCamera },
             freezingLevel = Clouds.Settings.FreezingLevel,
             bodies = BodyWeather.Describe(),    // the weather on characters and what they carry
             gust = new[] { Wind.Gust.X, Wind.Gust.Y },

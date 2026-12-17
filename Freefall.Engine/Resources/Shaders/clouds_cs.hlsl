@@ -1655,9 +1655,25 @@ void CSPrecipitationProbe(uint3 id : SV_DispatchThreadID)
     if (CloudsOn == 0)
     {
         probe[0] = 0;
+        probe[1] = 0;
         return;
     }
     CloudParams C = LoadClouds();
     Texture3D<float4> lut = ResourceDescriptorHeap[C.NoiseLut];
     probe[0] = PrecipitationAt(C, lut, 0.0, CamPos.y);
+
+    // The cloud the camera is in (Clouds.AtCamera): x the density at it, y that of the 60 m round it (its edge comes on
+    // before the camera is inside)
+    static const float3 ways[7] = { float3(0, 0, 0), float3(60, 0, 0), float3(-60, 0, 0), float3(0, 60, 0), float3(0, -60, 0), float3(0, 0, 60), float3(0, 0, -60) };
+    float around = 0.0, at = 0.0;
+    for (int i = 0; i < 7; i++)
+    {
+        float h = CamPos.y + ways[i].y;
+        float2 xz = C.CameraCloud + ways[i].xz;
+        float density = CloudErode(C, lut, CloudSample(C, xz, h, 0.0, CloudWrap), xz, h, 0.0);
+        if (i == 0) at = density;
+        around += density / 7.0;
+    }
+    // z: how much of the sun the clouds keep from it (Clouds.ShadeAtCamera)
+    probe[1] = float4(at, around, 1.0 - exp(-CloudShadowDepth(C, 0.0, C.LightDir, CloudWrap)), 0.0);
 }

@@ -199,6 +199,10 @@ namespace Freefall.Graphics
             Transition(list, Motion.Native, ResourceStates.UnorderedAccess, ResourceStates.NonPixelShaderResource);
             _motionState = ResourceStates.NonPixelShaderResource;
 
+            // Where the picture is bent, its motion is that of what it shows there
+            if (TemporalUpscaling || Engine.Settings.DebugVisualizationMode == DebugVizMode.Motion)
+                _distortion.BendMotion(list, camera, Motion, CompositeSnapshot!, Depth, _upscalerReset);
+
             _prevMotionVP = currentVP;
             _prevMotionCameraPos = position;
             _prevMotionWind = _motionWind;
@@ -236,6 +240,11 @@ namespace Freefall.Graphics
         public RenderTexture2D Composite = null!;     // HDR intermediate (R16G16B16A16_Float), the render size
         public RenderTexture2D LdrOutput = null!;     // Final tonemapped output (R8G8B8A8_UNorm), the display size
         public RenderTexture2D? CompositeSnapshot;
+
+        // What bends the picture behind it, at the end of the forward pass
+        private readonly ScreenDistortion _distortion = new();
+        private readonly MotionBlur _motionBlur = new();
+        private readonly ScreenLens _screenLens = new();
 
         /// <summary>
         /// The view's size: the picture from the upscale on (bloom, tonemapper, SMAA, blit). Picks are asked and
@@ -1010,6 +1019,11 @@ namespace Freefall.Graphics
                     PixMarker.End(list);
                 }
 
+                // 4d. What passes the camera while the game holds its shutter open (MotionBlur.Exposure; shut, nothing)
+                _motionBlur.Render(list, camera, PostSource, Upscaled == null ? CompositeSnapshot : null, Motion, Depth, RenderWidth, RenderHeight);
+                // ... and what lies on the eye itself: water running off it, the wind of a very fast flight (ScreenLens; else nothing)
+                _screenLens.Render(list, camera, PostSource, Upscaled == null ? CompositeSnapshot : null);
+
                 // 5. Bloom (reads HDR Composite — now includes both deferred + forward)
                 bool bloom = BloomPyramid != null && Engine.Settings.EnableBloom;
                 if (bloom)
@@ -1032,6 +1046,9 @@ namespace Freefall.Graphics
                 // The temporal upscaler's reactive mask over the picture (DebugVizMode.Reactive)
                 if (Engine.Settings.DebugVisualizationMode == DebugVizMode.Reactive)
                     _oit.ReactiveView(list, LdrOutput, DisplayWidth, DisplayHeight);
+                // What bends the picture, over it (DebugVizMode.Distortion)
+                if (Engine.Settings.DebugVisualizationMode == DebugVizMode.Distortion)
+                    _distortion.View(list, camera, LdrOutput, Depth, DisplayWidth, DisplayHeight);
 
                 // 7. SMAA Anti-Aliasing (optional, on LDR output); a temporal upscaler anti-aliases already
                 if (Smaa != null && Engine.Settings.EnableSMAA && !TemporalUpscaling)
@@ -1972,7 +1989,7 @@ namespace Freefall.Graphics
                  CompositeSnapshot = new RenderTexture2D(Engine.Device,
                      (int)Composite.Native.Description.Width,
                      (int)Composite.Native.Description.Height,
-                     Composite.Native.Description.Format);
+                     Composite.Native.Description.Format, randomWrite: true);   // ScreenDistortion's scratch, after its readers
              }
              Transition(list, Composite.Native, ResourceStates.RenderTarget, ResourceStates.CopySource);
              Transition(list, CompositeSnapshot.Native,
@@ -2132,6 +2149,10 @@ namespace Freefall.Graphics
              Transition(list, Composite.Native, ResourceStates.RenderTarget, ResourceStates.NonPixelShaderResource);
              // Depth for PostProcess reads (and the bloom's and finalize's compute)
              Transition(list, Depth.Native, ResourceStates.DepthWrite, ShaderRead);
+
+             // 4a. The picture bent by what stands in front of it: hot air, shock waves. Over the water and the transparents,
+             //     before the rain's layers and everything that reads the finished picture. The snapshot has had its last reader
+             _distortion.Render(list, camera, Composite, CompositeSnapshot!, Depth, history: TemporalUpscaling);
 
              // 4b. The rain and snow past the near particles, over the finished forward image (before the exposure is
              //     measured and the bloom): layers in depth, cut by the linear depth, lit as the fog volume's air there
@@ -2327,6 +2348,9 @@ namespace Freefall.Graphics
             _precipitation?.Dispose();
             _underwater?.Dispose();
             _oit.Dispose();
+            _distortion.Dispose();
+            _motionBlur.Dispose();
+            _screenLens.Dispose();
             _aerialPerspective.Dispose();
             _cloudView.Dispose();
             foreach (var tracer in _pointScreenShadows) tracer?.Dispose();

@@ -832,7 +832,8 @@ namespace Freefall
         MeshSkyVisibility = 9,      // the meshes' part of it alone (SkyCapture)
         Motion = 10,                // motion_cs CSMotionView: where each pixel came from (hue = direction, brightness = up to 16 px)
         Reactive = 11,              // oit_reactive_cs CSReactiveView: how far the temporal upscaler distrusts its history (red)
-        MeshBlend = 12              // mesh_blend_cs: the mesh blending's weight painted red into the albedo (full red at a seam)
+        MeshBlend = 12,             // mesh_blend_cs: the mesh blending's weight painted red into the albedo (full red at a seam)
+        Distortion = 13             // distortion_cs CSView: where the picture is bent (hue = direction, full at 8 px)
     }
 
     /// <summary>EngineSettings.Upscaler: the temporal upscaler (UPSCALING_PLAN.md)</summary>
@@ -1348,6 +1349,27 @@ namespace Freefall
         [System.ComponentModel.Description("The transparency mode of the left half of the screen while Transparency Split is on.")]
         [LocalSetting]
         public TransparencyMode TransparencySplitLeft { get; set; } = TransparencyMode.Sorted;
+
+        /// <summary>
+        /// What particles, trails and meshes with a Distortion pass bend behind them (ScreenDistortion, distortion.hlsli):
+        /// hot air over fires, shock waves. Nothing is spent while no such thing is in view.
+        /// </summary>
+        [System.ComponentModel.Description("Hot air over fires, shock waves and other things that bend the picture behind them. Costs nothing while none is in view.")]
+        public bool ScreenDistortion { get; set; } = true;
+
+        /// <summary>
+        /// The picture smeared along what passes the camera while the game holds its shutter open (Graphics.MotionBlur):
+        /// speed in the sky. Nothing is spent while it is shut.
+        /// </summary>
+        [System.ComponentModel.Description("Motion blur where the game asks for it (flying fast close to the ground). Off, speed is never blurred.")]
+        public bool MotionBlur { get; set; } = true;
+
+        /// <summary>
+        /// What the game lays on the eye itself (Graphics.ScreenLens): water running off it after coming up out of the
+        /// water, the picture's rim drawn out by the wind of a very fast flight. Costs nothing while there is neither.
+        /// </summary>
+        [System.ComponentModel.Description("Water running off the view after coming up out of the water, and the wind of a very fast flight at its rim.")]
+        public bool ScreenLens { get; set; } = true;
 
         /// <summary>Aerial perspective: the atmosphere and its ground fog between camera and scene (Graphics.Atmosphere).</summary>
         [Category("Fog")]

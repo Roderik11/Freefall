@@ -12,8 +12,17 @@ namespace Freefall.Components
     {
         Forward,      // Renders to Composite after composition — gets fog automatically
         Transparent,  // Renders to GBuffer in transparent pass
-        Mesh          // Each particle an opaque Mesh in the G-buffer and the sun's shadows (debris: planks, stones, shards),
+        Mesh,         // Each particle an opaque Mesh in the G-buffer and the sun's shadows (debris: planks, stones, shards),
                       // tumbling: lit, shadowed and given decals as the material's meshes are (gbuffer.fx pass Particles)
+        Distortion    // Shows nothing itself and bends the picture behind it: hot air over a fire, a shock front (ScreenDistortion)
+    }
+
+    /// <summary>Render Mode Distortion: what a particle does to the picture behind it.</summary>
+    public enum ParticleDistortionShape
+    {
+        Air,          // The uneven shimmer of moving air, densest in the sprite's middle
+        Ring,         // A shock front near the sprite's edge, pushing the picture outward
+        Lens          // The whole disc bulges (or draws in, with a negative Distortion)
     }
 
     /// <summary>Where particles are spawned, relative to the emitter transform.</summary>
@@ -425,6 +434,30 @@ namespace Freefall.Components
         [Description("Depth range for soft particle fade (meters)")]
         [ValueRange(0.01f, 10f)]
         public float SoftRange = 0.5f;
+
+        [Category("Distortion")]
+        [Description("Render Mode Distortion: how far a particle moves the picture behind it, in metres at its own distance " +
+                     "(hot air over a fire 0.01, a shock front 0.2). Times the alpha of its colour, so it fades in and out as a " +
+                     "visible particle does; below 0 a Ring or Lens draws the picture in instead of pushing it out")]
+        [ValueRange(-2f, 2f)]
+        public float Distortion = 0.012f;
+
+        [Description("Render Mode Distortion: Air = the uneven shimmer of moving air; Ring = a shock front near the sprite's " +
+                     "edge (grow it with End Size); Lens = the whole disc bulges, or with a negative Distortion pulls in")]
+        public ParticleDistortionShape DistortionShape = ParticleDistortionShape.Air;
+
+        [Description("Render Mode Distortion: metres across the swirls of its moving air. The air is fixed in the world, so " +
+                     "overlapping particles make one column")]
+        [ValueRange(0.01f, 5f)]
+        public float DistortionAirSize = 0.14f;
+
+        [Description("Render Mode Distortion: how fast the swirls climb (m/s)")]
+        [ValueRange(-10f, 10f)]
+        public float DistortionRise = 0.9f;
+
+        [Description("Render Mode Distortion, Ring and Lens: how much of the push is moving air instead of a clean lens")]
+        [ValueRange(0f, 1f)]
+        public float DistortionRoughness = 0.25f;
 
         // ── Runtime overrides (not serialized, not shown) ──
         // Set by systems like EnvironmentController so the authored EmitRate / Wind stay intact in the scene file.

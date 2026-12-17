@@ -48,6 +48,7 @@ namespace Freefall.Assets
             public const string DecalEffect = "0000000000000000000000000000001b"; // decal.fx: decal materials (DecalPass applies them)
             public const string VfxVolumeEffect = "0000000000000000000000000000001c"; // vfx_volume.fx: fire, smoke and vapour as a volume in a sphere
             public const string VfxLayersEffect = "0000000000000000000000000000001d"; // vfx_layers.fx: fire, magic and smoke from layered textures on a mesh
+            public const string VfxDistortEffect = "0000000000000000000000000000001e"; // vfx_distort.fx: a mesh that bends the picture behind it
 
             // materials
             public const string DefaultMaterial = "00000000000000000000000000000020";
@@ -118,6 +119,8 @@ namespace Freefall.Assets
         public static Effect VfxVolumeEffect { get; private set; }
         /// <summary>Fire, magic and smoke from scrolled, multiplied, eroded textures on a mesh, coloured by a gradient map (vfx_layers.fx).</summary>
         public static Effect VfxLayersEffect { get; private set; }
+        /// <summary>A mesh that bends the picture behind it and shows nothing of itself: shock shells, hot air (vfx_distort.fx, ScreenDistortion).</summary>
+        public static Effect VfxDistortEffect { get; private set; }
         /// <summary>Decal materials (decal.fx): their settings; the decal pass applies them (Components.Decal).</summary>
         public static Effect DecalEffect { get; private set; }
 
@@ -243,6 +246,7 @@ namespace Freefall.Assets
             VfxEffect = new Effect("vfx");
             VfxVolumeEffect = new Effect("vfx_volume");
             VfxLayersEffect = new Effect("vfx_layers");
+            VfxDistortEffect = new Effect("vfx_distort");
             DecalEffect = new Effect("decal");
 
             DefaultMaterial = new Material(DefaultEffect);
@@ -314,6 +318,7 @@ namespace Freefall.Assets
             manager.RegisterAsset(Guids.VfxEffect, VfxEffect);
             manager.RegisterAsset(Guids.VfxVolumeEffect, VfxVolumeEffect);
             manager.RegisterAsset(Guids.VfxLayersEffect, VfxLayersEffect);
+            manager.RegisterAsset(Guids.VfxDistortEffect, VfxDistortEffect);
             manager.RegisterAsset(Guids.DecalEffect, DecalEffect);
 
             manager.RegisterAsset(Guids.DefaultMaterial, DefaultMaterial);

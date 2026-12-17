@@ -43,6 +43,7 @@ namespace Freefall.Graphics
             public Vector3 Position;   public float Width;
             public Vector4 Color;
             public uint Flags;         public Vector3 Edge;   // a blade's other edge (TRAIL_BLADE)
+            public float Distort;      public float AirSize;  public Vector2 Pad;   // how far it bends the picture (m), its swirls
         }
 
         /// <summary>Everything the system keeps per trail. The component itself only holds authored data.</summary>
@@ -59,6 +60,7 @@ namespace Freefall.Graphics
             public bool WasEmitting;
             public bool Blade;
             public bool Lit;
+            public float Distortion, DistortionAirSize;
 
             // The look, kept for when the component is gone
             public float Lifetime = 0.5f;
@@ -111,6 +113,7 @@ namespace Freefall.Graphics
         private TrailPoint[] _points = new TrailPoint[256];
         private TrailPoint[] _round = new TrailPoint[64];   // scratch for rounding a blade's points
         private int _pointCount;
+        private Vector3 _distortMin, _distortMax;           // the box round the points that bend the picture; empty = none do
 
         // GPU
         private StreamingBuffer<TrailPoint>? _buffer;
@@ -133,8 +136,8 @@ namespace Freefall.Graphics
 
         protected internal override void Initialize()
         {
-            if (Unsafe.SizeOf<TrailPoint>() != 48)
-                throw new InvalidOperationException("TrailPoint must match struct TrailPoint in trail_draw.fx (48 bytes)");
+            if (Unsafe.SizeOf<TrailPoint>() != 64)
+                throw new InvalidOperationException("TrailPoint must match struct TrailPoint in trail_draw.fx (64 bytes)");
 
             ComponentCache<TrailRenderer>.Added += OnAdded;
             ComponentCache<TrailRenderer>.Removed += OnRemoved;
@@ -190,6 +193,8 @@ namespace Freefall.Graphics
         {
             float dt = Time.Delta;
             _pointCount = 0;
+            _distortMin = new Vector3(float.MaxValue);
+            _distortMax = new Vector3(float.MinValue);
 
             for (int i = _entries.Count - 1; i >= 0; i--)
             {
@@ -223,6 +228,8 @@ namespace Freefall.Graphics
             {
                 entry.Blade = trail.BladeOffset != Vector3.Zero;
                 entry.Lit = trail.Lit;
+                entry.Distortion = MathF.Max(0f, trail.Distortion);
+                entry.DistortionAirSize = MathF.Max(0.01f, trail.DistortionAirSize);
                 entry.Lifetime = MathF.Max(0.01f, trail.Lifetime);
                 entry.StartWidth = MathF.Max(0f, trail.StartWidth);
                 entry.EndWidth = MathF.Max(0f, trail.EndWidth);
@@ -249,6 +256,7 @@ namespace Freefall.Graphics
                             Start = entry.Start, Count = entry.Count, Blade = entry.Blade, Lit = entry.Lit,
                             Lifetime = entry.Lifetime, StartWidth = entry.StartWidth, EndWidth = entry.EndWidth,
                             ColorStart = entry.ColorStart, ColorEnd = entry.ColorEnd,
+                            Distortion = entry.Distortion, DistortionAirSize = entry.DistortionAirSize,
                         };
                         _entries.Add(rest);
                         Record(rest, null, 0f);   // this frame's entries have been gone through already
@@ -341,7 +349,14 @@ namespace Freefall.Graphics
                 Color = Vector4.Lerp(entry.ColorStart, entry.ColorEnd, t) * fade,
                 Flags = (entry.Blade ? FlagBlade : 0) | (entry.Lit ? FlagLit : 0),
                 Edge = edge,
+                Distort = entry.Distortion * (1f - t) * fade,
+                AirSize = entry.DistortionAirSize,
             };
+            if (entry.Distortion > 0f)
+            {
+                _distortMin = Vector3.Min(_distortMin, Vector3.Min(position, edge));
+                _distortMax = Vector3.Max(_distortMax, Vector3.Max(position, edge));
+            }
         }
 
         /// <summary>
@@ -376,6 +391,8 @@ namespace Freefall.Graphics
                         Width = from.Width + (to.Width - from.Width) * t,
                         Color = Vector4.Lerp(from.Color, to.Color, t),
                         Flags = FlagBlade | (from.Flags & FlagLit),
+                        Distort = from.Distort + (to.Distort - from.Distort) * t,
+                        AirSize = from.AirSize,
                     };
                 }
             }
@@ -443,6 +460,22 @@ namespace Freefall.Graphics
         /// <summary>OIT pass, after the Forward pass's water.</summary>
         internal void RenderOIT(ID3D12GraphicsCommandList cmd) => Draw(cmd, RenderPass.OIT);
 
+        /// <summary>Distortion pass (ScreenDistortion): how far the trails with a Distortion bend the picture.</summary>
+        internal void RenderDistortion(ID3D12GraphicsCommandList cmd) => Draw(cmd, RenderPass.Distortion);
+
+        /// <summary>Some trail that bends the picture may be in the camera's view (the box round all of them).</summary>
+        internal bool DistortionInView(Camera camera)
+        {
+            if (_distortMin.X > _distortMax.X) return false;
+            var centre = (_distortMin + _distortMax) * 0.5f;
+            float radius = Vector3.Distance(_distortMin, _distortMax) * 0.5f + 1f;
+            Span<Vector4> planes = stackalloc Vector4[6];
+            new Frustum(camera.ViewProjection).GetPlanes(planes);
+            for (int p = 0; p < 6; p++)
+                if (Vector3.Dot(new Vector3(planes[p].X, planes[p].Y, planes[p].Z), centre) + planes[p].W > radius) return false;
+            return true;
+        }
+
         private void Draw(ID3D12GraphicsCommandList cmd, RenderPass pass)
         {
             if (_uploadedPoints < 2) return;
@@ -457,6 +490,7 @@ namespace Freefall.Graphics
 
             cmd.SetGraphicsRoot32BitConstant(0, _buffer!.SrvIndex, 0);                              // PointsIdx
             cmd.SetGraphicsRoot32BitConstant(0, BitConverter.SingleToUInt32Bits(viewHeight), 1);    // ViewHeight
+            cmd.SetGraphicsRoot32BitConstant(0, DeferredRenderer.Current?.Depth?.BindlessIndex ?? 0u, 2);   // DepthIdx
 
             // One instance per point but the last: the piece of ribbon from it to the next
             cmd.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
@@ -479,6 +513,7 @@ namespace Freefall.Graphics
         private Action<ID3D12GraphicsCommandList>? _render;
         private Action<ID3D12GraphicsCommandList>? _oitMoments;
         private Action<ID3D12GraphicsCommandList>? _oit;
+        private Action<ID3D12GraphicsCommandList>? _distortion;
 
         protected internal override void Initialize()
         {
@@ -487,6 +522,7 @@ namespace Freefall.Graphics
             _render = _trails.Render;
             _oitMoments = _trails.RenderOITMoments;
             _oit = _trails.RenderOIT;
+            _distortion = _trails.RenderDistortion;
         }
 
         public override void Update()
@@ -500,6 +536,8 @@ namespace Freefall.Graphics
                 CommandBuffer.Enqueue(RenderPass.OITMoments, _oitMoments!);
             if (OrderIndependentTransparency.Active)
                 CommandBuffer.Enqueue(RenderPass.OIT, _oit!);
+            if (Engine.Settings.ScreenDistortion && Camera.Main is { } camera && _trails.DistortionInView(camera))
+                CommandBuffer.Enqueue(RenderPass.Distortion, _distortion!);
         }
     }
 }

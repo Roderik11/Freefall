@@ -32,8 +32,9 @@ namespace Freefall.Graphics
         private const int MinPoolChunks = 64;
         private const int MaxPoolChunks = 16384;    // 4.2M particles
         private const int MaxEmitterChunks = 4096;  // 1M particles
-        private const int RenderModeCount = 2;      // = PARTICLE_MODE_COUNT (the sprite modes)
-        private const int MeshMode = 2;             // = PARTICLE_MODE_MESH
+        private const int RenderModeCount = 3;      // = PARTICLE_MODE_COUNT (the sprite modes)
+        private const int DistortMode = 2;          // = PARTICLE_MODE_DISTORT
+        private const int MeshMode = 3;             // = PARTICLE_MODE_MESH
         private const int MeshCascades = 8;         // = PARTICLE_MESH_CASCADES: room per particle in a cascade list
         private const int MeshArgsPerRow = 8;       // = PARTICLE_MESH_ARGS: the camera's DrawInstanced, then the cascades'
         private const int CoreStride = 32;          // ParticleCore
@@ -86,7 +87,8 @@ namespace Freefall.Graphics
             public uint MotionTextureIdx;  public float MotionStrength;     public uint Jets;               public float JetSpreadCos;
             public Vector3 Inherit;        public uint Places;              // its places this frame (BurstAt): first row in bits 0-23, count in 24-31
             public Vector3 MeshCenter;     public uint MeshList;            // Mesh mode: the mesh's centre / its run of the mesh lists
-            public uint MeshVertices;      public float ShrinkRate;         public uint MeshPad0;           public uint MeshPad1;
+            public uint MeshVertices;      public float ShrinkRate;         public uint DistortShape;       public float DistortAirSize;
+            public float DistortStrength;  public float DistortRise;        public float DistortRoughness;  public float DistortPad;
         }
 
         /// <summary>A burst's place this frame (ParticleEmitter.BurstAt). Must match struct BurstPlace in particle_common.hlsli.</summary>
@@ -243,6 +245,7 @@ namespace Freefall.Graphics
         private bool _prepared;
         private int _simulatedTick = -1;
         private bool _drawReady;
+        private bool _distortReady;       // the same, until the Distortion pass at the view's end
         private int _uploadedRows;
         private int _uploadedHighWater;
 
@@ -281,8 +284,8 @@ namespace Freefall.Graphics
 
         protected internal override void Initialize()
         {
-            if (Unsafe.SizeOf<EmitterRow>() != 432)
-                throw new InvalidOperationException("EmitterRow must match struct ParticleEmitter in particle_common.hlsli (432 bytes)");
+            if (Unsafe.SizeOf<EmitterRow>() != 448)
+                throw new InvalidOperationException("EmitterRow must match struct ParticleEmitter in particle_common.hlsli (448 bytes)");
 
             ComponentCache<ParticleEmitter>.Added += OnAdded;
             ComponentCache<ParticleEmitter>.Removed += OnRemoved;
@@ -770,7 +773,13 @@ namespace Freefall.Graphics
             // What the emitter leaves behind as it moves: particles that do not follow it trail back along its way
             drift += speed * (1f - follow);
 
-            int mode = mesh ? MeshMode : e.RenderMode == ParticleRenderMode.Transparent ? 1 : 0;
+            int mode = e.RenderMode switch
+            {
+                ParticleRenderMode.Mesh => MeshMode,
+                ParticleRenderMode.Distortion => DistortMode,
+                ParticleRenderMode.Transparent => 1,
+                _ => 0,
+            };
             if (!mesh) _modeCount[mode]++;
 
             row = new EmitterRow
@@ -860,6 +869,11 @@ namespace Freefall.Graphics
                 MeshCenter = entry.MeshCenter,
                 MeshVertices = mesh ? entry.MeshVertices : 0u,
                 ShrinkRate = mesh && e.MeshShrink > 0f ? 1f / MathF.Min(e.MeshShrink, 1f) : 0f,
+                DistortShape = (uint)e.DistortionShape,
+                DistortStrength = e.Distortion,
+                DistortAirSize = MathF.Max(0.01f, e.DistortionAirSize),
+                DistortRise = e.DistortionRise,
+                DistortRoughness = Math.Clamp(e.DistortionRoughness, 0f, 1f),
             };
 
             // Places whose particles may still live: the bounds take in their box (and its own place while what it let go
@@ -1021,8 +1035,41 @@ namespace Freefall.Graphics
         /// <summary>Transparent pass: cull + simulate for this view, then its Transparent-mode particles.</summary>
         internal void RenderTransparent(ID3D12GraphicsCommandList cmd)
         {
-            _drawReady = Compute(cmd, mesh: false);
+            _drawReady = _distortReady = Compute(cmd, mesh: false);
             if (_drawReady) DrawSorted(cmd, 1);
+        }
+
+        /// <summary>
+        /// A Distortion-mode emitter that may bend the camera's picture: its bounds in view, and near enough to move a pixel
+        /// by what distortion.hlsli draws at all (DISTORT_LEAST_PIXELS). Asked before the view is drawn: without one the
+        /// whole pass is left out (ScreenDistortion).
+        /// </summary>
+        internal bool DistortionInView(Camera camera)
+        {
+            if (_modeCount[DistortMode] == 0) return false;
+            Span<Vector4> planes = stackalloc Vector4[6];
+            new Frustum(camera.ViewProjection).GetPlanes(planes);
+            var eye = camera.Position;
+            float pixels = 0.5f * (DeferredRenderer.Current?.Composite?.Native.Description.Height ?? 1440f) * camera.Projection.M22;
+            for (int i = 0; i < _uploadedRows; i++)
+            {
+                ref readonly var row = ref _rows[i];
+                if (row.RenderMode != DistortMode || _entries[i].Asleep) continue;
+                float reach = MathF.Max(Vector3.Distance(row.BoundsCenter, eye) - row.BoundsRadius, 0.1f);
+                if (MathF.Abs(row.DistortStrength) * pixels / reach < 0.08f) continue;
+                bool inside = true;
+                for (int p = 0; p < 6 && inside; p++)
+                    inside = Vector3.Dot(new Vector3(planes[p].X, planes[p].Y, planes[p].Z), row.BoundsCenter) + planes[p].W <= row.BoundsRadius;
+                if (inside) return true;
+            }
+            return false;
+        }
+
+        /// <summary>Distortion pass of the same view (ScreenDistortion), after everything else of it: how far the Distortion-mode particles bend the picture.</summary>
+        internal void RenderDistortion(ID3D12GraphicsCommandList cmd)
+        {
+            if (_distortReady) Draw(cmd, DistortMode, RenderPass.Distortion);
+            _distortReady = false;
         }
 
         /// <summary>Forward pass of the same view: Forward-mode particles from the lists built above.</summary>
@@ -1366,7 +1413,8 @@ namespace Freefall.Graphics
             if (_modeCount[mode] == 0) return;
 
             var device = Engine.Device;
-            bool oit = pass != RenderPass.Transparent;
+            bool distort = pass == RenderPass.Distortion;
+            bool oit = pass != RenderPass.Transparent && !distort;
 
             // Material.Apply handles PSO, root signature, SceneConstants and the effect's own push
             // constants; the pool's buffer indices go on top.
@@ -1380,7 +1428,9 @@ namespace Freefall.Graphics
             cmd.SetGraphicsRoot32BitConstant(0, (uint)(mode * _poolSlots), 3);          // DrawListOffset
             cmd.SetGraphicsRoot32BitConstant(0, _emitters!.SrvIndex, 4);                // EmittersIdx
             cmd.SetGraphicsRoot32BitConstant(0, _chunkMap!.SrvIndex, 5);                // ChunkMapIdx
-            cmd.SetGraphicsRoot32BitConstant(0, DeferredRenderer.Current?.DepthGBuffer?.BindlessIndex ?? 0u, 6); // DepthGBufIdx
+            // DepthGBufIdx; in the Distortion pass the hardware depth, which has the water in it
+            var renderer = DeferredRenderer.Current;
+            cmd.SetGraphicsRoot32BitConstant(0, (distort ? renderer?.Depth?.BindlessIndex : renderer?.DepthGBuffer?.BindlessIndex) ?? 0u, 6);
             // Forward-mode particles that are not Lit are light sources in nits; Transparent ones an albedo the composition
             // lights, or in the OIT passes the shader (lit there like Lit Forward-mode ones, fogged there too)
             float lightScale = mode == 0 || oit ? Atmosphere.EmissiveExposure : 1f;
@@ -1413,6 +1463,7 @@ namespace Freefall.Graphics
         private Action<ID3D12GraphicsCommandList>? _forward;
         private Action<ID3D12GraphicsCommandList>? _oitMoments;
         private Action<ID3D12GraphicsCommandList>? _oit;
+        private Action<ID3D12GraphicsCommandList>? _distortion;
         private Action<ID3D12GraphicsCommandList>? _meshes;
         private Action<ID3D12GraphicsCommandList>? _meshShadows;
 
@@ -1424,6 +1475,7 @@ namespace Freefall.Graphics
             _forward = _particles.RenderForward;
             _oitMoments = _particles.RenderOITMoments;
             _oit = _particles.RenderOIT;
+            _distortion = _particles.RenderDistortion;
             _meshes = _particles.RenderMeshes;
             _meshShadows = _particles.RenderMeshShadows;
         }
@@ -1445,6 +1497,8 @@ namespace Freefall.Graphics
                 CommandBuffer.Enqueue(RenderPass.OITMoments, _oitMoments!);
             if (OrderIndependentTransparency.Active)
                 CommandBuffer.Enqueue(RenderPass.OIT, _oit!);
+            if (Engine.Settings.ScreenDistortion && Camera.Main is { } camera && _particles.DistortionInView(camera))
+                CommandBuffer.Enqueue(RenderPass.Distortion, _distortion!);
         }
     }
 }

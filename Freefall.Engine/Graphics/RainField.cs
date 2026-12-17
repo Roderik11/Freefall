@@ -311,6 +311,7 @@ namespace Freefall.Graphics
             _streakMaterial.Apply(cmd, device);
             _streakMaterial.SetPass(RenderPass.Transparent);
             cmd.SetGraphicsRoot32BitConstant(0, _drops!.SrvIndex, 0);         // DropsIdx
+            cmd.SetGraphicsRoot32BitConstant(0, BitConverter.SingleToUInt32Bits(1f / MathF.Max(Time.Delta, 1e-4f)), 1);    // PerSecondBits
             cmd.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
             cmd.ExecuteIndirect(device.DrawInstancedSignature, 1, _args!.Native, 0, null, 0);
 

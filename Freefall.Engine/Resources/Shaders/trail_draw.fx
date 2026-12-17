@@ -11,6 +11,7 @@
 #include "common.fx"
 #include "sky_common.fx"
 #include "oit.hlsli"
+#include "distortion.hlsli"
 
 SamplerState TrailWrapSampler : register(s0);      // linear wrap (the clouds' volumes, ParticleLight)
 SamplerComparisonState TrailShadowSampler : register(s3);   // less-equal: the sun's cascades, point light shadows
@@ -19,13 +20,15 @@ cbuffer PushConstants : register(b3)
 {
     uint  PointsIdx;     // DWORD 0   SRV: TrailPoint list
     float ViewHeight;    // DWORD 1   height of the target in pixels
+    uint  DepthIdx;      // DWORD 2   the hardware depth (Distortion pass)
 };
 
-struct TrailPoint          // 48 bytes = TrailSystem.TrailPoint in C#
+struct TrailPoint          // 64 bytes = TrailSystem.TrailPoint in C#
 {
     float3 Position;   float Width;
     float4 Color;
     uint   Flags;      float3 Edge;    // a blade's other edge (TRAIL_BLADE)
+    float  Distort;    float AirSize;  float2 Pad;   // Distortion pass: how far it bends the picture (m), the size of its swirls
 };
 
 #define TRAIL_FIRST 1      // far end of a trail: nothing before it
@@ -164,6 +167,80 @@ OITTargets PS_OIT(VSOutput input)
     return OITAccumulate(RibbonColor(input, true), input.Depth, input.Position.xy);
 }
 
+// ── Distortion (distortion.hlsli, ScreenDistortion.cs): the same ribbon, bending the picture behind it ──
+
+struct DistortVSOutput
+{
+    float4 Position : SV_Position;
+    float3 World    : TEXCOORD0;
+    float  Across   : TEXCOORD1;
+    float  Strength : TEXCOORD2;
+    float  Depth    : TEXCOORD3;
+    float2 Side     : TEXCOORD4;                    // across the ribbon on the screen (right, up), toward Across 1
+    nointerpolation float AirSize : TEXCOORD5;
+    nointerpolation float Blade   : TEXCOORD6;
+};
+
+DistortVSOutput VS_Distort(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
+{
+    DistortVSOutput o = (DistortVSOutput)0;
+    o.Position = float4(2.0, 2.0, 2.0, 1.0);
+    StructuredBuffer<TrailPoint> Points = ResourceDescriptorHeap[PointsIdx];
+    if ((Points[instanceID].Flags & TRAIL_LAST) != 0 || max(Points[instanceID].Distort, Points[instanceID + 1].Distort) <= 0.0)
+        return o;
+
+    float2 corner = Corners[vertexID % 6];
+    uint index = instanceID + (uint)corner.x;
+    TrailPoint p = Points[index];
+    o.Across = corner.y;
+    o.AirSize = Points[instanceID].AirSize;
+    float3 side;
+    if ((p.Flags & TRAIL_BLADE) != 0)
+    {
+        o.World = corner.y > 0.0 ? p.Position : p.Edge;
+        o.Blade = 1.0;
+        side = p.Position - p.Edge;
+    }
+    else
+    {
+        uint before = (p.Flags & TRAIL_FIRST) != 0 ? index : index - 1;
+        uint after  = (p.Flags & TRAIL_LAST)  != 0 ? index : index + 1;
+        side = cross(Points[after].Position - Points[before].Position, CamPos - p.Position);
+        if (dot(side, side) < 1e-12) side = float3(View._11, View._21, View._31);
+        side = normalize(side);
+        o.World = p.Position + side * (corner.y * 0.5 * p.Width);
+    }
+    side /= max(length(side), 1e-5);
+    o.Side = float2(dot(side, float3(View._11, View._21, View._31)), dot(side, float3(View._12, View._22, View._32)));
+    o.Position = mul(float4(o.World, 1.0), ViewProjection);
+    o.Depth = o.Position.w;
+    o.Strength = p.Distort * smoothstep(0.2, 1.0, o.Depth);
+    return o;
+}
+
+float4 PS_Distort(DistortVSOutput input) : SV_Target0
+{
+    // Like the colour: full along the middle of a ribbon, by the tip's edge of a blade's sheet; to nothing at the borders.
+    // Besides the swirls, a lens: a ribbon is a rod of denser air, a blade pushes the air ahead of its tip
+    float a = input.Across, profile, lens;
+    if (input.Blade > 0.5)
+    {
+        float t = saturate(a * 0.5 + 0.5);
+        profile = t * t * saturate((1.0 - t) * 6.0);
+        lens = -profile;
+    }
+    else
+    {
+        float edge = saturate(1.0 - a * a);
+        profile = edge * edge;
+        lens = -a * profile;
+    }
+    float amount = input.Strength * DistortBehind(DepthIdx, input.Position.xy, input.Depth, 0.3);
+    if (amount * profile * DistortPixelsPerMetre(input.Depth) < DISTORT_LEAST_PIXELS) discard;
+    float2 air = DistortAir(input.World, input.AirSize, input.AirSize * 2.0);
+    return DistortOutput((air * profile + input.Side * lens) * amount, profile * amount, input.Depth);
+}
+
 technique11 Trails
 {
     pass Forward
@@ -182,5 +259,11 @@ technique11 Trails
         SetVertexShader(CompileShader(vs_6_6, VS()));
         SetPixelShader(CompileShader(ps_6_6, PS_OIT()));
         SetRenderState(RenderTargets=2, RenderTargetFormat=OIT, Blend=OIT, DepthWrite=false);
+    }
+    pass Distortion
+    {
+        SetVertexShader(CompileShader(vs_6_6, VS_Distort()));
+        SetPixelShader(CompileShader(ps_6_6, PS_Distort()));
+        SetRenderState(RenderTargets=1, RenderTargetFormat=R16G16B16A16_Float, Blend=OIT, DepthTest=false, DepthWrite=false);
     }
 }

@@ -18,6 +18,7 @@
 #include "particle_common.hlsli"
 #include "oit.hlsli"
 #include "underwater.hlsli"
+#include "distortion.hlsli"
 
 // ────────────── Push Constants ──────────────
 
@@ -176,8 +177,10 @@ void BubbleLight(float3 position, inout VSOutput o)
 #define DRAW_SORTED   0     // the Transparent and Forward passes
 #define DRAW_COVERAGE 1     // OITMoments: only what the particle hides, no light
 #define DRAW_OIT      2     // OIT: both modes lit as Forward-mode particles
+#define DRAW_DISTORT  3     // Distortion: no light, only where it is and how strong (Color.a)
 
-VSOutput DrawVS(uint vertexID, uint instanceID, uint draw)
+// centre: the particle's place; world: this corner's; e: its emitter's row
+VSOutput DrawVS(uint vertexID, uint instanceID, uint draw, out float3 centre, out float3 world, out ParticleEmitter e)
 {
     VSOutput output = (VSOutput)0;
 
@@ -186,7 +189,7 @@ VSOutput DrawVS(uint vertexID, uint instanceID, uint draw)
 
     StructuredBuffer<uint> ChunkMap = ResourceDescriptorHeap[ChunkMapIdx];
     StructuredBuffer<ParticleEmitter> Emitters = ResourceDescriptorHeap[EmittersIdx];
-    ParticleEmitter e = Emitters[ChunkMap[slot >> PARTICLE_CHUNK_SHIFT]];
+    e = Emitters[ChunkMap[slot >> PARTICLE_CHUNK_SHIFT]];
 
     StructuredBuffer<ParticleCore> Cores = ResourceDescriptorHeap[ParticleCoreIdx];
     StructuredBuffer<ParticleVisual> Visuals = ResourceDescriptorHeap[ParticleVisualIdx];
@@ -204,7 +207,7 @@ VSOutput DrawVS(uint vertexID, uint instanceID, uint draw)
     // colour is an albedo under the sky, the sun (through their shadows) and the point lights that reach it, else a
     // luminance (nits) pre-exposed as a light source. Transparent mode writes an albedo the composition lights
     // (LightScale 1).
-    bool forward = e.RenderMode == PARTICLE_MODE_FORWARD || draw != DRAW_SORTED;
+    bool forward = (e.RenderMode == PARTICLE_MODE_FORWARD || draw != DRAW_SORTED) && draw != DRAW_DISTORT;
     bool bubble = (e.Flags & PARTICLE_FLAG_BUBBLE) != 0;
     output.SkyVisible = forward ? SkyVisibility(core.Position, float3(0, 1, 0)) : 1.0;
     bool lit = (e.Flags & PARTICLE_FLAG_LIT) != 0 || e.RenderMode != PARTICLE_MODE_FORWARD;
@@ -422,7 +425,16 @@ VSOutput DrawVS(uint vertexID, uint instanceID, uint draw)
     float3 viewPos = mul(float4(worldPos, 1.0), View).xyz;
     output.Depth = viewPos.z;
 
+    centre = core.Position;
+    world = worldPos;
     return output;
+}
+
+VSOutput DrawVS(uint vertexID, uint instanceID, uint draw)
+{
+    float3 centre, world;
+    ParticleEmitter e;
+    return DrawVS(vertexID, instanceID, draw, centre, world, e);
 }
 
 VSOutput VS(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID) { return DrawVS(vertexID, instanceID, DRAW_SORTED); }
@@ -546,6 +558,80 @@ OITTargets PS_OIT(VSOutput input)
     return OITAccumulate(ParticleColor(input, true), input.Depth, input.Position.xy);
 }
 
+// ────────────── Distortion ──────────────
+// A particle of PARTICLE_MODE_DISTORT: how far it moves the picture behind it (distortion.hlsli, ScreenDistortion.cs). Its
+// strength is the emitter's Distortion times the alpha of its age, so it comes and goes as a visible particle's colour does.
+
+struct DistortVSOutput
+{
+    float4 Position : SV_Position;
+    float3 World    : TEXCOORD0;
+    float2 Quad     : TEXCOORD1;    // -1 .. 1 over the sprite
+    float2 Away     : TEXCOORD2;    // from its centre, metres along the screen's right and up
+    float  Depth    : TEXCOORD3;
+    nointerpolation float  Strength  : TEXCOORD4;   // metres, with its sign
+    nointerpolation float3 Air       : TEXCOORD5;   // swirl size, climb, share in a ring or lens
+    nointerpolation uint   Shape     : TEXCOORD6;
+    nointerpolation float  SoftRange : TEXCOORD7;
+};
+
+DistortVSOutput VS_Distort(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID)
+{
+    float3 centre, world;
+    ParticleEmitter e;
+    VSOutput v = DrawVS(vertexID, instanceID, DRAW_DISTORT, centre, world, e);
+
+    DistortVSOutput o;
+    o.Position = v.Position;
+    o.World = world;
+    o.Quad = QuadCorners[vertexID % 6] * 2.0;
+    float3 away = world - centre;
+    o.Away = float2(dot(away, float3(View._11, View._21, View._31)), dot(away, float3(View._12, View._22, View._32)));
+    o.Depth = v.Depth;
+    // Right at the eye a sprite would shake the whole screen at once
+    o.Strength = e.DistortStrength * saturate(v.Color.a) * smoothstep(0.2, 1.0, v.Depth);
+    o.Air = float3(e.DistortAirSize, e.DistortRise, e.DistortRoughness);
+    o.Shape = e.DistortShape;
+    o.SoftRange = e.SoftEnabled != 0 ? max(e.SoftRange, 0.01) : 0.05;
+    if (abs(o.Strength) * DistortPixelsPerMetre(max(v.Depth, 0.05)) < DISTORT_LEAST_PIXELS)
+        o.Position = float4(2.0, 2.0, 2.0, 1.0);
+    return o;
+}
+
+float4 PS_Distort(DistortVSOutput input) : SV_Target0
+{
+    float r = length(input.Quad);
+    if (r >= 1.0) discard;
+    float fall = 1.0 - r * r;
+    float behind = DistortBehind(DepthGBufIdx, input.Position.xy, input.Depth, input.SoftRange);
+    float strength = input.Strength * behind;
+
+    if (input.Shape == PARTICLE_DISTORT_AIR)
+    {
+        float amount = abs(strength) * fall * fall;
+        if (amount * DistortPixelsPerMetre(input.Depth) < DISTORT_LEAST_PIXELS) discard;    // before the noise
+        return DistortOutput(DistortAir(input.World, input.Air.x, input.Air.y) * amount, amount, input.Depth);
+    }
+
+    // A ring: a front a fifth of the sprite wide; a lens: nothing in the middle, most at 0.45 of it, nothing at the edge
+    float profile;
+    if (input.Shape == PARTICLE_DISTORT_RING)
+    {
+        float band = saturate(1.0 - abs(r - 0.78) / 0.2);
+        profile = band * band * (3.0 - 2.0 * band);
+    }
+    else
+        profile = 3.5 * r * fall * fall;
+    float push = strength * profile;
+    float amount = abs(push);
+    if (amount * DistortPixelsPerMetre(input.Depth) < DISTORT_LEAST_PIXELS) discard;
+    // The picture pushed outward is taken from further in
+    float2 shift = -input.Away / max(length(input.Away), 1e-4) * push;
+    if (input.Air.z > 0.0)
+        shift = lerp(shift, DistortAir(input.World, input.Air.x, input.Air.y) * amount, input.Air.z);
+    return DistortOutput(shift, amount, input.Depth);
+}
+
 // ────────────── Technique ──────────────
 
 technique11 Particles
@@ -566,5 +652,11 @@ technique11 Particles
         SetVertexShader(CompileShader(vs_6_6, VS_OIT()));
         SetPixelShader(CompileShader(ps_6_6, PS_OIT()));
         SetRenderState(RenderTargets=2, RenderTargetFormat=OIT, Blend=OIT, DepthWrite=false);
+    }
+    pass Distortion
+    {
+        SetVertexShader(CompileShader(vs_6_6, VS_Distort()));
+        SetPixelShader(CompileShader(ps_6_6, PS_Distort()));
+        SetRenderState(RenderTargets=1, RenderTargetFormat=R16G16B16A16_Float, Blend=OIT, DepthTest=false, DepthWrite=false);
     }
 }

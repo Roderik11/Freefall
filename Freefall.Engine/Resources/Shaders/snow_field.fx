@@ -25,6 +25,7 @@
 cbuffer PushConstants : register(b3)
 {
     uint FlakesIdx;         // DWORD 0   StructuredBuffer<SnowFlake>: this view's flakes
+    uint PerSecondBits;     // DWORD 1   1 / the frame's time (float): the camera's move a frame to its speed
 };
 
 #define FLAKE_SIZE 0.014        // m: a flake across, on average (each 55-160 % of it)
@@ -55,6 +56,15 @@ static const float2 QuadCorners[6] =
     float2(-0.5, -0.5), float2( 0.5, -0.5), float2(-0.5,  0.5),
     float2(-0.5,  0.5), float2( 0.5, -0.5), float2( 0.5,  0.5),
 };
+
+// How a thing falling at `velocity` passes the camera: its own way on foot and on a horse; from a fast camera (the sky, a
+// body at 50 m/s) the way between the two, which is what the eye sees as a streak
+float3 PassingVelocity(float3 velocity)
+{
+    float3 camera = (CamPos - PrevCamPos) * asfloat(PerSecondBits);
+    float speed = length(camera);
+    return speed > 150.0 ? velocity : velocity - camera * smoothstep(15.0, 30.0, speed);    // (faster: a jump)
+}
 
 struct VSOutput
 {
@@ -105,8 +115,10 @@ VSOutput DrawVS(uint vertexID, uint instanceID, bool lit)
         light *= FLAKE_ALBEDO;
     }
 
-    float speed = length(d.Velocity);
-    float3 along = speed > 1e-4 ? d.Velocity / speed : float3(0, -1, 0);
+    // A single flake streaks the way it passes the camera
+    float3 velocity = sheet ? d.Velocity : PassingVelocity(d.Velocity);
+    float speed = length(velocity);
+    float3 along = speed > 1e-4 ? velocity / speed : float3(0, -1, 0);
     float3 right = cross(along, toEye);
     float rl = length(right);
     right = rl > 1e-4 ? right / rl : float3(View._11, View._21, View._31);
@@ -142,8 +154,10 @@ VSOutput DrawVS(uint vertexID, uint instanceID, bool lit)
             width = minWidth;
         }
         // Stretched by what it travels across the view while the shutter is open
-        float travel = length(d.Velocity - toEye * dot(d.Velocity, toEye)) * FLAKE_SHUTTER;
+        float travel = length(velocity - toEye * dot(velocity, toEye)) * FLAKE_SHUTTER;
         float length_ = width + travel;
+        // Passing faster than it falls, a longer streak is fainter
+        color *= width / (width + max(travel - length(d.Velocity) * FLAKE_SHUTTER, 0.0) * 0.5);
         output.Color = color;
         output.Shape = float2(length_ / width, random);
         worldPos = d.Position + right * (corner.x * width) + along * (corner.y * length_);

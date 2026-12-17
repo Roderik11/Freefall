@@ -27,6 +27,7 @@
 cbuffer PushConstants : register(b3)
 {
     uint DropsIdx;          // DWORD 0   StructuredBuffer<RainDrop>: this view's drops
+    uint PerSecondBits;     // DWORD 1   1 / the frame's time (float): the camera's move a frame to its speed
 };
 
 #define STREAK_WIDTH 0.0026     // m: a drop
@@ -55,6 +56,15 @@ static const float2 QuadCorners[6] =
     float2(-0.5, -0.5), float2( 0.5, -0.5), float2(-0.5,  0.5),
     float2(-0.5,  0.5), float2( 0.5, -0.5), float2( 0.5,  0.5),
 };
+
+// How a thing falling at `velocity` passes the camera: its own way on foot and on a horse; from a fast camera (the sky, a
+// body at 50 m/s) the way between the two, which is what the eye sees as a streak
+float3 PassingVelocity(float3 velocity)
+{
+    float3 camera = (CamPos - PrevCamPos) * asfloat(PerSecondBits);
+    float speed = length(camera);
+    return speed > 150.0 ? velocity : velocity - camera * smoothstep(15.0, 30.0, speed);    // (faster: a jump)
+}
 
 struct VSOutput
 {
@@ -100,8 +110,11 @@ VSOutput DrawVS(uint vertexID, uint instanceID, bool lit)
               + ParticlePointLight(relPos, toEye, STREAK_FORWARD, 0.0, sheet ? 0.5 : 0.5 * STREAK_WIDTH, RainShadowSampler);
     }
 
-    float speed = length(d.Velocity);
-    float3 along = speed > 1e-4 ? d.Velocity / speed : float3(0, -1, 0);
+    // A single drop streaks the way it passes the camera, and the longer its streak the fainter it is
+    float falling = length(d.Velocity);
+    float3 velocity = sheet ? d.Velocity : PassingVelocity(d.Velocity);
+    float speed = length(velocity);
+    float3 along = speed > 1e-4 ? velocity / speed : float3(0, -1, 0);
     float3 right = cross(along, toEye);
     float rl = length(right);
     right = rl > 1e-4 ? right / rl : float3(View._11, View._21, View._31);
@@ -120,6 +133,7 @@ VSOutput DrawVS(uint vertexID, uint instanceID, bool lit)
     {
         // Out of focus right at the eye: a drop a hand's width away would be a white bar across the screen
         float4 color = float4(light * STREAK_LIGHT, 1.0) * (STREAK_COVER * lerp(0.3, 1.0, random) * fade * smoothstep(1.0, 3.5, viewDepth));
+        color *= sqrt(min(falling / max(speed, 0.1), 1.0));
 
         // Drops of many sizes; and the near ones out of focus, wider and as much fainter: drawn sharp, the streaks within
         // a few metres were hard white needles over everything behind them

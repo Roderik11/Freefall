@@ -26,7 +26,7 @@ struct ParticleVisual      // 16 bytes — per-particle variation, everything el
 
 // One row per emitter, rewritten by the CPU every frame (ParticleSystem.EmitterRow in C#).
 // Laid out in 16-byte rows so no vector straddles a boundary and the C# struct maps 1:1.
-struct ParticleEmitter     // 432 bytes
+struct ParticleEmitter     // 448 bytes
 {
     float3 Position;       float  ParticleRadius;      // largest half-extent of one particle quad
     float3 EmitDirection;  float  SpreadCos;           // emitter-local, normalized / cos(spread half-angle)
@@ -59,7 +59,11 @@ struct ParticleEmitter     // 432 bytes
     float3 MeshCenter;     uint   MeshList;
     // Mesh mode: the most indices of the parts it draws (the draws' vertex count) / 1 / (share of life it shrinks away in at
     // the end), 0 = never
-    uint   MeshVertices;   float  ShrinkRate;          uint  MeshPad0;           uint  MeshPad1;
+    // Distortion mode: PARTICLE_DISTORT_* / metres across the swirls of its moving air
+    uint   MeshVertices;   float  ShrinkRate;          uint  DistortShape;       float DistortAirSize;
+    // Distortion mode: how far it moves the picture behind it (m at its own distance, < 0 inward) / m/s its air climbs /
+    // how much air a Ring or Lens has in it, 0-1
+    float  DistortStrength; float DistortRise;         float DistortRoughness;   float DistortPad;
 };
 
 // A burst let go at a place of its own this frame (ParticleEmitter.BurstAt; ParticleSystem.PlaceRow): the emission's slots
@@ -74,8 +78,14 @@ struct BurstPlace          // 48 bytes
 // ParticleEmitter.RenderMode
 #define PARTICLE_MODE_FORWARD      0
 #define PARTICLE_MODE_TRANSPARENT  1
-#define PARTICLE_MODE_COUNT        2   // the sprite modes, each a draw list of PoolSlots entries
-#define PARTICLE_MODE_MESH         2   // each particle a mesh in the G-buffer and the sun's cascades (gbuffer.fx pass Particles)
+#define PARTICLE_MODE_DISTORT      2   // bends the picture behind it, drawn in the Distortion pass alone (ScreenDistortion.cs)
+#define PARTICLE_MODE_COUNT        3   // the sprite modes, each a draw list of PoolSlots entries
+#define PARTICLE_MODE_MESH         3   // each particle a mesh in the G-buffer and the sun's cascades (gbuffer.fx pass Particles)
+
+// ParticleEmitter.DistortionShape
+#define PARTICLE_DISTORT_AIR       0   // moving air, densest in the middle of the sprite
+#define PARTICLE_DISTORT_RING      1   // a shock front near the sprite's edge: it pushes the picture outward
+#define PARTICLE_DISTORT_LENS      2   // the whole disc pushes outward (a lens), or draws in (below 0)
 
 // Mesh mode: entries an emitter's particle may take in its shadow list (one per cascade it falls in)
 #define PARTICLE_MESH_CASCADES     8

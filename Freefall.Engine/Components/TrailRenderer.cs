@@ -55,6 +55,16 @@ namespace Freefall.Components
         [ValueRange(0f, 200000f)]
         public float Intensity = 1f;
 
+        [Category("Distortion")]
+        [Description("How far the ribbon bends the picture behind it, in metres at its own distance (0 = not at all): the air a blade " +
+                     "or a missile tears open, with or without a colour of its own. Most at the entity, gone at the far end")]
+        [ValueRange(0f, 1f)]
+        public float Distortion = 0f;
+
+        [Description("Metres across the swirls of the bent air")]
+        [ValueRange(0.01f, 5f)]
+        public float DistortionAirSize = 0.15f;
+
         [Category("Blade")]
         [Description("A blade's trail: the ribbon is the sheet a line sweeps, from the entity to this point in the entity's own space (the entity at the tip of a blade, this towards its grip), bright at the entity's edge and fading to the other. It does not turn to the camera and the widths are not used. Zero = an ordinary trail")]
         public Vector3 BladeOffset;
