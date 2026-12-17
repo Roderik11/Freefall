@@ -131,7 +131,9 @@ namespace Freefall.Graphics
             bool weather = Weather.SurfaceWetness > 0.001f || Weather.SnowAnywhere || Weather.PuddleFill > 0.001f;
             // Ships' hulls near the camera: wet where the water has reached up their sides (WaterHull.Wet)
             bool hulls = WaterHulls.Count > 0 && WaterHulls.AnyWithin(camera.Position, HullsWetWithin);
-            if ((slots == 0 && !weather && !hulls) || !Supported)
+            // What a body carries may be wet or snowy while nothing else is (out of the water, in from the snow)
+            bool carried = BodyWeather.CarriedActive && BodyWeather.Srv != 0;
+            if ((slots == 0 && !weather && !hulls && !carried) || !Supported)
                 return false;
             if (renderer.Albedo.UavIndex == 0)
                 return false;   // targets made without unordered access
@@ -142,7 +144,7 @@ namespace Freefall.Graphics
             EnsureResources(width, height);
             registry?.Upload();
             int slot = Engine.FrameIndex % FrameCount;
-            WriteFrame(slot, camera, height, weather);
+            WriteFrame(slot, camera, height, weather, carried);
 
             var device = Engine.Device;
             list.SetDescriptorHeaps(1, new[] { device.SrvHeap });
@@ -238,7 +240,7 @@ namespace Freefall.Graphics
                 list.ResourceBarrier(new ResourceBarrier(new ResourceUnorderedAccessViewBarrier(b.Native)));
         }
 
-        private unsafe void WriteFrame(int slot, Camera camera, int height, bool weather)
+        private unsafe void WriteFrame(int slot, Camera camera, int height, bool weather, bool carried)
         {
             // As the point lights' frame: the view without translation, its planes camera-relative with normals in
             var cvp = Matrix4x4.CreateLookAtLeftHanded(Vector3.Zero, camera.Forward, camera.Up) * camera.Projection;
@@ -280,7 +282,7 @@ namespace Freefall.Graphics
                 SeaLevel = Components.OceanRenderer.SeaLevel ?? float.MinValue,
                 Rain = Weather.StandingOnly ? 0f : Weather.Rain,   // the map's bake: no rings on what the rain fills
                 TilesY = (uint)_tilesY,
-                WeatherOn = weather ? 1u : 0u,
+                WeatherOn = (weather ? 1u : 0u) | (carried ? 2u : 0u),
                 Time = Base.Time.TotalTime,
                 SnowFallen = Weather.SnowFallen,
                 ShelterEyeX = shelterEye.X,

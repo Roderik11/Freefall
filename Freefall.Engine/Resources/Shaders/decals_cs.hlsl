@@ -46,6 +46,7 @@ cbuffer PushConstants : register(b3)
 #include "weather_frames.hlsli"
 #include "water_hulls.hlsli"
 #include "hull_outside.hlsli"
+#include "body_weather.hlsli"
 
 // ── The space the weather's patterns are laid in: the world's, or a moving thing's (Components/WeatherFrame.cs) ──
 // weather_frames.hlsli, read with this pass's push constants
@@ -1128,7 +1129,10 @@ void CSDecals(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : S
     // snow reaches a warm one from a snowfall elsewhere. Where none of it reaches the pixel its cover is not looked up
     float snowHere = 0.0;
     bool weatherHere = false;
-    if (f.WeatherOn != 0u)
+    // A character takes the weather where it is drawn, from its body's own state, and says so in its normal's w
+    // (gbuffer_skinned.fx); what hangs on a body takes the body's too (below)
+    bool ownWeather = surfaceClass == 3u && s.Normal.w < 0.5;
+    if ((f.WeatherOn & 1u) != 0u && !ownWeather)
     {
         snowHere = SnowCoverAt(f.ClimateMap, f.ClimateRect, f.ClimateNow, LinearClamp, rel + CamPos, f.SnowCover,
                                f.SnowUniform != 0u);
@@ -1140,8 +1144,17 @@ void CSDecals(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : S
     }
 
     WeatherSpace space = WorldWeatherSpace();
-    if (surfaceClass == 0u && weatherHere && WeatherFramesIdx != 0)
+    if (surfaceClass == 0u && (weatherHere || (f.WeatherOn & 2u) != 0u) && WeatherFramesIdx != 0)
+    {
         space = WeatherSpaceOf((entityId & 0x3FFFFFFFu) >> 8);
+        if (space.Body != 0u)
+        {
+            if (BodyWeatherIdx != 0u)
+                weatherHere = false;
+            else
+                space = WorldWeatherSpace();    // bodies have no weather of their own: as a house's wall
+        }
+    }
 
     // The weather reaches puddles and surfaces alike: a puddle under a stall's roof stays dry, no rings under an eave
     float open = weatherHere ? SurfaceOpenness(f, rel, geo, surfaceClass, s.Data.a, space) : 1.0;
@@ -1191,6 +1204,21 @@ void CSDecals(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : S
             open *= smoothstep(-0.5, -0.15, geo.y);
         }
         ApplyWeather(f, rel, largeN, surfaceClass, open, snowHere, NormalVariance(gtid.xy, before.Normal.xyz), hull, space, s);
+    }
+    // A shield, a sword, a pack: its body's weather in its own axes (emissive pixels left alone, as ApplyWeather does)
+    if (space.Body != 0u && s.Albedo.a <= 0.01)
+    {
+        StructuredBuffer<float4> bodies = ResourceDescriptorHeap[BodyWeatherIdx];
+        float4 state = bodies[space.Body];
+        float3 shapeN, largeN = geo;
+        if (UnpackShapeNormal(s.Normal.w, shapeN))
+            largeN = dot(shapeN, geo) < 0.0 ? -shapeN : shapeN;
+        float3 place = WeatherPlace(space, rel + CamPos);
+        float2 share = BodyBoneShare(space.Body, 0u, place, float3(dot(largeN, space.X), dot(largeN, space.Y), dot(largeN, space.Z)));
+        BodyWeatherSurface(state, bodies[space.Body + 1u].y, place, share.x, share.y, dx, dy,
+                           float3(dot(dx, space.X), dot(dx, space.Y), dot(dx, space.Z)),
+                           float3(dot(dy, space.X), dot(dy, space.Y), dot(dy, space.Z)),
+                           s.Data.b, s.Albedo.rgb, s.Data.r, s.Data.g, s.Data.b, s.Normal.xyz);
     }
     // Blood lies on whatever the weather left (snow, wet stone)
     if (s.Blood.x > 0.0)

@@ -171,11 +171,12 @@ namespace Freefall.Components
         // into its own GPU buffer. Multiple SMRs sharing the same Skeleton share both (no redundant posing).
         private readonly Dictionary<Skeleton, BoneBufferEntry> _boneBuffers = new();
 
-        private class BoneBufferEntry
+        internal sealed class BoneBufferEntry
         {
             public StreamingBuffer<Matrix4x4>? Buffer;   // null on a server: it draws nothing
             public Matrix4x4[] StagingMatrices;
             public int PosedTick = -1;                   // Engine.TickCount of its last pose: once per skeleton per pose
+            public Graphics.BodyWeather.Block? Weather;  // this skeleton's weather in the pool (BodyWeatherSystem), null = none
         }
 
         protected override void Awake()
@@ -588,6 +589,8 @@ namespace Freefall.Components
                         {
                             M11 = BitConverter.UInt32BitsToSingle((uint)tick),
                             M12 = BitConverter.UInt32BitsToSingle(entry.Buffer.Written ? entry.Buffer.WrittenSrvIndex : 0u),
+                            // ... and where the body's weather is (body_weather.hlsli BodyWeatherBlock)
+                            M13 = BitConverter.UInt32BitsToSingle((uint)(entry.Weather?.Offset ?? 0)),
                         };
                         entry.Buffer.BulkWriteNext(entry.StagingMatrices);
                     }
@@ -1565,8 +1568,15 @@ namespace Freefall.Components
             return entry;
         }
 
+        /// <summary>The skeletons posed, with their bone buffers (BodyWeather). Main thread, outside the poses.</summary>
+        internal Dictionary<Skeleton, BoneBufferEntry> BoneBuffers => _boneBuffers;
+
+        /// <summary>How wet and snowy the character is (BodyWeatherSystem); null while nobody follows it.</summary>
+        internal Graphics.WeatherBody? Weather;
+
         public override void Destroy()
         {
+            Graphics.BodyWeather.Gone(this);
             // The frames in flight still read these through the bone buffer index of this character's
             // draws. Releasing them here removed the device when many characters were deleted at once,
             // so they go to the device to release once those frames are done.
@@ -1585,6 +1595,7 @@ namespace Freefall.Components
         public void ReleaseBuffers()
         {
             if (_boneBuffers.Count == 0) return;
+            Graphics.BodyWeather.Gone(this);
             foreach (var entry in _boneBuffers.Values)
                 if (entry.Buffer != null) Engine.Device.DeferDispose(entry.Buffer);
             _boneBuffers.Clear();

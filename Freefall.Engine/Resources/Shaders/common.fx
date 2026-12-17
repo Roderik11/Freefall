@@ -105,6 +105,9 @@ cbuffer SceneConstants : register(b0)
     // ── Plants shaken for a moment (Graphics.FoliageShake, set per view by DeferredRenderer) — FoliageShakeIn below ──
     uint FoliageShakeIdx;              // StructuredBuffer<FoliageShakeData>: the live shakes; 0 = nothing shakes
     uint FoliageShakeCount;            // how many it holds
+
+    // ── The weather on bodies (Graphics.BodyWeather, set per view by DeferredRenderer) — body_weather.hlsli ──
+    uint BodyWeatherIdx;               // StructuredBuffer<float4>: the bodies' blocks; 0 = nothing wet or snowy on any
 }
 
 // ── Motion vectors: an effect with MotionVectors=true writes its surface's own motion into the G-buffer's SV_Target6 ──

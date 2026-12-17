@@ -31,6 +31,7 @@ cbuffer PushConstants : register(b3)
 };
 
 #include "common.fx"
+#include "body_weather.hlsli"
 // @RenderState(RenderTargets=6, LodFade=true, MotionVectors=true)
 
 inline MaterialData GetMaterial(uint id)
@@ -96,6 +97,9 @@ struct VSOutput
     nointerpolation uint LodFade : TEXCOORD7;       // DrawEntryFade (0 = no LOD crossfade)
     float4 MotionNow : TEXCOORD8;                   // this frame's clip position without jitter (common.fx MotionClip)
     float4 MotionBefore : TEXCOORD9;                // last frame's: last frame's pose and transform (PrevMotionClip)
+    float4 BodyPlace : TEXCOORD10;                  // the place in the rest pose (m) and how much it faces up (body_weather.hlsli)
+    float BodySoak : TEXCOORD11;                    // how far it is under the line water has soaked the body to
+    nointerpolation uint Body : TEXCOORD12;         // the body's weather (BodyWeatherBlock), 0 = none
 };
 
 
@@ -149,6 +153,17 @@ VSOutput VS(uint primitiveVertexID : SV_VertexID, uint instanceID : SV_InstanceI
     float3 pos = positions[vertexID];
     float3 norm = normals[vertexID];
     float2 uv = uvs[vertexID];
+
+    // The weather on the body, laid in the rest pose (a cape's too: its simulated place is where it hangs now)
+    output.BodyPlace = 0;
+    output.BodySoak = 0;
+    output.Body = part.BoneWeightsBufferIdx != 0u ? BodyWeatherBlock(desc.BoneBufferIdx) : 0u;
+    if (output.Body != 0u)
+    {
+        StructuredBuffer<BoneWeight> restWeights = ResourceDescriptorHeap[part.BoneWeightsBufferIdx];
+        BoneWeight rw = restWeights[vertexID];
+        BodyWeatherVertex(output.Body, pos, norm, rw.BoneIDs, rw.Weights, output.BodyPlace, output.BodySoak);
+    }
 
     // Per-Animator bone buffer — loaded from per-instance descriptor (shared across SMRs). 0 = no pose yet (an
     // Animator that has not posed, or none): the bind pose, as SkinnedMeshRenderer.BoneBufferIdx says; reading
@@ -441,8 +456,16 @@ PSOutput PS(VSOutput input)
         N = normalize(mul(texNormal, TBN));
     }
     
+    // The weather on the body (body_weather.hlsli): the normal's w says it is done here, not in the decal pass
+    if (input.Body != 0u && emissiveMask <= 0.01)
+    {
+        StructuredBuffer<float4> bodies = ResourceDescriptorHeap[BodyWeatherIdx];
+        BodyWeatherSurface(bodies[input.Body], bodies[input.Body + 1u].y, input.BodyPlace.xyz, input.BodyPlace.w, input.BodySoak,
+                           dp1, dp2, ddx(input.BodyPlace.xyz), ddy(input.BodyPlace.xyz), ao, color.rgb, roughness, metal, ao, N);
+    }
+
     output.Albedo = float4(color.rgb, emissiveMask);
-    output.Normal = float4(N, 1.0f);
+    output.Normal = float4(N, input.Body != 0u ? 0.0f : 1.0f);
     // Geometric specular anti-aliasing (Kaplanyan 2016 / Tokuyoshi 2019)
     float3 dNdx = ddx(N), dNdy = ddy(N);
     float normalVariance = max(dot(dNdx, dNdx), dot(dNdy, dNdy));

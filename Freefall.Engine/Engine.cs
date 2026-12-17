@@ -1850,11 +1850,19 @@ namespace Freefall
         public float SnowFieldHeight { get; set; } = 12f;
 
         /// <summary>
+        /// Characters, mounts, animals and what they carry get wet and snowy on their own (Graphics.BodyWeather): by what
+        /// falls on them, the water they go through, their shelter and their movement. Off: the ground's wetness at half
+        /// strength and no snow on bodies, and the ground's weather on what they carry.
+        /// </summary>
+        [Category("Weather Surfaces")]
+        [System.ComponentModel.Description("Characters, mounts, animals and what they carry get wet and snowy on their own: from rain and snow in the open, from water they go through; they dry under roofs and by fires and shake snow off as they move. Off: bodies take half the ground's wetness and no snow.")]
+        public bool WeatherOnBodies { get; set; } = true;
+
+        /// <summary>
         /// Set how wet the open surfaces are, how full the rain-filled puddles and how much snow lies, instead of the
         /// rain and snow building them up and the weather drying and melting them over minutes (Graphics.Weather), for
         /// tuning the wet and snowy look without waiting.
         /// </summary>
-        [Category("Weather Surfaces")]
         [System.ComponentModel.Description("Sets the wetness, the puddles, the snow cover and the ice below by hand instead of the weather building them up and drying or melting them over minutes: for tuning the wet and snowy look without waiting.")]
         [LocalSetting]
         public bool OverrideWeatherSurfaces { get; set; } = false;

@@ -2,7 +2,7 @@
 // patterns are laid in on it, and its own cover map, drawn in its own frame once it has left the sky captures (a ship
 // under way). Read by the decals (snow's pattern and shelter on a ship's deck, decals_cs.hlsl) and the lamps (what
 // covers a lantern below decks under way, point_light_lamps.hlsl). The caller passes its push constants: the table
-// (StructuredBuffer<uint4>: transform slot + 1, frame slot, frame index, 0; open-addressed), its length − 1, the global
+// (StructuredBuffer<uint4>: transform slot + 1, frame slot, frame index, body's block; open-addressed), its length − 1, the global
 // transform buffer and the frames' covers (WeatherFrames.Srv, Mask, CoversSrv; 0 = none).
 // Docs: .agent/knowledge/atmospheric_effects/weather.md "Snow on what moves".
 #ifndef WEATHER_FRAMES_HLSLI
@@ -17,6 +17,7 @@ struct WeatherSpace
     float3 Origin;
     float3 X, Y, Z;
     uint Root;          // the frame's index in the covers; WEATHER_WORLD for the world or none
+    uint Body;          // carried by a body: its weather's block (body_weather.hlsli), in its own axes; else 0
 };
 #define WEATHER_WORLD 0xFFFFFFFFu
 
@@ -28,6 +29,7 @@ WeatherSpace WorldWeatherSpace()
     w.Y = float3(0, 1, 0);
     w.Z = float3(0, 0, 1);
     w.Root = WEATHER_WORLD;
+    w.Body = 0u;
     return w;
 }
 
@@ -55,6 +57,7 @@ WeatherSpace WeatherSpaceIn(uint framesIdx, uint frameMask, uint transformsIdx, 
             w.Y = normalize(m[1].xyz);
             w.Z = normalize(m[2].xyz);
             w.Root = e.z;
+            w.Body = e.w;
             return w;
         }
         at = (at + 1u) & frameMask;

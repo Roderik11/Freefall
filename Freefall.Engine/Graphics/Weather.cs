@@ -761,6 +761,7 @@ namespace Freefall.Graphics
             // What the probe measured at the camera (not eased): the rate, hail, the cloud column's depth and top (m)
             column = new { rate = _column.X, hail = _column.Y, depth = _column.Z, top = _column.W },
             freezingLevel = Clouds.Settings.FreezingLevel,
+            bodies = BodyWeather.Describe(),    // the weather on characters and what they carry
             gust = new[] { Wind.Gust.X, Wind.Gust.Y },
             wind = new[] { Wind.Local.X, Wind.Local.Z },
             mapOrigin = new[] { MapOrigin.X, MapOrigin.Y },

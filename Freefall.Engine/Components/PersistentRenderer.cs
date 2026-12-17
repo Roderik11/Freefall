@@ -426,6 +426,22 @@ namespace Freefall.Components
         }
         private bool _inSkyCaptures = true;
 
+        /// <summary>
+        /// Hangs on a body (a shield, a sword: BodyWeather): out of the sky captures and the cover map, which are kept while
+        /// the camera stays in its cell, so it would shelter itself and leave its shape where it was. Runtime only, never saved.
+        /// </summary>
+        internal bool Carried
+        {
+            get => _carried;
+            set
+            {
+                if (_carried == value) return;
+                _carried = value;
+                Invalidate();
+            }
+        }
+        private bool _carried;
+
         // Drawn by something else for the time being (Cloth's skinned twin of a mesh): no draws of its own. Not saved
         private bool _drawnElsewhere;
 

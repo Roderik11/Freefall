@@ -26,7 +26,9 @@ namespace Freefall.Graphics
     ///     with every redraw: drawn straight down the world's up, a sail 10 m over the deck lands 2 m to one side at 10°
     ///     of heel, and the sails' shape and the yards' brace differ each time ("the snow pattern changes every couple
     ///     seconds", user).
-    /// On the GPU an open-addressed table of (slot + 1, frame slot, frame index, 0), a power of two long and at most half
+    /// What a body carries (a shield, a sword) is in the table too, as its own frame, with its body's weather
+    /// (<see cref="SetCarried"/>, BodyWeather).
+    /// On the GPU an open-addressed table of (slot + 1, frame slot, frame index, body), a power of two long and at most half
     /// full, rewritten when it changes, and per frame index its cover map: (left, top, size, map) and (lowest, height
     /// range, drawn, 0) in the frame's coordinates (weather_cover.hlsli ShelterLevel).
     /// Docs: .agent/knowledge/atmospheric_effects/weather.md "Snow on what moves".
@@ -39,7 +41,7 @@ namespace Freefall.Graphics
             public uint Key;    // slot + 1, 0 = empty
             public uint Frame;  // the frame's transform slot
             public uint Root;   // the frame's index in the covers; NoRoot without one
-            public uint Pad;
+            public uint Body;   // its block in BodyWeather's pool while a body carries it, else 0
         }
 
         private const uint NoRoot = 0xFFFFFFFFu;
@@ -62,6 +64,7 @@ namespace Freefall.Graphics
         private const int MinCapacity = 256;
 
         private static readonly Dictionary<int, int> _frames = new();
+        private static readonly Dictionary<int, uint> _carried = new();     // slot → its block in BodyWeather's pool
         private static readonly Dictionary<int, Root> _roots = new();
         private static readonly object _lock = new();
         private static Entry[] _table = Array.Empty<Entry>();
@@ -97,7 +100,34 @@ namespace Freefall.Graphics
         {
             lock (_lock)
             {
-                if (_frames.Count == 0 || !_frames.Remove(slot)) return;
+                bool was = _frames.Count > 0 && _frames.Remove(slot);
+                was |= _carried.Count > 0 && _carried.Remove(slot);
+                if (was) _version++;
+            }
+        }
+
+        /// <summary>
+        /// The surfaces of <paramref name="slot"/> hang on a body: they take that body's weather
+        /// (<paramref name="block"/> in BodyWeather's pool) in their own axes, not the ground's.
+        /// </summary>
+        internal static void SetCarried(int slot, uint block)
+        {
+            if (slot < 0 || block == 0) return;
+            lock (_lock)
+            {
+                if (_carried.TryGetValue(slot, out uint was) && was == block) return;
+                _carried[slot] = block;
+                _version++;
+            }
+        }
+
+        /// <summary>No longer carried, if it still has that block (its slot may have gone to another since).</summary>
+        internal static void RemoveCarried(int slot, uint block)
+        {
+            lock (_lock)
+            {
+                if (!_carried.TryGetValue(slot, out uint was) || was != block) return;
+                _carried.Remove(slot);
                 _version++;
             }
         }
@@ -312,7 +342,7 @@ namespace Freefall.Graphics
             int version;
             lock (_lock)
             {
-                if (_frames.Count == 0) return;
+                if (_frames.Count == 0 && _carried.Count == 0) return;
                 version = _version;
                 if (_builtVersion != version)
                     Build();
@@ -353,12 +383,19 @@ namespace Freefall.Graphics
             foreach (var root in _roots.Values) root.Index = index++;
 
             int capacity = MinCapacity;
-            while (capacity < _frames.Count * 2) capacity *= 2;
+            while (capacity < (_frames.Count + _carried.Count) * 2) capacity *= 2;
             if (_table.Length != capacity) _table = new Entry[capacity];
             else Array.Clear(_table);
             uint mask = (uint)capacity - 1;
+            foreach (var (slot, block) in _carried)
+            {
+                uint at = Hash((uint)slot) & mask;
+                while (_table[at].Key != 0) at = (at + 1) & mask;
+                _table[at] = new Entry { Key = (uint)slot + 1, Frame = (uint)slot, Root = NoRoot, Body = block };
+            }
             foreach (var (slot, frame) in _frames)
             {
+                if (_carried.ContainsKey(slot)) continue;
                 uint at = Hash((uint)slot) & mask;
                 while (_table[at].Key != 0) at = (at + 1) & mask;
                 _table[at] = new Entry

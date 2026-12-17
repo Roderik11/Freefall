@@ -1138,6 +1138,8 @@ namespace Freefall.Graphics
                  // The plants shaken for a moment (common.fx FoliageShakeIn)
                  pair.Value.SetParameter("FoliageShakeIdx", FoliageShake.Srv);
                  pair.Value.SetParameter("FoliageShakeCount", FoliageShake.Count);
+                 // The weather on bodies (body_weather.hlsli)
+                 pair.Value.SetParameter("BodyWeatherIdx", BodyWeather.Srv);
              }
 
              // The atmosphere's LUTs for this view (sky-view, aerial perspective, ambient): the sky dome, the
